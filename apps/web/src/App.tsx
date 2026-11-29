@@ -12,6 +12,7 @@ import type {
   SkillRecord,
   TelegramStatus,
   ToolRunRecord,
+  UserMemoryRecord,
   VideoJobInput,
   WsEvent,
 } from '@agentapp/shared';
@@ -51,6 +52,7 @@ export function App() {
   const [profiles, setProfiles] = useState<LlmProfilePublic[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [tools, setTools] = useState<RegisteredToolRecord[]>([]);
+  const [memories, setMemories] = useState<UserMemoryRecord[]>([]);
   const [capabilities, setCapabilities] = useState<CapabilitySummary | null>(null);
   const [mediaSettings, setMediaSettings] = useState<MediaSettingsPublic | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus>(DEFAULT_TG_STATUS);
@@ -65,11 +67,12 @@ export function App() {
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
 
   const reloadAll = useCallback(async () => {
-    const [sigs, profs, sks, tls, caps, tg, flt, media] = await Promise.all([
+    const [sigs, profs, sks, tls, mems, caps, tg, flt, media] = await Promise.all([
       api.listSignals(100),
       api.listProfiles(),
       api.listSkills(),
       api.listTools().catch(() => []),
+      api.listMemories().catch(() => []),
       api.getCapabilities().catch(() => null),
       api.getTelegramStatus(),
       api.getFilters(),
@@ -79,6 +82,7 @@ export function App() {
     setProfiles(profs);
     setSkills(sks);
     setTools(tls);
+    setMemories(mems);
     if (caps) setCapabilities(caps);
     setTelegramStatus(tg);
     setFilters(flt);
@@ -176,6 +180,7 @@ export function App() {
             m.id === event.payload.messageId ? { ...m, content: event.payload.content } : m
           )
         );
+        void api.listMemories().then(setMemories).catch(() => {});
         return;
       }
       if (event.type === 'chat:error') {
@@ -322,6 +327,17 @@ export function App() {
     const res = await api.startGeneralChat(message);
     setSignals((prev) => [res.signal, ...prev.filter((s) => s.id !== res.signal.id)]);
     setSelectedId(res.signal.id);
+    void api.listMemories().then(setMemories).catch(() => {});
+  };
+
+  const handleAddMemory = async (content: string) => {
+    await api.saveMemory({ category: 'preference', content, source: 'manual' });
+    setMemories(await api.listMemories());
+  };
+
+  const handleDeleteMemory = async (id: string) => {
+    await api.deleteMemory(id);
+    setMemories((prev) => prev.filter((m) => m.id !== id));
   };
 
   const handleSendChat = async (signalId: string, message: string) => {
@@ -437,6 +453,9 @@ export function App() {
                 capabilities={capabilities}
                 skills={skills}
                 toolRuns={toolRuns}
+                memories={memories}
+                onAddMemory={handleAddMemory}
+                onDeleteMemory={handleDeleteMemory}
                 onOpenSettings={openSettingsAt}
               />
             )}

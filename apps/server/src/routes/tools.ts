@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { RegisteredToolInputSchema } from '@agentapp/shared';
+import { RegisteredToolInputSchema, UserMemoryInputSchema } from '@agentapp/shared';
 import type { AppDatabase } from '../storage/db.js';
 import type { SecretVault } from '../storage/vault.js';
 import type { SkillsManager } from '../skills/manager.js';
@@ -119,5 +119,25 @@ export async function registerToolsRoutes(
         enabled: t.enabled,
       })),
     };
+  });
+
+  app.get('/api/memories', async () => {
+    return db.listMemories(50);
+  });
+
+  app.post('/api/memories', async (req, reply) => {
+    const parsed = UserMemoryInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: parsed.error.issues[0]?.message ?? 'Invalid memory payload' });
+    }
+    return reply.code(201).send(db.upsertMemory({ ...parsed.data, source: 'manual' }));
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/memories/:id', async (req, reply) => {
+    const removed = db.deleteMemory(req.params.id);
+    if (!removed) return reply.code(404).send({ error: 'Memory not found' });
+    return { ok: true };
   });
 }

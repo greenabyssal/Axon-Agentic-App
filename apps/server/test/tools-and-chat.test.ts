@@ -9,6 +9,10 @@ import { WsHub } from '../src/ws/hub.js';
 import { SkillsManager } from '../src/skills/manager.js';
 import { MediaRunner } from '../src/media/runner.js';
 import { AnalysisOrchestrator, parseToolCallFromLlm } from '../src/pipeline/orchestrator.js';
+import {
+  extractAndStripMemoryTags,
+  extractDirectMemoryFromUserMessage,
+} from '../src/pipeline/memory.js';
 import { buildApp } from '../src/app.js';
 
 function makeTempDir(): string {
@@ -21,6 +25,17 @@ test('parseToolCallFromLlm extracts valid toolCall payloads and ignores normal t
     '```json\n{"toolCall":{"name":"project_helper","args":["--mode","fast"]}}\n```'
   );
   assert.deepEqual(parsed, { name: 'project_helper', args: ['--mode', 'fast'] });
+
+  const nickMem = extractDirectMemoryFromUserMessage('Nama panggilanmu sekarang Asta ya');
+  assert.equal(nickMem?.category, 'persona');
+  assert.ok(nickMem?.content.includes('Asta'));
+
+  const tagParsed = extractAndStripMemoryTags(
+    'Oke siap! [[MEMORY:preference|Gunakan bahasa santai]]'
+  );
+  assert.equal(tagParsed.cleanText, 'Oke siap!');
+  assert.equal(tagParsed.extracted.length, 1);
+  assert.equal(tagParsed.extracted[0].content, 'Gunakan bahasa santai');
 });
 
 test('Tools registry routes and General Chat can execute whitelisted external Node scripts', async () => {
@@ -57,8 +72,14 @@ test('Tools registry routes and General Chat can execute whitelisted external No
         { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
       );
     }
+    if (callCount === 2) {
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Tool finished cleanly and printed args [alpha]."}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
     return new Response(
-      'data: {"choices":[{"delta":{"content":"Tool finished cleanly and printed args [alpha]."}}]}\n\ndata: [DONE]\n\n',
+      'data: {"choices":[{"delta":{"content":"Halo! Aku Asta. [[MEMORY:preference|Selalu jawab santai]]"}}]}\n\ndata: [DONE]\n\n',
       { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
     );
   };
@@ -168,6 +189,38 @@ test('Tools registry routes and General Chat can execute whitelisted external No
     assert.equal(toolRuns.length, 1);
     assert.equal(toolRuns[0].stepName, 'chat_tool');
     assert.equal(toolRuns[0].status, 'success');
+
+    // 5. Auto-learns nickname ("Asta") + [[MEMORY:...]] tag across sessions
+    const teachRes = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { message: 'Nama panggilanmu sekarang Asta ya' },
+    });
+    assert.equal(teachRes.statusCode, 201);
+    assert.equal(teachRes.json().message.content, 'Halo! Aku Asta.');
+
+    const memListRes = await app.inject({ method: 'GET', url: '/api/memories' });
+    assert.equal(memListRes.statusCode, 200);
+    const memories = memListRes.json();
+    assert.ok(memories.some((m: { content: string }) => m.content.includes('Asta')));
+    assert.ok(memories.some((m: { content: string }) => m.content.includes('Selalu jawab santai')));
+
+    // New independent chat session automatically receives learned memory
+    const nextChatRes = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { message: 'Halo' },
+    });
+    assert.equal(nextChatRes.statusCode, 201);
+    assert.ok(observedSystemPrompts.at(-1)?.includes('Asta'));
+    assert.ok(observedSystemPrompts.at(-1)?.includes('Selalu jawab santai'));
+
+    // Manual delete works
+    const delMemRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/memories/${memories[0].id}`,
+    });
+    assert.equal(delMemRes.statusCode, 200);
   } finally {
     await app.close();
     db.close();

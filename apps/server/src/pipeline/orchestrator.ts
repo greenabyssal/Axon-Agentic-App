@@ -24,6 +24,11 @@ import {
   buildCapabilityGuidance,
   collectCapabilitySnapshot,
 } from './capabilityAdvisor.js';
+import {
+  extractAndStripMemoryTags,
+  extractDirectMemoryFromUserMessage,
+  formatMemoriesForPrompt,
+} from './memory.js';
 
 export function parseToolCallFromLlm(text: string): { name: string; args: string[] } | null {
   let candidate: string | null = null;
@@ -433,9 +438,13 @@ export class AnalysisOrchestrator {
     }
 
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
-    const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt, {
-      excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
-    });
+    const memPrompt = formatMemoriesForPrompt(this.db.listMemories(15));
+    const systemPrompt = this.skillsManager.buildSystemPrompt(
+      `${profile.systemPrompt}${memPrompt}`,
+      {
+        excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
+      }
+    );
     const contextPrompt = formatSignalContext(signal);
 
     signal = this.db.updateSignal(signalId, { status: 'analyzing', filterReason: null })!;
@@ -606,6 +615,12 @@ export class AnalysisOrchestrator {
     });
     this.wsHub.broadcast({ type: 'chat:start', payload: { message: userMsg } });
 
+    // Learn explicit nicknames or persistent preferences immediately so this turn already uses them
+    const directMem = extractDirectMemoryFromUserMessage(userMessage);
+    if (directMem) {
+      this.db.upsertMemory(directMem);
+    }
+
     const history = this.db
       .listChatMessages(signalId)
       .filter(
@@ -670,21 +685,27 @@ After the tool output is returned, summarize the result clearly for the user.`
       /VERDICT\s*:\s*BULLISH/i.test(profile.systemPrompt) ||
       /Always start your very first line/i.test(profile.systemPrompt);
 
+    const memBlock = formatMemoriesForPrompt(this.db.listMemories(15));
+    const memoryLearnRule =
+      signal.agentType === 'chat'
+        ? `\n\nADAPTIVE MEMORY RULE: If the user tells you a persistent personal preference, nickname, tone, or recurring rule to remember across sessions, append a hidden tag [[MEMORY:persona|<concise note>]] or [[MEMORY:preference|<concise note>]] at the very end of your reply.`
+        : '';
+
     const chatPersonaPrompt = looksLikeCryptoTemplate
-      ? `You are Axon, a warm, natural, fast local AI assistant and co-builder.
-Reply concisely and conversationally in the user's language (for casual greetings like "Halo", answer warmly right away, e.g. "Halo! Ada yang bisa kubantu hari ini?").`
-      : profile.systemPrompt;
+      ? `You are a warm, sharp, natural local AI co-builder and brainstorming partner.
+Reply conversationally in the user's language: greet casually on simple greetings (like "Halo! Ada yang bisa kubantu?"), and during brainstorming or discussion, offer creative angles, practical options, and thoughtful follow-up questions.${memBlock}${memoryLearnRule}`
+      : `${profile.systemPrompt}${memBlock}${memoryLearnRule}`;
 
     const videoPersonaPrompt = looksLikeCryptoTemplate
-      ? 'You are Axon, a sharp short-form video editor and audio planning assistant.'
-      : profile.systemPrompt;
+      ? `You are a sharp short-form video editor and audio planning assistant.${memBlock}`
+      : `${profile.systemPrompt}${memBlock}`;
 
     const baseSystemPrompt =
       signal.agentType === 'chat'
         ? `${chatPersonaPrompt}${capGuidance}${toolCallingProtocol}`
         : signal.agentType === 'video_clip'
           ? `${videoPersonaPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
-          : `${profile.systemPrompt}${capGuidance}${toolCallingProtocol}`;
+          : `${profile.systemPrompt}${memBlock}${capGuidance}${toolCallingProtocol}`;
 
     const systemPrompt =
       signal.agentType === 'chat'
@@ -853,6 +874,12 @@ Reply concisely and conversationally in the user's language (for casual greeting
         finalFullText = fullText;
         break;
       }
+
+      const { cleanText, extracted } = extractAndStripMemoryTags(finalFullText);
+      for (const mem of extracted) {
+        this.db.upsertMemory(mem);
+      }
+      finalFullText = cleanText || finalFullText;
 
       this.db.updateChatMessageContent(assistantMsg.id, finalFullText);
       if (signal.agentType === 'video_clip' && signal.videoJob) {

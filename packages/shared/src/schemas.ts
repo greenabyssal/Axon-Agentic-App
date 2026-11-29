@@ -467,3 +467,20 @@ export const CapabilitySummarySchema = z.object({
   ),
 });
 export type CapabilitySummary = z.infer<typeof CapabilitySummarySchema>;
+
+export const MemoryCategorySchema = z.enum(['persona', 'preference', 'workflow', 'fact']);
+export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
+
+export const UserMemoryInputSchema = z.object({
+  category: MemoryCategorySchema.default('preference'),
+  content: z.string().trim().min(1).max(400),
+  source: z.enum(['auto', 'manual']).default('manual'),
+});
+export type UserMemoryInput = z.infer<typeof UserMemoryInputSchema>;
+
+export const UserMemoryRecordSchema = UserMemoryInputSchema.extend({
+  id: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type UserMemoryRecord = z.infer<typeof UserMemoryRecordSchema>;

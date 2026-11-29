@@ -20,6 +20,7 @@ import type { WsHub } from '../ws/hub.js';
 import type { SkillsManager } from '../skills/manager.js';
 import { streamCompletion } from '../llm/client.js';
 import { adviseOnError, collectCapabilitySnapshot } from '../pipeline/capabilityAdvisor.js';
+import { formatMemoriesForPrompt } from '../pipeline/memory.js';
 import { AudioGeneratorBridge, resolveGeminiAudioKey } from './audioGenerator.js';
 import { MediaRunner } from './runner.js';
 import {
@@ -421,8 +422,9 @@ export class VideoClipOrchestrator {
       this.activeAborts.set(signal.id, controller);
       let streamedText = '';
 
+      const memBlock = formatMemoriesForPrompt(this.db.listMemories(15));
       const systemPrompt = this.skillsManager.buildSystemPrompt(
-        `${profile.systemPrompt}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`,
+        `${profile.systemPrompt}${memBlock}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`,
         { excludeSlugs: new Set(['memecoin-momentum', 'rug-risk-checklist']) }
       );
       const hasAudioSkill = this.skillsManager

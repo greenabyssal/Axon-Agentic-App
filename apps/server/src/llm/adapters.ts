@@ -132,7 +132,8 @@ export function buildAdapterRequest(params: {
 
 export async function consumeSseStream(
   body: ReadableStream<Uint8Array>,
-  onDataPayload: (payload: string) => void
+  onDataPayload: (payload: string) => void,
+  onBytes?: () => void
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -149,6 +150,7 @@ export async function consumeSseStream(
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    onBytes?.();
     buffer += decoder.decode(value, { stream: true });
     let nlIdx = buffer.indexOf('\n');
     while (nlIdx !== -1) {

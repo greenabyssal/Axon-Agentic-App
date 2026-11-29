@@ -15,6 +15,8 @@ import type {
   TelegramDialog,
   TelegramStatus,
   ToolRunRecord,
+  UserMemoryInput,
+  UserMemoryRecord,
   VideoJobInput,
 } from '@agentapp/shared';
 
@@ -217,4 +219,14 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ args }) }
     ),
   getCapabilities: () => request<CapabilitySummary>('/api/capabilities'),
+
+  // Persistent User Memory
+  listMemories: () => request<UserMemoryRecord[]>('/api/memories'),
+  saveMemory: (input: UserMemoryInput) =>
+    request<UserMemoryRecord>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteMemory: (id: string) =>
+    request<{ ok: boolean }>(`/api/memories/${id}`, { method: 'DELETE' }),
 };

@@ -140,6 +140,10 @@ test('capabilityAdvisor provides solution-first advice and capability summary', 
   assert.ok(bgmAdvice.includes('Google AI Studio'));
   assert.ok(bgmAdvice.includes('SFX prosedural'));
 
+  const timeoutAdvice = adviseOnError('LLM stream stalled for 90s without output.');
+  assert.ok(timeoutAdvice.includes('LLM Providers'));
+  assert.ok(timeoutAdvice.includes('kirim ulang'));
+
   const guidance = buildCapabilityGuidance({
     activeProfile: { name: 'Local', providerType: 'openai-compatible', model: 'gpt-4o-mini' },
     hasGeminiAudioKey: false,

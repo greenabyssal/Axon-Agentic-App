@@ -163,6 +163,10 @@ export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot
     return `${msg}\n\nSolusi: Kuota/rate-limit API provider sedang penuh. Tunggu sebentar, atau ganti ke profile LLM / model cadangan di Settings -> LLM Providers.`;
   }
 
+  if (lower.includes('stalled') || lower.includes('timed out') || lower.includes('timeout')) {
+    return `${msg}\n\nSolusi:\n1. Provider/proxy API sedang lambat atau fase thinking terlalu lama — coba kirim ulang pesanmu.\n2. Atau ganti sementara ke model/profile LLM lain yang lebih cepat di Settings -> LLM Providers.\n3. Pastikan koneksi internet/proxy API stabil.`;
+  }
+
   if (cap && (!cap.binaries?.ffmpeg || !cap.activeProfile)) {
     return `${msg}\n\nSolusi: Cek kesiapan LLM & binaries di Settings (LLM Providers / Media & STT) sebelum menjalankan ulang.`;
   }

@@ -12,6 +12,7 @@ import {
   type FilterSettings,
   type LlmProviderType,
   type MediaSettings,
+  type MemoryCategory,
   type RegisteredToolInput,
   type RegisteredToolRecord,
   type SignalRecord,
@@ -21,6 +22,8 @@ import {
   type SkillSource,
   type ToolRunnerType,
   type ToolRunRecord,
+  type UserMemoryInput,
+  type UserMemoryRecord,
   type ToolStepName,
   type ToolStepStatus,
   type VideoJobSnapshot,
@@ -172,6 +175,15 @@ export class AppDatabase {
         default_args_json TEXT NOT NULL DEFAULT '[]',
         timeout_ms INTEGER NOT NULL DEFAULT 30000,
         enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_memories (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL DEFAULT 'preference',
+        content TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'auto',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -869,6 +881,73 @@ export class AppDatabase {
 
   deleteTool(id: string): boolean {
     const res = this.db.prepare('DELETE FROM registered_tools WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  // --- Persistent User Memories ---
+
+  listMemories(limit = 50): UserMemoryRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM user_memories ORDER BY updated_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      category: r.category as MemoryCategory,
+      content: String(r.content),
+      source: (r.source === 'manual' ? 'manual' : 'auto') as 'auto' | 'manual',
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  upsertMemory(input: UserMemoryInput): UserMemoryRecord {
+    const cleanContent = input.content.trim();
+    const now = new Date().toISOString();
+    const existingAll = this.listMemories(200);
+
+    // Replace existing persona naming rule or exact duplicate content
+    const match =
+      input.category === 'persona' && /nickname|panggilan/i.test(cleanContent)
+        ? existingAll.find(
+            (m) => m.category === 'persona' && /nickname|panggilan/i.test(m.content)
+          )
+        : existingAll.find(
+            (m) =>
+              m.category === input.category &&
+              m.content.toLowerCase() === cleanContent.toLowerCase()
+          );
+
+    if (match) {
+      this.db
+        .prepare('UPDATE user_memories SET content = ?, source = ?, updated_at = ? WHERE id = ?')
+        .run(cleanContent, input.source ?? 'auto', now, match.id);
+      return {
+        ...match,
+        content: cleanContent,
+        source: input.source ?? 'auto',
+        updatedAt: now,
+      };
+    }
+
+    const id = crypto.randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO user_memories (id, category, content, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.category, cleanContent, input.source ?? 'auto', now, now);
+    return {
+      id,
+      category: input.category,
+      content: cleanContent,
+      source: input.source ?? 'auto',
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  deleteMemory(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM user_memories WHERE id = ?').run(id);
     return res.changes > 0;
   }
 }

@@ -117,27 +117,31 @@ export async function streamCompletion(
       return { fullText };
     }
 
-    await consumeSseStream(response.body, (dataPayload) => {
-      resetTimer();
-      let delta = '';
-      try {
-        delta = spec.parseSseData(dataPayload);
-      } catch (err) {
-        if (err instanceof SyntaxError) {
-          return; // Ignore non-JSON keepalive lines
+    await consumeSseStream(
+      response.body,
+      (dataPayload) => {
+        resetTimer();
+        let delta = '';
+        try {
+          delta = spec.parseSseData(dataPayload);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            return; // Ignore non-JSON keepalive lines
+          }
+          throw new Error(
+            redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+          );
         }
-        throw new Error(
-          redactSecrets(err instanceof Error ? err.message : String(err), secrets)
-        );
-      }
-      if (delta) {
-        fullText += delta;
-        params.onChunk(delta);
-      } else if (params.profile.providerType === 'openai-compatible') {
-        const r = extractReasoningFallback(dataPayload);
-        if (r) reasoningFallback += r;
-      }
-    });
+        if (delta) {
+          fullText += delta;
+          params.onChunk(delta);
+        } else if (params.profile.providerType === 'openai-compatible') {
+          const r = extractReasoningFallback(dataPayload);
+          if (r) reasoningFallback += r;
+        }
+      },
+      resetTimer
+    );
 
     if (!fullText && reasoningFallback.trim()) {
       fullText = reasoningFallback.trim();
