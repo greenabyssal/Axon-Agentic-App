@@ -202,12 +202,15 @@ function ActionApprovalCard({
   const [open, setOpen] = useState(isPending);
   const isRunCmd = act.actionType === 'run_command';
   const isSaveSkill = act.actionType === 'save_skill';
+  const isSaveMemory = act.actionType === 'save_memory';
   const isBusy = busyActionId === act.id || act.status === 'approved';
   const summaryTarget = isRunCmd
     ? act.payload.command
     : isSaveSkill
       ? act.payload.skillSlug
-      : act.payload.skillUrl;
+      : isSaveMemory
+        ? act.payload.memoryContent
+        : act.payload.skillUrl;
 
   return (
     <div
@@ -275,7 +278,12 @@ function ActionApprovalCard({
               {`> ${act.payload.command}`}
             </pre>
           )}
-          {!isRunCmd && !isSaveSkill && act.payload.skillUrl && (
+          {isSaveMemory && act.payload.memoryContent && (
+            <div className="mb-2.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[11px] whitespace-pre-wrap text-zinc-200">
+              {act.payload.memoryContent}
+            </div>
+          )}
+          {!isRunCmd && !isSaveSkill && !isSaveMemory && act.payload.skillUrl && (
             <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
               {act.payload.skillUrl}
             </div>
@@ -307,7 +315,7 @@ function ActionApprovalCard({
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : isRunCmd ? (
                   <Play className="h-3.5 w-3.5 fill-current" />
-                ) : isSaveSkill ? (
+                ) : isSaveSkill || isSaveMemory ? (
                   <Sparkles className="h-3.5 w-3.5" />
                 ) : (
                   <Download className="h-3.5 w-3.5" />
@@ -315,14 +323,16 @@ function ActionApprovalCard({
                 {isBusy
                   ? isRunCmd
                     ? 'Running…'
-                    : isSaveSkill
+                    : isSaveSkill || isSaveMemory
                       ? 'Saving…'
                       : 'Installing…'
                   : isRunCmd
                     ? 'Approve & Run'
                     : isSaveSkill
                       ? 'Approve & Save Skill'
-                      : 'Approve & Install'}
+                      : isSaveMemory
+                        ? 'Approve & Remember'
+                        : 'Approve & Install'}
               </button>
               <button
                 type="button"

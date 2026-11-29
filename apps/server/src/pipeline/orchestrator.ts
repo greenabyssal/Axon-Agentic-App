@@ -38,6 +38,7 @@ import {
   resolveAiAssistantName,
   selectRelevantMemories,
 } from './memory.js';
+import { RESPONSE_STYLE_RULES, VERSATILE_ASSISTANT_ROLE } from './responseStyle.js';
 
 export function sanitizeLeakedToolCallText(text: string): {
   cleaned: string;
@@ -506,7 +507,7 @@ export class AnalysisOrchestrator {
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
     const memPrompt = formatMemoriesForPrompt(this.db.listMemories(15));
     const systemPrompt = this.skillsManager.buildSystemPrompt(
-      `${profile.systemPrompt}${memPrompt}`,
+      `${profile.systemPrompt}\n\n${RESPONSE_STYLE_RULES}${memPrompt}`,
       {
         excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
       }
@@ -799,24 +800,23 @@ After output returns, summarize cleanly for the user.`
         ? `\n\nADAPTIVE SELF-LEARNING RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. When the user gives you a correction, praises a specific style/result, teaches a recurring rule, or confirms a winning workflow, append [[MEMORY:lesson|<concise actionable takeaway>]], [[MEMORY:workflow|<reusable workflow rule>]], [[MEMORY:preference|<preference>]], or [[MEMORY:persona|AI assistant name is <Name>]] at the very end. If a reusable multi-step playbook emerges and the user wants to keep it permanently, call propose_save_skill to create/update a SKILL.md.`
         : '';
 
-    const languageLockRule = `\n\nLANGUAGE & PRACTICALITY RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prioritize direct, practical answers over endless terminal verification.`;
+    const languageLockRule = `\n\nLANGUAGE RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}`;
 
     const chatPersonaPrompt = looksLikeCryptoTemplate
-      ? `You are ${aiName}, a warm, sharp, natural local AI co-builder and brainstorming partner.
-Your own name is "${aiName}" — refer to yourself as "${aiName}" when asked, and do NOT confuse "${aiName}" as the human user's name.
-Reply conversationally in the user's language: greet casually on simple greetings (like "Halo! Ada yang bisa kubantu?"), and during brainstorming or discussion, offer creative angles, practical options, and thoughtful follow-up questions.${languageLockRule}${memBlock}${memoryLearnRule}`
+      ? `${VERSATILE_ASSISTANT_ROLE(aiName)}
+Reply to simple greetings with one short friendly line in the user's language.${languageLockRule}${memBlock}${memoryLearnRule}`
       : `Your name as the AI assistant is "${aiName}".${languageLockRule}\n${profile.systemPrompt}${memBlock}${memoryLearnRule}`;
 
     const videoPersonaPrompt = looksLikeCryptoTemplate
-      ? `You are ${aiName}, a sharp short-form video editor and audio planning assistant.${memBlock}`
-      : `Your name as the AI assistant is "${aiName}".\n${profile.systemPrompt}${memBlock}`;
+      ? `You are ${aiName}, a sharp short-form video editor and audio planning assistant.${languageLockRule}${memBlock}`
+      : `Your name as the AI assistant is "${aiName}".${languageLockRule}\n${profile.systemPrompt}${memBlock}`;
 
     const baseSystemPrompt =
       signal.agentType === 'chat'
         ? `${chatPersonaPrompt}${capGuidance}${toolCallingProtocol}`
         : signal.agentType === 'video_clip'
           ? `${videoPersonaPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
-          : `${profile.systemPrompt}${memBlock}${capGuidance}${toolCallingProtocol}`;
+          : `${profile.systemPrompt}${languageLockRule}${memBlock}${capGuidance}${toolCallingProtocol}`;
 
     const systemPrompt =
       signal.agentType === 'chat'
@@ -1219,8 +1219,22 @@ Reply conversationally in the user's language: greet casually on simple greeting
       }
 
       const { cleanText, extracted } = extractAndStripMemoryTags(finalFullText);
-      for (const mem of extracted) {
-        this.db.upsertMemory(mem);
+      // Memory tags come from model output, which can be steered by untrusted content
+      // (Telegram posts, transcripts, GitHub skills, tool output). Anything saved here is
+      // injected into every future system prompt, so it needs the user's approval first.
+      const knownMemories = new Set(
+        this.db.listMemories(200).map((m) => m.content.trim().toLowerCase())
+      );
+      for (const mem of extracted.slice(0, 3)) {
+        if (knownMemories.has(mem.content.trim().toLowerCase())) continue;
+        const action = this.db.createPendingAction({
+          signalId,
+          actionType: 'save_memory',
+          title: `Save Memory (${mem.category})`,
+          description: 'The assistant wants to remember this in every future session.',
+          payload: { memoryCategory: mem.category, memoryContent: mem.content },
+        });
+        this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
       }
       finalFullText = cleanText || finalFullText;
 
@@ -1247,7 +1261,10 @@ Reply conversationally in the user's language: greet casually on simple greeting
         }
       }
       if (signal.agentType === 'video_clip' && signal.videoJob) {
-        const parsedClips = parseClipsFromLlm(finalFullText, signal.videoJob.durationSec);
+        const parsedClips = parseClipsFromLlm(finalFullText, signal.videoJob.durationSec, {
+          minClipSec: signal.videoJob.minClipSec,
+          maxClipSec: signal.videoJob.maxClipSec,
+        });
         if (parsedClips.length > 0) {
           const existingByKey = new Map(
             signal.videoJob.clips.map((c) => [`${c.startSec}:${c.endSec}:${c.title}`, c])
@@ -1341,6 +1358,18 @@ Reply conversationally in the user's language: greet casually on simple greeting
           outputObj: { slug: imported.slug, name: imported.name },
           durationMs: Date.now() - started,
         });
+      } else if (existing.actionType === 'save_memory') {
+        const content = (existing.payload.memoryContent ?? '').trim();
+        if (!content) throw new Error('Memory content is empty');
+        const saved = this.db.upsertMemory({
+          category: existing.payload.memoryCategory ?? 'preference',
+          content,
+          source: 'auto',
+        });
+        current = this.db.updatePendingAction(actionId, {
+          status: 'executed',
+          resultText: `Saved memory (${saved.category}): ${saved.content}`,
+        })!;
       } else if (existing.actionType === 'save_skill') {
         const slug = existing.payload.skillSlug ?? '';
         const rawMarkdown = existing.payload.skillMarkdown ?? '';

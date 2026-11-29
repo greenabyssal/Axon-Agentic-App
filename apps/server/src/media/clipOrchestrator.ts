@@ -33,39 +33,98 @@ import { transcribeAudioWithStt } from './stt.js';
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
 
+/**
+ * Pulls every complete top-level `{...}` object out of a JSON array, even when the array
+ * itself was cut off mid-way (model hit its token limit). Incomplete trailing objects are
+ * dropped instead of failing the whole parse.
+ */
+export function salvageJsonArrayObjects(text: string): unknown[] {
+  const startIdx = text.indexOf('[');
+  if (startIdx === -1) return [];
+  const out: unknown[] = [];
+  let depth = 0;
+  let objStart = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && objStart !== -1) {
+        try {
+          out.push(JSON.parse(text.slice(objStart, i + 1)));
+        } catch {
+          // Skip malformed object
+        }
+        objStart = -1;
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+  return out;
+}
+
+export interface ClipParseOptions {
+  minClipSec?: number;
+  maxClipSec?: number;
+  maxClips?: number;
+}
+
 export function parseClipsFromLlm(
   text: string,
-  durationSec: number | null
+  durationSec: number | null,
+  opts: ClipParseOptions = {}
 ): VideoClipCandidate[] {
-  let jsonCandidate: string | null = null;
+  let items: unknown[] = [];
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
-  if (fenced) {
-    jsonCandidate = fenced[1].trim();
-  } else {
-    const arrMatch = /\[\s*\{[\s\S]*?\}\s*\]/.exec(text);
-    if (arrMatch) jsonCandidate = arrMatch[0];
+  const arrMatch = /\[\s*\{[\s\S]*?\}\s*\]/.exec(text);
+  const candidate = fenced?.[1]?.trim() ?? arrMatch?.[0] ?? null;
+  if (candidate) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      // Fall through to salvage
+    }
   }
-  if (!jsonCandidate) return [];
+  if (items.length === 0) {
+    items = salvageJsonArrayObjects(text);
+  }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonCandidate);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
+  const hasDuration = Boolean(durationSec && durationSec > 0);
+  const maxSec = opts.maxClipSec && opts.maxClipSec > 0 ? opts.maxClipSec : null;
+  const minSec = opts.minClipSec && opts.minClipSec > 0 ? opts.minClipSec : null;
 
   const clips: VideoClipCandidate[] = [];
-  for (const item of parsed) {
+  for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     const startSec = Number(obj.startSec ?? obj.start);
     let endSec = Number(obj.endSec ?? obj.end);
     if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0) continue;
-    if (durationSec && durationSec > 0) {
-      endSec = Math.min(endSec, durationSec);
-    }
+    if (hasDuration && startSec >= durationSec!) continue;
+
+    // Enforce the user's clip length window
+    if (maxSec && endSec - startSec > maxSec) endSec = startSec + maxSec;
+    if (minSec && endSec - startSec < minSec) endSec = startSec + minSec;
+    if (hasDuration) endSec = Math.min(endSec, durationSec!);
     if (endSec <= startSec) continue;
+    // Still too short after extending (clip starts near the end of the video)
+    if (minSec && endSec - startSec < Math.min(minSec, hasDuration ? durationSec! : minSec) * 0.5) {
+      continue;
+    }
 
     const parsedAudio =
       obj.audioPlan && typeof obj.audioPlan === 'object'
@@ -89,7 +148,8 @@ export function parseClipsFromLlm(
     });
   }
 
-  return clips.sort((a, b) => b.score - a.score);
+  const sorted = clips.sort((a, b) => b.score - a.score);
+  return opts.maxClips && opts.maxClips > 0 ? sorted.slice(0, opts.maxClips) : sorted;
 }
 
 export class VideoClipOrchestrator {
@@ -455,41 +515,87 @@ Return a fenced \`\`\`json\`\`\` array FIRST with exact schema:
     "startSec": 12.5,
     "endSec": 48.0,
     "score": 92,
-    "hookReason": "Why this moment grabs attention"${audioSchemaLine}
+    "hookReason": "Why this moment grabs attention (max 15 words)"${audioSchemaLine}
   }
 ]
 
-After the JSON block, add a concise markdown summary explaining why each clip works.
+Rules: every clip MUST be ${input.minClipSec}-${input.maxClipSec}s long and start/end on sentence boundaries. Close the JSON array before writing anything else.
+After the JSON block, add one short line per clip (max 15 words) on why it works. No other prose.
 
 Timestamped transcript:
 ${formatTranscriptForLlm(segments)}`;
 
       const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+      const clipParseOpts: ClipParseOptions = {
+        minClipSec: input.minClipSec,
+        maxClipSec: input.maxClipSec,
+        maxClips: input.targetClipCount,
+      };
+      const streamToUi = (chunk: string) => {
+        streamedText += chunk;
+        this.wsHub.broadcast({
+          type: 'chat:chunk',
+          payload: { signalId: signal.id, messageId: assistantMsg.id, chunk },
+        });
+      };
       try {
-        const { fullText } = await streamCompletion({
+        let attempt = await streamCompletion({
           profile,
           apiKey,
           systemPrompt,
           messages: [{ role: 'user', content: userPrompt }],
           signal: controller.signal,
-          onChunk: (chunk) => {
-            streamedText += chunk;
-            this.wsHub.broadcast({
-              type: 'chat:chunk',
-              payload: { signalId: signal.id, messageId: assistantMsg.id, chunk },
-            });
-          },
+          onChunk: streamToUi,
           fetchImpl: this.fetchImpl,
         });
+        let fullText = attempt.fullText;
+        let clips = parseClipsFromLlm(fullText, currentJob.durationSec, clipParseOpts);
+        let retried = false;
 
-        const clips = parseClipsFromLlm(fullText, currentJob.durationSec);
+        // Output cut off or unparseable: retry once, JSON only, with more output room
+        if (clips.length === 0 && !controller.signal.aborted) {
+          retried = true;
+          const firstTruncated = attempt.truncated;
+          const retryMaxTokens = Math.min(32768, Math.max(profile.maxTokens, 4096));
+          streamToUi('\n\n_[Output tidak lengkap, mencoba ulang dengan format ringkas…]_\n\n');
+          attempt = await streamCompletion({
+            profile: { ...profile, maxTokens: retryMaxTokens },
+            apiKey,
+            systemPrompt,
+            messages: [
+              {
+                role: 'user',
+                content: `${userPrompt}\n\nIMPORTANT: Reply with ONLY the fenced json array. No summary, no other text.`,
+              },
+            ],
+            signal: controller.signal,
+            onChunk: streamToUi,
+            fetchImpl: this.fetchImpl,
+          });
+          fullText = attempt.fullText;
+          clips = parseClipsFromLlm(fullText, currentJob.durationSec, clipParseOpts);
+          if (clips.length === 0) {
+            this.db.updateChatMessageContent(assistantMsg.id, streamedText);
+            this.wsHub.broadcast({
+              type: 'chat:done',
+              payload: { signalId: signal.id, messageId: assistantMsg.id, content: streamedText },
+            });
+            const truncated = firstTruncated || attempt.truncated;
+            throw new Error(
+              truncated
+                ? `Model ${profile.model} kehabisan token output sebelum JSON klip selesai (max_tokens=${profile.maxTokens}, sudah dicoba ulang dengan ${retryMaxTokens}).\n\nSolusi: Naikkan Max Tokens ke ${Math.min(32768, retryMaxTokens * 2)} di Settings -> LLM Providers, atau pakai model non-reasoning (model "thinking" ikut menghabiskan token output).`
+                : `Model ${profile.model} tidak mengembalikan JSON klip yang valid (2x percobaan).\n\nSolusi: Ganti ke model yang lebih patuh format (mis. GPT-4o-mini, Claude Haiku, Gemini Flash) di Settings -> LLM Providers, lalu jalankan job ini lagi.`
+            );
+          }
+        }
+
         currentJob = { ...currentJob, clips };
         this.db.updateChatMessageContent(assistantMsg.id, fullText);
         this.recordToolStep({
           signalId: signal.id,
           stepName: 'llm_clip_detect',
           status: 'success',
-          outputObj: { clipsFound: clips.length },
+          outputObj: { clipsFound: clips.length, retried, finishReason: attempt.finishReason },
           durationMs: Date.now() - t2,
         });
 
@@ -509,7 +615,7 @@ ${formatTranscriptForLlm(segments)}`;
           const partial = streamedText.trim()
             ? `${streamedText}\n\n_[Stopped by user]_`
             : '_[Stopped by user]_';
-          const clips = parseClipsFromLlm(streamedText, currentJob.durationSec);
+          const clips = parseClipsFromLlm(streamedText, currentJob.durationSec, clipParseOpts);
           currentJob = { ...currentJob, clips };
           this.db.updateChatMessageContent(assistantMsg.id, partial);
           this.recordToolStep({

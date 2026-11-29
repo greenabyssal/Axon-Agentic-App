@@ -10,6 +10,7 @@ import { TelegramService } from './telegram/service.js';
 import { MediaRunner } from './media/runner.js';
 import { VideoClipOrchestrator } from './media/clipOrchestrator.js';
 import { buildApp } from './app.js';
+import { createApiToken, parseAllowedHostnamesEnv } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -65,6 +66,10 @@ async function main(): Promise<void> {
     mediaRunner,
     mediaDir,
     webDistDir,
+    security: {
+      apiToken: createApiToken(),
+      extraAllowedHostnames: parseAllowedHostnamesEnv(process.env.AXON_ALLOWED_HOSTS),
+    },
   });
 
   const shutdown = async () => {

@@ -140,6 +140,7 @@ test('Tools registry routes and General Chat can execute whitelisted external No
   });
 
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,
@@ -231,6 +232,28 @@ test('Tools registry routes and General Chat can execute whitelisted external No
     });
     assert.equal(teachRes.statusCode, 201);
     assert.equal(teachRes.json().message.content, 'Halo! Aku Asta.');
+
+    // Direct user statements are saved immediately; model-emitted [[MEMORY]] tags wait for approval
+    const beforeApproval = (await app.inject({ method: 'GET', url: '/api/memories' })).json();
+    assert.ok(beforeApproval.some((m: { content: string }) => m.content.includes('Asta')));
+    assert.equal(
+      beforeApproval.some((m: { content: string }) => m.content.includes('Selalu jawab santai')),
+      false
+    );
+    const teachDetail = (
+      await app.inject({ method: 'GET', url: `/api/signals/${teachRes.json().signal.id}` })
+    ).json();
+    const memAction = teachDetail.pendingActions.find(
+      (a: { actionType: string }) => a.actionType === 'save_memory'
+    );
+    assert.ok(memAction);
+    assert.equal(memAction.payload.memoryContent, 'Selalu jawab santai');
+    const approveMemRes = await app.inject({
+      method: 'POST',
+      url: `/api/actions/${memAction.id}/approve`,
+    });
+    assert.equal(approveMemRes.statusCode, 200);
+    assert.equal(approveMemRes.json().status, 'executed');
 
     const memListRes = await app.inject({ method: 'GET', url: '/api/memories' });
     assert.equal(memListRes.statusCode, 200);
@@ -343,6 +366,7 @@ test('General Chat supports browse_github_skills, propose_install_skill, and app
   });
 
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,
@@ -585,6 +609,7 @@ test('self-learning memory extracts lessons, deduplicates near-duplicates, ranks
     fetchImpl: fakeFetch,
   });
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,

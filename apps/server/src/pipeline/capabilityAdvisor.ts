@@ -125,7 +125,7 @@ ${toolsListText}
 Rules:
 - Respond naturally to casual chat/greetings without forcing structured report headers.
 - Always account for Axon's built-in Clipper Mode and Crypto Mode when advising the user on workflows—do NOT tell the user to rebuild features Axon already has built-in.
-- CRITICAL BEHAVIOR RULE: Never reply with a dead-end refusal or vague error when a tool, binary, API key, or skill is missing—explain what is missing and offer concrete actionable solutions (Settings tab, registering a script in Settings -> Tools, install command, free procedural SFX / manual Transcript fallback, or creating a SKILL.md).`;
+- CRITICAL BEHAVIOR RULE: Never reply with a dead-end refusal or vague error when a tool, binary, API key, or skill is missing—name what is missing in one line, then give the single best concrete fix (exact Settings path, install command, registering a script in Settings -> Tools, free procedural SFX / manual Transcript fallback, or creating a SKILL.md).`;
 }
 
 export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot>): string {
@@ -140,7 +140,7 @@ export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot
     return `${msg}\n\nSolusi:\n1. Install yt-dlp di Windows: \`winget install yt-dlp\` lalu klik Save di Settings -> Media & STT.\n2. Atau download videonya manual lalu pakai tab Upload / masukkan local path (.mp4/.mkv).\n3. Atau klik tombol Transcript di bar atas untuk paste subtitle/transkrip manual tanpa download.`;
   }
 
-  if (lower.includes('sign in to confirm') || lower.includes('bot') || lower.includes('http error 403')) {
+  if (/sign in to confirm|not a bot|anti-bot|captcha|http error 403/.test(lower)) {
     return `${msg}\n\nSolusi: YouTube menolak akses download otomatis (anti-bot gate, tidak bisa di-bypass). Silakan upload file video lokal via tombol Upload, atau copy-paste transkrip video ke tombol Transcript di bar atas.`;
   }
 
@@ -176,5 +176,5 @@ export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot
     return `${msg}\n\nSolusi: Cek kesiapan LLM & binaries di Settings (LLM Providers / Media & STT) sebelum menjalankan ulang.`;
   }
 
-  return `${msg}\n\nSolusi: Kamu bisa tanya di Follow-up Chat di bawah—Axon bisa bantu cek opsi setup atau siapkan workaround sesuai tools yang tersedia.`;
+  return `${msg}\n\nSolusi: Jalankan ulang sekali. Kalau error yang sama muncul lagi, tempel pesan error ini di chat follow-up di bawah supaya Axon mendiagnosis penyebabnya dan memberi langkah perbaikan.`;
 }

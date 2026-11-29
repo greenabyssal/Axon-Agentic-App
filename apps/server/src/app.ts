@@ -18,6 +18,7 @@ import { registerSignalsRoutes } from './routes/signals.js';
 import { registerTelegramRoutes } from './routes/telegram.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerToolsRoutes } from './routes/tools.js';
+import { registerLocalSecurity, type LocalSecurityOptions } from './security.js';
 
 export interface AppDependencies {
   db: AppDatabase;
@@ -31,10 +32,19 @@ export interface AppDependencies {
   mediaDir?: string;
   webDistDir?: string;
   fetchImpl?: typeof fetch;
+  /**
+   * Host/Origin/session-token guard. Pass `false` only in tests that drive the app
+   * through `app.inject` and are not exercising the guard itself.
+   */
+  security: LocalSecurityOptions | false;
 }
 
 export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
+
+  if (deps.security !== false) {
+    registerLocalSecurity(app, deps.security);
+  }
 
   await app.register(websocket);
   await app.register(multipart, { limits: { fileSize: 500 * 1024 * 1024 } });

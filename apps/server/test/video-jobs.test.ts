@@ -152,6 +152,7 @@ test('VideoClipOrchestrator & media routes create video job, render MP4, serve f
   });
 
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,

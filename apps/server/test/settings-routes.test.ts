@@ -18,7 +18,7 @@ test('GET /api/health returns ok', async () => {
   db.migrate();
   const vault = new SecretVault(dir);
   const wsHub = new WsHub();
-  const app = await buildApp({ db, vault, wsHub });
+  const app = await buildApp({ security: false, db, vault, wsHub });
 
   try {
     const res = await app.inject({ method: 'GET', url: '/api/health' });
@@ -37,7 +37,7 @@ test('LLM profile routes store key in vault and never expose raw apiKey', async 
   db.migrate();
   const vault = new SecretVault(dir);
   const wsHub = new WsHub();
-  const app = await buildApp({ db, vault, wsHub });
+  const app = await buildApp({ security: false, db, vault, wsHub });
 
   try {
     const rawKey = 'sk-test-secret-12345678';
@@ -103,7 +103,7 @@ test('Filter routes read and persist filter thresholds', async () => {
   db.migrate();
   const vault = new SecretVault(dir);
   const wsHub = new WsHub();
-  const app = await buildApp({ db, vault, wsHub });
+  const app = await buildApp({ security: false, db, vault, wsHub });
 
   try {
     const putRes = await app.inject({

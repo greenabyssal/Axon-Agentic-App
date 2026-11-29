@@ -60,3 +60,5 @@ npm test
 
 - Never commit or share your local `data/` directory (`data/agentapp.db`, `data/secrets.enc.json`, `data/.master.key`, `data/media/`). It is excluded by `.gitignore`.
 - Axon binds to `127.0.0.1:3456` by default for local single-user use.
+- The local API is hardened against other websites in your browser: requests whose `Host` or `Origin` is not `127.0.0.1` / `localhost` are rejected (blocks DNS rebinding and cross-site WebSocket/CSRF), and every state-changing `/api` call plus the `/ws` stream needs a random per-launch session token that only the Axon UI can read. If you deliberately expose Axon on a LAN name, list it in `AXON_ALLOWED_HOSTS`.
+- Memories the AI proposes via `[[MEMORY:...]]` tags are shown as approval cards and are only saved after you click **Approve & Remember**, so injected content (Telegram posts, transcripts, GitHub skills) cannot silently persist into future prompts.
