@@ -162,6 +162,7 @@ export class VideoClipOrchestrator {
   private readonly mediaDir: string;
   private readonly fetchImpl?: typeof fetch;
   private readonly activeAborts = new Map<string, AbortController>();
+  private readonly busyClips = new Set<string>();
 
   constructor(deps: {
     db: AppDatabase;
@@ -191,6 +192,47 @@ export class VideoClipOrchestrator {
     if (!ctrl) return false;
     ctrl.abort();
     return true;
+  }
+
+  /** Folder that holds the rendered MP4s of one job. */
+  getClipsDir(signalId: string): string {
+    return path.join(this.mediaDir, 'clips', signalId);
+  }
+
+  /** True while a render or audio mix is running for this clip (UI button or chat tool). */
+  isClipBusy(signalId: string, clipId: string): boolean {
+    return this.busyClips.has(`${signalId}:${clipId}`);
+  }
+
+  private acquireClip(signalId: string, clipId: string): () => void {
+    const key = `${signalId}:${clipId}`;
+    if (this.busyClips.has(key)) {
+      throw new Error('This clip is already rendering or mixing. Wait for it to finish, then try again.');
+    }
+    this.busyClips.add(key);
+    return () => this.busyClips.delete(key);
+  }
+
+  /**
+   * Re-reads the job from the DB before writing, so a long render never overwrites clip edits
+   * (or other renders) that landed while it was running. Clips removed meanwhile stay removed.
+   */
+  private patchClip(
+    signalId: string,
+    clipId: string | null,
+    patch: Partial<VideoClipCandidate>,
+    jobPatch: Partial<VideoJobSnapshot> = {}
+  ): SignalRecord | null {
+    const current = this.db.getSignal(signalId);
+    if (!current?.videoJob) return null;
+    const clips = clipId
+      ? current.videoJob.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c))
+      : current.videoJob.clips;
+    const updated = this.db.updateSignal(signalId, {
+      videoJob: { ...current.videoJob, ...jobPatch, clips },
+    });
+    if (updated) this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: updated } });
+    return updated;
   }
 
   private recordToolStep(input: {
@@ -240,7 +282,15 @@ export class VideoClipOrchestrator {
     return resolved;
   }
 
-  async startVideoJob(input: VideoJobInput): Promise<SignalRecord> {
+  async startVideoJob(
+    input: VideoJobInput,
+    opts: {
+      /** General Chat session that asked for this job (shown there as a linked card). */
+      sourceChatId?: string;
+      /** Called once the job's own session exists, before the long pipeline runs. */
+      onCreated?: (signal: SignalRecord) => void;
+    } = {}
+  ): Promise<SignalRecord> {
     const profile = this.db.getActiveProfile();
     if (!profile) {
       throw new Error('Configure and activate an LLM profile in Settings first');
@@ -279,6 +329,7 @@ export class VideoClipOrchestrator {
       transcriptSegments: [],
       clips: [],
       customPrompt: input.customPrompt?.trim() || null,
+      sourceChatId: opts.sourceChatId ?? null,
     };
 
     let signal = this.db.createSignal({
@@ -296,6 +347,7 @@ export class VideoClipOrchestrator {
       videoJob: initialJob,
     });
     this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
+    opts.onCreated?.(signal);
 
     const mediaCfg = this.db.getMediaSettings();
     const jobWorkDir = path.join(this.mediaDir, 'jobs', signal.id);
@@ -684,27 +736,34 @@ ${formatTranscriptForLlm(segments)}`;
   }
 
   async renderClip(signalId: string, clipId: string): Promise<SignalRecord> {
-    let signal = this.db.getSignal(signalId);
-    if (!signal || signal.agentType !== 'video_clip' || !signal.videoJob) {
+    const existing = this.db.getSignal(signalId);
+    if (!existing || existing.agentType !== 'video_clip' || !existing.videoJob) {
       throw new Error('Video clip job not found');
     }
-    let job = signal.videoJob;
-    const clipIdx = job.clips.findIndex((c) => c.id === clipId);
-    if (clipIdx === -1) {
+    if (!existing.videoJob.clips.some((c) => c.id === clipId)) {
       throw new Error('Clip candidate not found');
     }
+    const release = this.acquireClip(signalId, clipId);
+    try {
+      return await this.renderClipLocked(existing, clipId);
+    } finally {
+      release();
+    }
+  }
+
+  private async renderClipLocked(initial: SignalRecord, clipId: string): Promise<SignalRecord> {
+    const signalId = initial.id;
+    let signal = initial;
+    let job = initial.videoJob!;
+    const clipIdx = job.clips.findIndex((c) => c.id === clipId);
 
     const mediaCfg = this.db.getMediaSettings();
     const jobWorkDir = path.join(this.mediaDir, 'jobs', signal.id);
     const clipsOutDir = path.join(this.mediaDir, 'clips', signal.id);
     fs.mkdirSync(clipsOutDir, { recursive: true });
 
-    const setClipState = (patch: Partial<VideoClipCandidate>) => {
-      const clips = [...job.clips];
-      clips[clipIdx] = { ...clips[clipIdx], ...patch };
-      job = { ...job, clips };
-      signal = this.db.updateSignal(signalId, { videoJob: job })!;
-      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+    const setClipState = (patch: Partial<VideoClipCandidate>, jobPatch?: Partial<VideoJobSnapshot>) => {
+      signal = this.patchClip(signalId, clipId, patch, jobPatch) ?? signal;
     };
 
     setClipState({ status: 'rendering', errorMessage: null });
@@ -728,13 +787,14 @@ ${formatTranscriptForLlm(segments)}`;
           jobWorkDir
         );
         const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, downloaded);
-        job = {
-          ...job,
+        const sourcePatch = {
           sourceVideoPath: downloaded,
           durationSec: probe.durationSec ?? job.durationSec,
           width: probe.width,
           height: probe.height,
         };
+        job = { ...job, ...sourcePatch };
+        setClipState({}, sourcePatch);
       }
 
       const clip = job.clips[clipIdx];
@@ -800,11 +860,11 @@ ${formatTranscriptForLlm(segments)}`;
     }
     let latest = signal;
     for (const clip of signal.videoJob.clips) {
-      if (clip.status !== 'ready') {
+      if (clip.status !== 'ready' && !this.isClipBusy(signalId, clip.id)) {
         latest = await this.renderClip(signalId, clip.id);
       }
     }
-    return latest;
+    return this.db.getSignal(signalId) ?? latest;
   }
 
   async mixClipAudio(
@@ -812,15 +872,30 @@ ${formatTranscriptForLlm(segments)}`;
     clipId: string,
     opts: Partial<MixClipAudioInput> = {}
   ): Promise<SignalRecord> {
-    let signal = this.db.getSignal(signalId);
-    if (!signal || signal.agentType !== 'video_clip' || !signal.videoJob) {
+    const existing = this.db.getSignal(signalId);
+    if (!existing || existing.agentType !== 'video_clip' || !existing.videoJob) {
       throw new Error('Video clip job not found');
     }
-    let job = signal.videoJob;
-    const clipIdx = job.clips.findIndex((c) => c.id === clipId);
-    if (clipIdx === -1) {
+    if (!existing.videoJob.clips.some((c) => c.id === clipId)) {
       throw new Error('Clip candidate not found');
     }
+    const release = this.acquireClip(signalId, clipId);
+    try {
+      return await this.mixClipAudioLocked(existing, clipId, opts);
+    } finally {
+      release();
+    }
+  }
+
+  private async mixClipAudioLocked(
+    initial: SignalRecord,
+    clipId: string,
+    opts: Partial<MixClipAudioInput>
+  ): Promise<SignalRecord> {
+    const signalId = initial.id;
+    let signal = initial;
+    const job = initial.videoJob!;
+    const clipIdx = job.clips.findIndex((c) => c.id === clipId);
     const clip = job.clips[clipIdx];
     if (clip.status !== 'ready' || !clip.outputFilename) {
       throw new Error('Render the MP4 clip first before mixing BGM/SFX.');
@@ -865,11 +940,7 @@ ${formatTranscriptForLlm(segments)}`;
     });
 
     const setClipState = (patch: Partial<VideoClipCandidate>) => {
-      const clips = [...job.clips];
-      clips[clipIdx] = { ...clips[clipIdx], ...patch };
-      job = { ...job, clips };
-      signal = this.db.updateSignal(signalId, { videoJob: job })!;
-      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+      signal = this.patchClip(signalId, clipId, patch) ?? signal;
     };
 
     try {

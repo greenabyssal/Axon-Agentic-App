@@ -226,6 +226,8 @@ export const VideoJobSnapshotSchema = z.object({
   transcriptSegments: z.array(TranscriptSegmentSchema),
   clips: z.array(VideoClipCandidateSchema),
   customPrompt: z.string().nullable().default(null),
+  /** General Chat session that started this job via start_video_clip_job (null when started from the Clipper UI). */
+  sourceChatId: z.string().nullable().optional(),
 });
 export type VideoJobSnapshot = z.infer<typeof VideoJobSnapshotSchema>;
 
@@ -337,6 +339,7 @@ export const ToolStepNameSchema = z.enum([
   'github_skills',
   'terminal_cmd',
   'mcp_tool',
+  'video_job',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 
