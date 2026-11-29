@@ -4,14 +4,17 @@ import {
   Bot,
   Coins,
   Film,
+  MessageSquare,
   PanelLeft,
   PanelRight,
+  Plus,
   Search,
   Settings,
   Sparkles,
   Upload,
   Wifi,
   WifiOff,
+  Wrench,
 } from 'lucide-react';
 import type {
   AgentType,
@@ -35,6 +38,7 @@ interface TopBarProps {
   onManualScan: (input: string) => Promise<void>;
   onCreateVideoJob: (input: VideoJobInput) => Promise<void>;
   onUploadVideo: (file: File) => Promise<string>;
+  onNewChat: () => void;
   onOpenSettings: (tab: SettingsTab) => void;
   onToggleFeedDrawer: () => void;
   onToggleContextDrawer: () => void;
@@ -53,6 +57,7 @@ export function TopBar({
   onManualScan,
   onCreateVideoJob,
   onUploadVideo,
+  onNewChat,
   onOpenSettings,
   onToggleFeedDrawer,
   onToggleContextDrawer,
@@ -145,7 +150,7 @@ export function TopBar({
           : 'bg-amber-400 animate-pulse';
 
   return (
-    <header className="border-b border-zinc-800 bg-zinc-950/95 px-3 py-2.5">
+    <header className="border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2.5 backdrop-blur-md">
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="flex items-center gap-2">
           <button
@@ -184,6 +189,22 @@ export function TopBar({
               type="button"
               onClick={() => {
                 setBarError(null);
+                onModeChange('chat');
+                onNewChat();
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                mode === 'chat'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span>Chat</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBarError(null);
                 onModeChange('crypto');
               }}
               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
@@ -213,7 +234,29 @@ export function TopBar({
           </div>
         </div>
 
-        {mode === 'crypto' ? (
+        {mode === 'chat' ? (
+          <div className="flex min-w-[200px] flex-1 items-center gap-2 text-xs text-zinc-400">
+            <span className="hidden truncate sm:inline">
+              General Agent Chat · Uses active skills &amp; registered tools
+            </span>
+            <button
+              type="button"
+              onClick={onNewChat}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-300 hover:bg-emerald-500/25"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSettings('tools')}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-300 hover:border-zinc-700"
+            >
+              <Wrench className="h-3.5 w-3.5 text-emerald-400" />
+              External Tools
+            </button>
+          </div>
+        ) : mode === 'crypto' ? (
           <form onSubmit={handleCryptoSubmit} className="flex min-w-[240px] flex-1 items-center gap-1.5">
             <div className="relative flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />

@@ -17,6 +17,7 @@ import { registerSkillsRoutes } from './routes/skills.js';
 import { registerSignalsRoutes } from './routes/signals.js';
 import { registerTelegramRoutes } from './routes/telegram.js';
 import { registerMediaRoutes } from './routes/media.js';
+import { registerToolsRoutes } from './routes/tools.js';
 
 export interface AppDependencies {
   db: AppDatabase;
@@ -65,6 +66,14 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
   if (deps.telegramService) {
     await registerTelegramRoutes(app, deps.telegramService);
   }
+
+  await registerToolsRoutes(app, {
+    db: deps.db,
+    vault: deps.vault,
+    skillsManager: deps.skillsManager,
+    mediaRunner: deps.mediaRunner,
+    telegramService: deps.telegramService,
+  });
 
   if (deps.videoOrchestrator && deps.mediaRunner && deps.mediaDir) {
     await registerMediaRoutes(app, {

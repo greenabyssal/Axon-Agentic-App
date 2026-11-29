@@ -1,4 +1,5 @@
 import type {
+  CapabilitySummary,
   ChatMessageRecord,
   FilterSettings,
   LlmProfileInput,
@@ -6,6 +7,8 @@ import type {
   MediaSettings,
   MediaSettingsPublic,
   MixClipAudioInput,
+  RegisteredToolInput,
+  RegisteredToolRecord,
   SignalRecord,
   SkillRecord,
   SkillSource,
@@ -55,6 +58,11 @@ export const api = {
     request<SignalRecord>(`/api/signals/${id}/refresh`, { method: 'POST', body: '{}' }),
   abortSignal: (id: string) =>
     request<{ aborted: boolean }>(`/api/signals/${id}/abort`, { method: 'POST', body: '{}' }),
+  startGeneralChat: (message: string) =>
+    request<{ signal: SignalRecord; message: ChatMessageRecord }>('/api/chats', {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
   sendFollowUpChat: (id: string, message: string) =>
     request<ChatMessageRecord>(`/api/signals/${id}/chat`, {
       method: 'POST',
@@ -188,4 +196,25 @@ export const api = {
     }),
   getClipFileUrl: (signalId: string, clipId: string, download = false) =>
     `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,
+
+  // Registered External Tools & Capabilities
+  listTools: () => request<RegisteredToolRecord[]>('/api/tools'),
+  createTool: (input: RegisteredToolInput) =>
+    request<RegisteredToolRecord>('/api/tools', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateTool: (id: string, patch: Partial<RegisteredToolInput>) =>
+    request<RegisteredToolRecord>(`/api/tools/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteTool: (id: string) =>
+    request<{ ok: boolean }>(`/api/tools/${id}`, { method: 'DELETE' }),
+  testTool: (id: string, args: string[] = []) =>
+    request<{ ok: boolean; stdout: string; stderr: string; durationMs: number }>(
+      `/api/tools/${id}/test`,
+      { method: 'POST', body: JSON.stringify({ args }) }
+    ),
+  getCapabilities: () => request<CapabilitySummary>('/api/capabilities'),
 };

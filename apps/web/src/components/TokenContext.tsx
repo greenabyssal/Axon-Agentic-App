@@ -14,7 +14,7 @@ export function TokenContext({ signal, refreshing, onRefresh }: TokenContextProp
 
   if (!signal) {
     return (
-      <aside className="flex h-full items-center justify-center border-l border-zinc-800 bg-zinc-950 p-6 text-center text-xs text-zinc-500">
+      <aside className="flex h-full items-center justify-center border-l border-zinc-800/80 bg-zinc-950/75 p-6 text-center text-xs text-zinc-500 backdrop-blur-md">
         Select a signal to inspect live Dexscreener metrics.
       </aside>
     );
@@ -26,7 +26,7 @@ export function TokenContext({ signal, refreshing, onRefresh }: TokenContextProp
   const buyPct = totalTx > 0 && h24 ? Math.round((h24.buys / totalTx) * 100) : 50;
 
   return (
-    <aside className="flex h-full flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-3.5">
+    <aside className="flex h-full flex-col overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/75 p-3.5 backdrop-blur-md">
       <div className="mb-3 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 className="truncate text-sm font-semibold text-zinc-100">

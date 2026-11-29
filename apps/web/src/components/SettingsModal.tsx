@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { Bot, Film, Filter, Send, Sparkles, X } from 'lucide-react';
+import { Bot, Film, Filter, Send, Sparkles, Wrench, X } from 'lucide-react';
 import type {
   FilterSettings,
   LlmProfilePublic,
   MediaSettingsPublic,
+  RegisteredToolRecord,
   SkillRecord,
   TelegramStatus,
 } from '@agentapp/shared';
@@ -12,8 +13,9 @@ import { SkillsTab } from './settings/SkillsTab';
 import { TelegramTab } from './settings/TelegramTab';
 import { FiltersTab } from './settings/FiltersTab';
 import { MediaTab } from './settings/MediaTab';
+import { ToolsTab } from './settings/ToolsTab';
 
-export type SettingsTab = 'llm' | 'skills' | 'media' | 'telegram' | 'filters';
+export type SettingsTab = 'llm' | 'skills' | 'tools' | 'media' | 'telegram' | 'filters';
 
 interface SettingsModalProps {
   open: boolean;
@@ -22,6 +24,7 @@ interface SettingsModalProps {
   onClose: () => void;
   profiles: LlmProfilePublic[];
   skills: SkillRecord[];
+  tools: RegisteredToolRecord[];
   mediaSettings: MediaSettingsPublic | null;
   telegramStatus: TelegramStatus;
   filters: FilterSettings;
@@ -35,6 +38,7 @@ export function SettingsModal({
   onClose,
   profiles,
   skills,
+  tools,
   mediaSettings,
   telegramStatus,
   filters,
@@ -104,7 +108,8 @@ export function SettingsModal({
           [
             ['llm', 'LLM Providers', Bot],
             ['skills', 'Skills (SKILL.md)', Sparkles],
-            ['media', 'Media & STT', Film],
+            ['tools', 'External Tools', Wrench],
+            ['media', 'Media & Audio', Film],
             ['telegram', 'Telegram Monitor', Send],
             ['filters', 'Crypto Filters', Filter],
           ] as const
@@ -128,6 +133,7 @@ export function SettingsModal({
       <div className="flex-1 overflow-y-auto p-5">
         {tab === 'llm' && <LlmTab profiles={profiles} onChanged={onReloadAll} />}
         {tab === 'skills' && <SkillsTab skills={skills} onChanged={onReloadAll} />}
+        {tab === 'tools' && <ToolsTab tools={tools} onChanged={onReloadAll} />}
         {tab === 'media' && <MediaTab mediaSettings={mediaSettings} onChanged={onReloadAll} />}
         {tab === 'telegram' && <TelegramTab status={telegramStatus} onChanged={onReloadAll} />}
         {tab === 'filters' && <FiltersTab filters={filters} onChanged={onReloadAll} />}

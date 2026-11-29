@@ -7,7 +7,7 @@ export const LlmProviderTypeSchema = z.enum([
 ]);
 export type LlmProviderType = z.infer<typeof LlmProviderTypeSchema>;
 
-export const DEFAULT_ANALYSIS_SYSTEM_PROMPT = `You are AgentApp, a sharp crypto token & memecoin analyst.
+export const DEFAULT_ANALYSIS_SYSTEM_PROMPT = `You are Axon, a sharp local AI agent studio assistant.
 Analyze the provided Telegram signal context and live Dexscreener market metrics.
 Always start your very first line with exactly one verdict tag:
 VERDICT: BULLISH
@@ -132,7 +132,7 @@ export const DexscreenerSnapshotSchema = z.object({
 });
 export type DexscreenerSnapshot = z.infer<typeof DexscreenerSnapshotSchema>;
 
-export const AgentTypeSchema = z.enum(['crypto', 'video_clip']);
+export const AgentTypeSchema = z.enum(['crypto', 'video_clip', 'chat']);
 export type AgentType = z.infer<typeof AgentTypeSchema>;
 
 export const VideoSourceTypeSchema = z.enum(['youtube', 'local_path', 'upload']);
@@ -272,7 +272,7 @@ export const MediaSettingsPublicSchema = z.object({
 });
 export type MediaSettingsPublic = z.infer<typeof MediaSettingsPublicSchema>;
 
-export const SignalSourceTypeSchema = z.enum(['telegram', 'manual', 'video']);
+export const SignalSourceTypeSchema = z.enum(['telegram', 'manual', 'video', 'chat']);
 export type SignalSourceType = z.infer<typeof SignalSourceTypeSchema>;
 
 export const SignalStatusSchema = z.enum([
@@ -326,6 +326,7 @@ export const ToolStepNameSchema = z.enum([
   'llm_clip_detect',
   'ffmpeg_render',
   'audio_mix',
+  'chat_tool',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 
@@ -409,3 +410,60 @@ export const TelegramDialogSchema = z.object({
   isWatched: z.boolean(),
 });
 export type TelegramDialog = z.infer<typeof TelegramDialogSchema>;
+
+export const ToolRunnerTypeSchema = z.enum(['node', 'python', 'executable']);
+export type ToolRunnerType = z.infer<typeof ToolRunnerTypeSchema>;
+
+export const RegisteredToolInputSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, 'Use lowercase letters, numbers, underscores, or hyphens'),
+  description: z.string().trim().min(1).max(500),
+  runner: ToolRunnerTypeSchema.default('node'),
+  executablePath: z.string().trim().max(500).default(''),
+  scriptPath: z.string().trim().max(500).default(''),
+  workingDir: z.string().trim().max(500).default(''),
+  defaultArgs: z.array(z.string().max(500)).max(24).default([]),
+  timeoutMs: z.number().int().min(1000).max(300_000).default(30_000),
+  enabled: z.boolean().default(true),
+});
+export type RegisteredToolInput = z.infer<typeof RegisteredToolInputSchema>;
+
+export const RegisteredToolRecordSchema = RegisteredToolInputSchema.extend({
+  id: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type RegisteredToolRecord = z.infer<typeof RegisteredToolRecordSchema>;
+
+export const CapabilitySummarySchema = z.object({
+  activeProfile: z
+    .object({
+      name: z.string(),
+      providerType: z.string(),
+      model: z.string(),
+    })
+    .nullable(),
+  hasGeminiAudioKey: z.boolean(),
+  hasSttConfigured: z.boolean(),
+  binaries: z.object({
+    ffmpeg: z.boolean(),
+    ffprobe: z.boolean(),
+    ytDlp: z.boolean(),
+  }),
+  enabledSkillSlugs: z.array(z.string()),
+  telegramConnected: z.boolean(),
+  registeredTools: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      description: z.string(),
+      runner: ToolRunnerTypeSchema,
+      enabled: z.boolean(),
+    })
+  ),
+});
+export type CapabilitySummary = z.infer<typeof CapabilitySummarySchema>;

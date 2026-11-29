@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Coins, Film, Layers, Search } from 'lucide-react';
+import { Coins, Film, Layers, MessageSquare, Plus, Search } from 'lucide-react';
 import type { SignalRecord, SignalVerdict } from '@agentapp/shared';
 import { formatDurationSec, formatRelativeTime, formatUsd, shortAddress } from '../lib/format';
 
@@ -7,9 +7,10 @@ interface SignalFeedProps {
   signals: SignalRecord[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onNewChat: () => void;
 }
 
-type FilterChip = 'all' | 'crypto' | 'video_clip' | 'pending' | 'filtered_out';
+type FilterChip = 'all' | 'chat' | 'crypto' | 'video_clip' | 'pending' | 'filtered_out';
 
 const VERDICT_BADGE: Record<SignalVerdict, string> = {
   BULLISH: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
@@ -18,19 +19,21 @@ const VERDICT_BADGE: Record<SignalVerdict, string> = {
   UNKNOWN: 'bg-zinc-800 text-zinc-400 border-zinc-700',
 };
 
-export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
+export function SignalFeed({ signals, selectedId, onSelect, onNewChat }: SignalFeedProps) {
   const [query, setQuery] = useState('');
   const [chip, setChip] = useState<FilterChip>('all');
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return signals.filter((s) => {
+      if (chip === 'chat' && s.agentType !== 'chat') return false;
       if (chip === 'crypto' && s.agentType !== 'crypto') return false;
       if (chip === 'video_clip' && s.agentType !== 'video_clip') return false;
       if ((chip === 'pending' || chip === 'filtered_out') && s.status !== chip) return false;
       if (!q) return true;
       const hay = [
         s.title ?? '',
+        s.rawText,
         s.extractedAddress,
         s.sourceChannelName ?? '',
         s.dexscreener?.baseToken.symbol ?? '',
@@ -43,13 +46,21 @@ export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
   }, [signals, query, chip]);
 
   return (
-    <aside className="flex h-full flex-col border-r border-zinc-800 bg-zinc-950">
-      <div className="border-b border-zinc-800 p-3">
-        <div className="mb-2 flex items-center justify-between">
+    <aside className="flex h-full flex-col border-r border-zinc-800/80 bg-zinc-950/75 backdrop-blur-md">
+      <div className="border-b border-zinc-800/80 p-3">
+        <div className="mb-2 flex items-center justify-between gap-2">
           <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
             <Layers className="h-3.5 w-3.5 text-emerald-400" />
-            Agent Runs ({signals.length})
+            Sessions ({signals.length})
           </h2>
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-500/40 transition hover:bg-emerald-500/25"
+          >
+            <Plus className="h-3 w-3" />
+            New Chat
+          </button>
         </div>
 
         <div className="relative mb-2">
@@ -58,9 +69,9 @@ export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search symbol, video, channel..."
-            aria-label="Filter agent runs"
-            className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-2.5 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+            placeholder="Search chats, tokens, videos..."
+            aria-label="Filter agent sessions"
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900/90 py-1.5 pr-2.5 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
           />
         </div>
 
@@ -68,6 +79,7 @@ export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
           {(
             [
               ['all', 'All'],
+              ['chat', 'Chat'],
               ['crypto', 'Crypto'],
               ['video_clip', 'Video'],
               ['pending', 'Pending'],
@@ -81,7 +93,7 @@ export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
               className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
                 chip === val
                   ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  : 'bg-zinc-900/80 text-zinc-400 hover:text-zinc-200'
               }`}
             >
               {label}
@@ -93,13 +105,14 @@ export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
       <div className="flex-1 overflow-y-auto p-2">
         {filtered.length === 0 ? (
           <div className="p-6 text-center text-xs text-zinc-500">
-            No runs yet. Switch between <strong>Crypto</strong> and <strong>Clipper</strong> modes
-            in the top bar to start.
+            No sessions yet. Type in the chat box to start, or switch to <strong>Crypto</strong> /{' '}
+            <strong>Clipper</strong> mode above.
           </div>
         ) : (
           <ul className="space-y-1.5">
             {filtered.map((sig) => {
               const active = sig.id === selectedId;
+              const isChat = sig.agentType === 'chat';
               const isVideo = sig.agentType === 'video_clip';
               const symbol =
                 sig.dexscreener?.baseToken.symbol ?? shortAddress(sig.extractedAddress);
@@ -113,73 +126,89 @@ export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
                     onClick={() => onSelect(sig.id)}
                     className={`w-full rounded-lg border p-2.5 text-left transition ${
                       active
-                        ? 'border-emerald-500/50 bg-zinc-900 shadow-sm'
-                        : 'border-zinc-800/80 bg-zinc-900/40 hover:border-zinc-700 hover:bg-zinc-900/80'
+                        ? 'border-emerald-500/50 bg-zinc-900/90 shadow-sm'
+                        : 'border-zinc-800/80 bg-zinc-900/45 hover:border-zinc-700 hover:bg-zinc-900/80'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        {isVideo ? (
+                        {isChat ? (
+                          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : isVideo ? (
                           <Film className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                         ) : (
                           <Coins className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                         )}
                         <span className="truncate text-sm font-semibold text-zinc-100">
-                          {isVideo ? sig.title || 'Video Clip Job' : `$${symbol}`}
+                          {isChat
+                            ? sig.title || 'General Chat'
+                            : isVideo
+                              ? sig.title || 'Video Clip Job'
+                              : `$${symbol}`}
                         </span>
-                        <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 uppercase">
-                          {isVideo ? sig.videoJob?.aspectRatio ?? '9:16' : chain}
-                        </span>
+                        {!isChat && (
+                          <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 uppercase">
+                            {isVideo ? sig.videoJob?.aspectRatio ?? '9:16' : chain}
+                          </span>
+                        )}
                       </div>
                       <span
                         className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
-                          sig.status === 'analyzing'
-                            ? 'border-amber-500/30 bg-amber-500/15 text-amber-300'
-                            : sig.status === 'error'
-                              ? 'border-rose-500/30 bg-rose-500/15 text-rose-300'
-                              : sig.status === 'pending'
-                                ? 'border-zinc-700 bg-zinc-800 text-zinc-300'
-                                : sig.status === 'filtered_out'
-                                  ? 'border-zinc-700 bg-zinc-900 text-zinc-500'
-                                  : isVideo
-                                    ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
-                                    : VERDICT_BADGE[sig.verdict]
+                          isChat
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                            : sig.status === 'analyzing'
+                              ? 'border-amber-500/30 bg-amber-500/15 text-amber-300'
+                              : sig.status === 'error'
+                                ? 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+                                : sig.status === 'pending'
+                                  ? 'border-zinc-700 bg-zinc-800 text-zinc-300'
+                                  : sig.status === 'filtered_out'
+                                    ? 'border-zinc-700 bg-zinc-900 text-zinc-500'
+                                    : isVideo
+                                      ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                                      : VERDICT_BADGE[sig.verdict]
                         }`}
                       >
-                        {isVideo
-                          ? sig.status === 'completed'
-                            ? `${clipCount} CLIPS`
-                            : sig.status.toUpperCase()
-                          : sig.status === 'completed'
-                            ? sig.verdict
-                            : sig.status.toUpperCase()}
+                        {isChat
+                          ? 'CHAT'
+                          : isVideo
+                            ? sig.status === 'completed'
+                              ? `${clipCount} CLIPS`
+                              : sig.status.toUpperCase()
+                            : sig.status === 'completed'
+                              ? sig.verdict
+                              : sig.status.toUpperCase()}
                       </span>
                     </div>
 
                     <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400">
                       <span className="truncate">
-                        {isVideo
-                          ? `${sig.videoJob?.sourceType === 'youtube' ? 'YouTube' : 'Local Video'}`
-                          : sig.sourceType === 'telegram'
-                            ? `TG: ${sig.sourceChannelName ?? sig.sourceChannelId}`
-                            : 'Manual Scan'}
+                        {isChat
+                          ? 'General Agent Chat'
+                          : isVideo
+                            ? `${sig.videoJob?.sourceType === 'youtube' ? 'YouTube' : 'Local Video'}`
+                            : sig.sourceType === 'telegram'
+                              ? `TG: ${sig.sourceChannelName ?? sig.sourceChannelId}`
+                              : 'Manual Scan'}
                       </span>
                       <span className="shrink-0">{formatRelativeTime(sig.createdAt)}</span>
                     </div>
 
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
-                      {isVideo ? (
-                        <>
-                          <span>Dur: {formatDurationSec(sig.videoJob?.durationSec)}</span>
-                          <span>{sig.videoJob?.transcriptSource ?? 'none'}</span>
-                        </>
-                      ) : (
-                        <>
-                          <span>Liq: {formatUsd(sig.dexscreener?.liquidityUsd)}</span>
-                          <span>Vol 24h: {formatUsd(sig.dexscreener?.volume.h24)}</span>
-                        </>
-                      )}
-                    </div>
+                    {!isChat && (
+                      <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
+                        {isVideo ? (
+                          <>
+                            <span>Dur: {formatDurationSec(sig.videoJob?.durationSec)}</span>
+                            <span>{sig.videoJob?.transcriptSource ?? 'none'}</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>Liq: {formatUsd(sig.dexscreener?.liquidityUsd)}</span>
+                            <span>Vol 24h: {formatUsd(sig.dexscreener?.volume.h24)}</span>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </button>
                 </li>
               );

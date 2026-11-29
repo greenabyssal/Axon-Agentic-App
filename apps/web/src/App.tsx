@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
   AgentType,
+  CapabilitySummary,
   ChatMessageRecord,
   FilterSettings,
   LlmProfilePublic,
   MediaSettingsPublic,
   MixClipAudioInput,
+  RegisteredToolRecord,
   SignalRecord,
   SkillRecord,
   TelegramStatus,
@@ -20,6 +22,7 @@ import { SignalFeed } from './components/SignalFeed';
 import { AgentStream } from './components/AgentStream';
 import { TokenContext } from './components/TokenContext';
 import { VideoClipContext } from './components/VideoClipContext';
+import { SessionInspector } from './components/SessionInspector';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 
 const DEFAULT_FILTERS: FilterSettings = {
@@ -38,7 +41,7 @@ const DEFAULT_TG_STATUS: TelegramStatus = {
 };
 
 export function App() {
-  const [mode, setMode] = useState<AgentType>('crypto');
+  const [mode, setMode] = useState<AgentType>('chat');
   const [signals, setSignals] = useState<SignalRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [toolRuns, setToolRuns] = useState<ToolRunRecord[]>([]);
@@ -47,6 +50,8 @@ export function App() {
 
   const [profiles, setProfiles] = useState<LlmProfilePublic[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [tools, setTools] = useState<RegisteredToolRecord[]>([]);
+  const [capabilities, setCapabilities] = useState<CapabilitySummary | null>(null);
   const [mediaSettings, setMediaSettings] = useState<MediaSettingsPublic | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus>(DEFAULT_TG_STATUS);
   const [filters, setFilters] = useState<FilterSettings>(DEFAULT_FILTERS);
@@ -60,10 +65,12 @@ export function App() {
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
 
   const reloadAll = useCallback(async () => {
-    const [sigs, profs, sks, tg, flt, media] = await Promise.all([
+    const [sigs, profs, sks, tls, caps, tg, flt, media] = await Promise.all([
       api.listSignals(100),
       api.listProfiles(),
       api.listSkills(),
+      api.listTools().catch(() => []),
+      api.getCapabilities().catch(() => null),
       api.getTelegramStatus(),
       api.getFilters(),
       api.getMediaSettings().catch(() => null),
@@ -71,10 +78,11 @@ export function App() {
     setSignals(sigs);
     setProfiles(profs);
     setSkills(sks);
+    setTools(tls);
+    if (caps) setCapabilities(caps);
     setTelegramStatus(tg);
     setFilters(flt);
     if (media) setMediaSettings(media);
-    setSelectedId((cur) => cur ?? sigs[0]?.id ?? null);
   }, []);
 
   useEffect(() => {
@@ -111,7 +119,9 @@ export function App() {
         const created = event.payload.signal;
         setSignals((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
         setSelectedId((cur) =>
-          created.sourceType === 'manual' || created.agentType === 'video_clip'
+          created.sourceType === 'manual' ||
+          created.sourceType === 'chat' ||
+          created.agentType === 'video_clip'
             ? created.id
             : cur ?? created.id
         );
@@ -297,100 +307,140 @@ export function App() {
     }
   };
 
+  const handleNewChat = () => {
+    setActionError(null);
+    setSelectedId(null);
+    setToolRuns([]);
+    setChatMessages([]);
+    setStreamingMessageId(null);
+    setMode('chat');
+    setFeedDrawerOpen(false);
+  };
+
+  const handleStartGeneralChat = async (message: string) => {
+    setActionError(null);
+    const res = await api.startGeneralChat(message);
+    setSignals((prev) => [res.signal, ...prev.filter((s) => s.id !== res.signal.id)]);
+    setSelectedId(res.signal.id);
+  };
+
   const handleSendChat = async (signalId: string, message: string) => {
     await api.sendFollowUpChat(signalId, message);
   };
 
+  const openSettingsAt = (tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  };
+
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-zinc-950 text-zinc-100">
-      <TopBar
-        mode={mode}
-        onModeChange={setMode}
-        wsConnected={connected}
-        telegramStatus={telegramStatus}
-        activeProfile={activeProfile}
-        activeSkillCount={activeSkillCount}
-        autoAnalyze={filters.autoAnalyze}
-        scanning={scanning}
-        onToggleAutoAnalyze={handleToggleAutoAnalyze}
-        onManualScan={handleManualScan}
-        onCreateVideoJob={handleCreateVideoJob}
-        onUploadVideo={handleUploadVideo}
-        onOpenSettings={(tab) => {
-          setSettingsTab(tab);
-          setSettingsOpen(true);
-        }}
-        onToggleFeedDrawer={() => setFeedDrawerOpen((v) => !v)}
-        onToggleContextDrawer={() => setContextDrawerOpen((v) => !v)}
-      />
+    <div className="relative flex h-dvh flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+        <img
+          src="/axon-bg.jpg"
+          alt=""
+          className="h-full w-full object-cover opacity-[0.17] saturate-[0.6] brightness-[0.72]"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-zinc-950/75 via-zinc-950/85 to-zinc-950/92" />
+      </div>
 
-      {actionError && (
-        <div
-          role="alert"
-          className="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/70 px-4 py-1.5 text-xs text-rose-200"
-        >
-          <span>{actionError}</span>
-          <button
-            type="button"
-            onClick={() => setActionError(null)}
-            className="rounded px-2 py-0.5 text-rose-300 hover:bg-rose-900/60"
+      <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+        <TopBar
+          mode={mode}
+          onModeChange={setMode}
+          wsConnected={connected}
+          telegramStatus={telegramStatus}
+          activeProfile={activeProfile}
+          activeSkillCount={activeSkillCount}
+          autoAnalyze={filters.autoAnalyze}
+          scanning={scanning}
+          onToggleAutoAnalyze={handleToggleAutoAnalyze}
+          onManualScan={handleManualScan}
+          onCreateVideoJob={handleCreateVideoJob}
+          onUploadVideo={handleUploadVideo}
+          onNewChat={handleNewChat}
+          onOpenSettings={openSettingsAt}
+          onToggleFeedDrawer={() => setFeedDrawerOpen((v) => !v)}
+          onToggleContextDrawer={() => setContextDrawerOpen((v) => !v)}
+        />
+
+        {actionError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/70 px-4 py-1.5 text-xs text-rose-200"
           >
-            Dismiss
-          </button>
-        </div>
-      )}
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="rounded px-2 py-0.5 text-rose-300 hover:bg-rose-900/60"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
-      <div className="relative grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[290px_1fr] xl:grid-cols-[290px_1fr_340px]">
-        <div
-          className={`${
-            feedDrawerOpen
-              ? 'fixed inset-y-0 left-0 z-30 w-72 shadow-2xl'
-              : 'hidden'
-          } min-h-0 lg:static lg:block lg:w-auto`}
-        >
-          <SignalFeed
-            signals={signals}
-            selectedId={selectedId}
-            onSelect={(id) => {
-              setSelectedId(id);
-              setFeedDrawerOpen(false);
-            }}
-          />
-        </div>
-
-        <div className="min-h-0 min-w-0">
-          <AgentStream
-            signal={selectedSignal}
-            toolRuns={toolRuns}
-            chatMessages={chatMessages}
-            streamingMessageId={streamingMessageId}
-            onAnalyze={handleAnalyze}
-            onAbort={handleAbort}
-            onSendChat={handleSendChat}
-          />
-        </div>
-
-        <div
-          className={`${
-            contextDrawerOpen
-              ? 'fixed inset-y-0 right-0 z-30 w-84 shadow-2xl'
-              : 'hidden'
-          } min-h-0 xl:static xl:block xl:w-auto`}
-        >
-          {selectedSignal?.agentType === 'video_clip' ? (
-            <VideoClipContext
-              signal={selectedSignal}
-              onRenderClip={handleRenderClip}
-              onRenderAll={handleRenderAllClips}
-              onMixClipAudio={handleMixClipAudio}
+        <div className="relative grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[290px_1fr] xl:grid-cols-[290px_1fr_340px]">
+          <div
+            className={`${
+              feedDrawerOpen
+                ? 'fixed inset-y-0 left-0 z-30 w-72 shadow-2xl'
+                : 'hidden'
+            } min-h-0 lg:static lg:block lg:w-auto`}
+          >
+            <SignalFeed
+              signals={signals}
+              selectedId={selectedId}
+              onSelect={(id) => {
+                setSelectedId(id);
+                setFeedDrawerOpen(false);
+              }}
+              onNewChat={handleNewChat}
             />
-          ) : (
-            <TokenContext
+          </div>
+
+          <div className="min-h-0 min-w-0">
+            <AgentStream
               signal={selectedSignal}
-              refreshing={refreshing}
-              onRefresh={handleRefresh}
+              toolRuns={toolRuns}
+              chatMessages={chatMessages}
+              streamingMessageId={streamingMessageId}
+              onAnalyze={handleAnalyze}
+              onAbort={handleAbort}
+              onSendChat={handleSendChat}
+              onStartGeneralChat={handleStartGeneralChat}
             />
-          )}
+          </div>
+
+          <div
+            className={`${
+              contextDrawerOpen
+                ? 'fixed inset-y-0 right-0 z-30 w-84 shadow-2xl'
+                : 'hidden'
+            } min-h-0 xl:static xl:block xl:w-auto`}
+          >
+            {selectedSignal?.agentType === 'video_clip' ? (
+              <VideoClipContext
+                signal={selectedSignal}
+                onRenderClip={handleRenderClip}
+                onRenderAll={handleRenderAllClips}
+                onMixClipAudio={handleMixClipAudio}
+              />
+            ) : selectedSignal?.agentType === 'crypto' ? (
+              <TokenContext
+                signal={selectedSignal}
+                refreshing={refreshing}
+                onRefresh={handleRefresh}
+              />
+            ) : (
+              <SessionInspector
+                capabilities={capabilities}
+                skills={skills}
+                toolRuns={toolRuns}
+                onOpenSettings={openSettingsAt}
+              />
+            )}
+          </div>
         </div>
       </div>
 
@@ -401,6 +451,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         profiles={profiles}
         skills={skills}
+        tools={tools}
         mediaSettings={mediaSettings}
         telegramStatus={telegramStatus}
         filters={filters}

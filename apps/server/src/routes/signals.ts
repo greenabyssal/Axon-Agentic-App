@@ -68,6 +68,19 @@ export async function registerSignalsRoutes(
     return { aborted };
   });
 
+  app.post('/api/chats', async (req, reply) => {
+    const parsed = z.object({ message: z.string().trim().min(1) }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Message cannot be empty' });
+    }
+    try {
+      const res = await orchestrator.startGeneralChat(parsed.data.message);
+      return reply.code(201).send(res);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.post<{ Params: { id: string } }>('/api/signals/:id/chat', async (req, reply) => {
     const parsed = z.object({ message: z.string().trim().min(1) }).safeParse(req.body);
     if (!parsed.success) {

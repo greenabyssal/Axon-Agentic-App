@@ -25,6 +25,7 @@ interface AgentStreamProps {
   onAnalyze: (signalId: string, force: boolean) => Promise<void>;
   onAbort: (signalId: string) => Promise<void>;
   onSendChat: (signalId: string, message: string) => Promise<void>;
+  onStartGeneralChat: (message: string) => Promise<void>;
 }
 
 const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
@@ -40,6 +41,7 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   llm_clip_detect: 'Detect Viral Clip Timestamps',
   ffmpeg_render: 'Render MP4 Clip (ffmpeg)',
   audio_mix: 'Mix BGM & SFX (ffmpeg + Lyria)',
+  chat_tool: 'Execute Registered Tool',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -161,6 +163,7 @@ export function AgentStream({
   onAnalyze,
   onAbort,
   onSendChat,
+  onStartGeneralChat,
 }: AgentStreamProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -172,39 +175,25 @@ export function AgentStream({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages.length, streamingMessageId, chatMessages.at(-1)?.content]);
 
-  if (!signal) {
-    return (
-      <main className="flex h-full flex-col items-center justify-center bg-zinc-950/60 p-8 text-center">
-        <div className="max-w-md space-y-3">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-zinc-900 text-emerald-400 ring-1 ring-zinc-800">
-            <Terminal className="h-6 w-6" />
-          </div>
-          <h1 className="text-lg font-semibold text-zinc-100">Axon — Local AI Agent Studio</h1>
-          <p className="text-sm text-zinc-400">
-            Switch between <strong>Crypto</strong> (Telegram + Dexscreener analyzer) and{' '}
-            <strong>Clipper</strong> (YouTube &amp; local video auto-clipper) in the top bar. Configure
-            your BYO LLM keys, custom <code>SKILL.md</code> playbooks, and tools in{' '}
-            <strong>Settings</strong>.
-          </p>
-        </div>
-      </main>
-    );
-  }
+  const isChat = signal?.agentType === 'chat';
+  const isVideo = signal?.agentType === 'video_clip';
+  const isStreaming = Boolean(streamingMessageId) || signal?.status === 'analyzing';
 
-  const isVideo = signal.agentType === 'video_clip';
-  const isStreaming = Boolean(streamingMessageId) || signal.status === 'analyzing';
-
-  const submitChat = async () => {
-    const msg = chatInput.trim();
+  const submitChat = async (overrideMsg?: string) => {
+    const msg = (overrideMsg ?? chatInput).trim();
     if (!msg || sending || isStreaming) return;
     setSending(true);
     setChatError(null);
-    setChatInput('');
+    if (!overrideMsg) setChatInput('');
     try {
-      await onSendChat(signal.id, msg);
+      if (signal) {
+        await onSendChat(signal.id, msg);
+      } else {
+        await onStartGeneralChat(msg);
+      }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to send message');
-      setChatInput(msg);
+      if (!overrideMsg) setChatInput(msg);
     } finally {
       setSending(false);
     }
@@ -222,39 +211,114 @@ export function AgentStream({
     }
   };
 
+  if (!signal) {
+    const starters = [
+      'Cek tools, binaries, dan skills apa saja yang aktif sekarang',
+      'Tools eksternal apa saja yang terdaftar dan bisa dijalankan?',
+      'Bantu aku buatkan playbook SKILL.md baru untuk workflow harianku',
+    ];
+
+    return (
+      <main className="flex h-full min-w-0 flex-col bg-zinc-950/60 backdrop-blur-[2px]">
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="max-w-lg space-y-4">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
+              <Terminal className="h-6 w-6" />
+            </div>
+            <h1 className="text-lg font-semibold text-zinc-100">Axon — Local AI Agent Studio</h1>
+            <p className="text-sm text-zinc-400">
+              Start chatting directly with Axon below, inspect active <code>SKILL.md</code>{' '}
+              playbooks and external tools on the right, or switch to <strong>Crypto</strong> /{' '}
+              <strong>Clipper</strong> mode in the top bar.
+            </p>
+            <div className="flex flex-wrap justify-center gap-2 pt-1">
+              {starters.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  disabled={sending}
+                  onClick={() => void submitChat(prompt)}
+                  className="rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-emerald-500/40 hover:bg-zinc-900 hover:text-emerald-200 disabled:opacity-50"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <form
+          onSubmit={handleFormSubmit}
+          className="border-t border-zinc-800/80 bg-zinc-950/80 p-3 backdrop-blur-md"
+        >
+          {chatError && (
+            <p className="mb-2 text-xs text-rose-400" role="alert">
+              {chatError}
+            </p>
+          )}
+          <div className="flex items-end gap-2">
+            <textarea
+              rows={2}
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask Axon anything or trigger a registered external tool... (Enter to send)"
+              aria-label="Start new chat input"
+              className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!chatInput.trim() || sending}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {sending ? 'Starting…' : 'Send'}
+            </button>
+          </div>
+        </form>
+      </main>
+    );
+  }
+
   return (
-    <main className="flex h-full min-w-0 flex-col bg-zinc-950/60">
-      <div className="border-b border-zinc-800 bg-zinc-950/80 px-4 py-3">
+    <main className="flex h-full min-w-0 flex-col bg-zinc-950/60 backdrop-blur-[2px]">
+      <div className="border-b border-zinc-800/80 bg-zinc-950/75 px-4 py-3 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h1 className="text-sm font-semibold text-zinc-100">
-              {isVideo
-                ? signal.title ?? 'Video Clip Job'
-                : signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
-              {!isVideo && signal.dexscreener && (
+              {isChat
+                ? signal.title ?? 'General Chat'
+                : isVideo
+                  ? signal.title ?? 'Video Clip Job'
+                  : signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
+              {!isVideo && !isChat && signal.dexscreener && (
                 <span className="text-emerald-400">${signal.dexscreener.baseToken.symbol}</span>
               )}
             </h1>
             <p className="text-xs text-zinc-400">
-              {isVideo
-                ? `Video Clipper · ${signal.videoJob?.sourceType === 'youtube' ? 'YouTube' : 'Local File'}`
-                : `Source: ${
-                    signal.sourceType === 'telegram'
-                      ? `Telegram · ${signal.sourceChannelName ?? signal.sourceChannelId}`
-                      : 'Manual Scan'
-                  }`}
+              {isChat
+                ? 'General Chat · Active Skills & Registered Tools'
+                : isVideo
+                  ? `Video Clipper · ${signal.videoJob?.sourceType === 'youtube' ? 'YouTube' : 'Local File'}`
+                  : `Source: ${
+                      signal.sourceType === 'telegram'
+                        ? `Telegram · ${signal.sourceChannelName ?? signal.sourceChannelId}`
+                        : 'Manual Scan'
+                    }`}
               {signal.filterReason ? ` · ${signal.filterReason}` : ''}
             </p>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowRaw((v) => !v)}
-              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
-            >
-              {showRaw ? 'Hide Source' : 'View Source'}
-            </button>
+            {!isChat && (
+              <button
+                type="button"
+                onClick={() => setShowRaw((v) => !v)}
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                {showRaw ? 'Hide Source' : 'View Source'}
+              </button>
+            )}
 
             {isStreaming ? (
               <button
@@ -265,7 +329,7 @@ export function AgentStream({
                 <Square className="h-3 w-3 fill-current" />
                 Stop
               </button>
-            ) : !isVideo && (signal.status === 'pending' || signal.status === 'filtered_out') ? (
+            ) : !isVideo && !isChat && (signal.status === 'pending' || signal.status === 'filtered_out') ? (
               <button
                 type="button"
                 onClick={() => void onAnalyze(signal.id, true)}
@@ -274,7 +338,7 @@ export function AgentStream({
                 <Play className="h-3 w-3 fill-current" />
                 {signal.status === 'filtered_out' ? 'Force Analyze' : 'Analyze'}
               </button>
-            ) : !isVideo ? (
+            ) : !isVideo && !isChat ? (
               <button
                 type="button"
                 onClick={() => void onAnalyze(signal.id, true)}
@@ -388,9 +452,11 @@ export function AgentStream({
             onChange={(e) => setChatInput(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={
-              isVideo
-                ? 'Ask follow-up questions about this video or request alternate clip timestamps...'
-                : 'Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)'
+              isChat
+                ? 'Continue chatting or ask Axon to run a registered tool... (Enter to send)'
+                : isVideo
+                  ? 'Ask follow-up questions about this video or request alternate clip timestamps / BGM...'
+                  : 'Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)'
             }
             aria-label="Follow-up chat input"
             className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"

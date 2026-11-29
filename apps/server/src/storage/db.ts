@@ -12,11 +12,14 @@ import {
   type FilterSettings,
   type LlmProviderType,
   type MediaSettings,
+  type RegisteredToolInput,
+  type RegisteredToolRecord,
   type SignalRecord,
   type SignalSourceType,
   type SignalStatus,
   type SignalVerdict,
   type SkillSource,
+  type ToolRunnerType,
   type ToolRunRecord,
   type ToolStepName,
   type ToolStepStatus,
@@ -155,6 +158,21 @@ export class AppDatabase {
         slug TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL DEFAULT 1,
         source TEXT NOT NULL DEFAULT 'local',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS registered_tools (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL,
+        runner TEXT NOT NULL DEFAULT 'node',
+        executable_path TEXT NOT NULL DEFAULT '',
+        script_path TEXT NOT NULL DEFAULT '',
+        working_dir TEXT NOT NULL DEFAULT '',
+        default_args_json TEXT NOT NULL DEFAULT '[]',
+        timeout_ms INTEGER NOT NULL DEFAULT 30000,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
     `);
@@ -735,5 +753,122 @@ export class AppDatabase {
 
   deleteSkillState(slug: string): void {
     this.db.prepare('DELETE FROM skill_states WHERE slug = ?').run(slug);
+  }
+
+  // --- Registered External Tools ---
+
+  private rowToTool(row: Record<string, unknown>): RegisteredToolRecord {
+    let defaultArgs: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.default_args_json ?? '[]'));
+      if (Array.isArray(parsed)) defaultArgs = parsed.map((x) => String(x));
+    } catch {
+      defaultArgs = [];
+    }
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      description: String(row.description),
+      runner: row.runner as ToolRunnerType,
+      executablePath: String(row.executable_path ?? ''),
+      scriptPath: String(row.script_path ?? ''),
+      workingDir: String(row.working_dir ?? ''),
+      defaultArgs,
+      timeoutMs: Number(row.timeout_ms ?? 30000),
+      enabled: Number(row.enabled) === 1,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listTools(): RegisteredToolRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM registered_tools ORDER BY created_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToTool(r));
+  }
+
+  getTool(id: string): RegisteredToolRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM registered_tools WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToTool(row) : null;
+  }
+
+  getToolByName(name: string): RegisteredToolRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM registered_tools WHERE name = ?')
+      .get(name) as Record<string, unknown> | undefined;
+    return row ? this.rowToTool(row) : null;
+  }
+
+  createTool(input: RegisteredToolInput): RegisteredToolRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO registered_tools (
+          id, name, description, runner, executable_path, script_path,
+          working_dir, default_args_json, timeout_ms, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.description,
+        input.runner,
+        input.executablePath,
+        input.scriptPath,
+        input.workingDir,
+        JSON.stringify(input.defaultArgs ?? []),
+        input.timeoutMs,
+        input.enabled ? 1 : 0,
+        now,
+        now
+      );
+    return this.getTool(id)!;
+  }
+
+  updateTool(id: string, patch: Partial<RegisteredToolInput>): RegisteredToolRecord | null {
+    const existing = this.getTool(id);
+    if (!existing) return null;
+    const next: RegisteredToolInput = {
+      name: patch.name ?? existing.name,
+      description: patch.description ?? existing.description,
+      runner: patch.runner ?? existing.runner,
+      executablePath: patch.executablePath ?? existing.executablePath,
+      scriptPath: patch.scriptPath ?? existing.scriptPath,
+      workingDir: patch.workingDir ?? existing.workingDir,
+      defaultArgs: patch.defaultArgs ?? existing.defaultArgs,
+      timeoutMs: patch.timeoutMs ?? existing.timeoutMs,
+      enabled: patch.enabled ?? existing.enabled,
+    };
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE registered_tools SET
+          name = ?, description = ?, runner = ?, executable_path = ?, script_path = ?,
+          working_dir = ?, default_args_json = ?, timeout_ms = ?, enabled = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        next.name,
+        next.description,
+        next.runner,
+        next.executablePath,
+        next.scriptPath,
+        next.workingDir,
+        JSON.stringify(next.defaultArgs),
+        next.timeoutMs,
+        next.enabled ? 1 : 0,
+        now,
+        id
+      );
+    return this.getTool(id);
+  }
+
+  deleteTool(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM registered_tools WHERE id = ?').run(id);
+    return res.changes > 0;
   }
 }

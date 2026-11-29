@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   type ChatMessageRecord,
   type DexscreenerSnapshot,
@@ -17,11 +18,39 @@ import { fetchDexscreenerSnapshot } from '../crypto/dexscreener.js';
 import { streamCompletion } from '../llm/client.js';
 import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm } from '../media/clipOrchestrator.js';
+import { executeRegisteredTool } from '../tools/executor.js';
 import {
   adviseOnError,
   buildCapabilityGuidance,
   collectCapabilitySnapshot,
 } from './capabilityAdvisor.js';
+
+export function parseToolCallFromLlm(text: string): { name: string; args: string[] } | null {
+  let candidate: string | null = null;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) {
+    candidate = fenced[1].trim();
+  } else {
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      candidate = trimmed;
+    }
+  }
+  if (!candidate) return null;
+
+  try {
+    const parsed = JSON.parse(candidate) as {
+      toolCall?: { name?: unknown; args?: unknown };
+    };
+    const name = parsed?.toolCall?.name;
+    if (typeof name !== 'string' || !name.trim()) return null;
+    const rawArgs = parsed.toolCall?.args;
+    const args = Array.isArray(rawArgs) ? rawArgs.map((a) => String(a)) : [];
+    return { name: name.trim(), args };
+  } catch {
+    return null;
+  }
+}
 
 export function parseVerdict(text: string): SignalVerdict {
   const head = text.slice(0, 300);
@@ -62,6 +91,11 @@ export function evaluatePrefilters(
 }
 
 function formatSignalContext(signal: SignalRecord): string {
+  if (signal.agentType === 'chat') {
+    return `General Axon Chat Session: ${signal.title ?? 'New Chat'}
+Assist the user directly using active skills, runtime capabilities, and registered external tools when needed.`;
+  }
+
   if (signal.agentType === 'video_clip' && signal.videoJob) {
     const vj = signal.videoJob;
     const clipsJson = JSON.stringify(
@@ -518,6 +552,38 @@ export class AnalysisOrchestrator {
     }
   }
 
+  async startGeneralChat(
+    userMessage: string
+  ): Promise<{ signal: SignalRecord; message: ChatMessageRecord }> {
+    const trimmed = userMessage.trim();
+    if (!trimmed) {
+      throw new Error('Message cannot be empty');
+    }
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error(adviseOnError('No active LLM profile configured'));
+    }
+
+    const title = trimmed.replace(/\s+/g, ' ').slice(0, 60) || 'New Chat';
+    const signal = this.db.createSignal({
+      agentType: 'chat',
+      title,
+      sourceType: 'chat',
+      sourceChannelId: null,
+      sourceChannelName: 'General Chat',
+      sourceMessageId: null,
+      rawText: trimmed,
+      extractedAddress: `chat:${crypto.randomUUID().slice(0, 8)}`,
+      chainHint: null,
+      status: 'completed',
+      verdict: 'NEUTRAL',
+    });
+    this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
+    const message = await this.sendFollowUpChat(signal.id, trimmed);
+    const updated = this.db.getSignal(signal.id) ?? signal;
+    return { signal: updated, message };
+  }
+
   async sendFollowUpChat(signalId: string, userMessage: string): Promise<ChatMessageRecord> {
     const signal = this.db.getSignal(signalId);
     if (!signal) throw new Error('Signal not found');
@@ -527,7 +593,7 @@ export class AnalysisOrchestrator {
 
     const profile = this.db.getActiveProfile();
     if (!profile) {
-      throw new Error('No active LLM profile configured');
+      throw new Error(adviseOnError('No active LLM profile configured'));
     }
 
     const userMsg = this.db.createChatMessage({
@@ -581,35 +647,183 @@ export class AnalysisOrchestrator {
       runner: this.runner,
     }).catch(() => null);
     const capGuidance = cap ? `\n\n${buildCapabilityGuidance(cap)}` : '';
+    const enabledTools = this.db.listTools().filter((t) => t.enabled);
+    const toolCallingProtocol =
+      enabledTools.length > 0
+        ? `\n\nEXTERNAL TOOL CALLING PROTOCOL:
+When calling one of the registered external tools is genuinely needed to answer the user, respond ONLY with a fenced \`\`\`json\`\`\` block in this exact schema (no extra text):
+\`\`\`json
+{ "toolCall": { "name": "<registered_tool_name>", "args": ["arg1", "arg2"] } }
+\`\`\`
+After the tool output is returned, summarize the result clearly for the user.`
+        : '';
+
     const baseSystemPrompt =
       signal.agentType === 'video_clip'
-        ? `${profile.systemPrompt}${capGuidance}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
-        : `${profile.systemPrompt}${capGuidance}`;
+        ? `${profile.systemPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
+        : `${profile.systemPrompt}${capGuidance}${toolCallingProtocol}`;
     const systemPrompt = this.skillsManager.buildSystemPrompt(baseSystemPrompt);
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
     let streamedText = '';
 
     try {
-      const { fullText } = await streamCompletion({
-        profile,
-        apiKey,
-        systemPrompt,
-        messages: llmMessages,
-        signal: controller.signal,
-        onChunk: (chunk) => {
-          streamedText += chunk;
+      const MAX_TOOL_STEPS = 3;
+      const toolHistory: Array<{
+        tool: string;
+        args: string[];
+        status: 'success' | 'error';
+        durationMs: number;
+      }> = [];
+      let finalFullText = '';
+
+      for (let step = 0; step <= MAX_TOOL_STEPS; step++) {
+        const canCallTool = enabledTools.length > 0 && step < MAX_TOOL_STEPS;
+        let turnBuffer = '';
+        let flushed = !canCallTool;
+
+        const { fullText } = await streamCompletion({
+          profile,
+          apiKey,
+          systemPrompt,
+          messages: llmMessages,
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            turnBuffer += chunk;
+            if (!flushed) {
+              const trimmedStart = turnBuffer.trimStart();
+              if (!trimmedStart) return;
+              const looksLikeJsonStart =
+                trimmedStart.startsWith('{') || trimmedStart.startsWith('```');
+              if (!looksLikeJsonStart || (trimmedStart.length >= 60 && !/toolCall/i.test(trimmedStart))) {
+                flushed = true;
+                streamedText += turnBuffer;
+                this.wsHub.broadcast({
+                  type: 'chat:chunk',
+                  payload: { signalId, messageId: assistantMsg.id, chunk: turnBuffer },
+                });
+                turnBuffer = '';
+              }
+              return;
+            }
+            streamedText += chunk;
+            this.wsHub.broadcast({
+              type: 'chat:chunk',
+              payload: { signalId, messageId: assistantMsg.id, chunk },
+            });
+          },
+          fetchImpl: this.fetchImpl,
+        });
+
+        const toolCall = canCallTool ? parseToolCallFromLlm(fullText) : null;
+        if (toolCall && !controller.signal.aborted) {
+          const startedAt = Date.now();
+          this.recordToolStep({
+            signalId,
+            stepName: 'chat_tool',
+            status: 'running',
+            inputObj: { tool: toolCall.name, args: toolCall.args },
+          });
+
+          const registered = this.db.getToolByName(toolCall.name);
+          let observation = '';
+          if (!registered || !registered.enabled) {
+            const errMsg = adviseOnError(
+              registered
+                ? `Registered tool "${toolCall.name}" is disabled.`
+                : `Tool "${toolCall.name}" is not registered in Axon.`,
+              cap ?? undefined
+            );
+            toolHistory.push({
+              tool: toolCall.name,
+              args: toolCall.args,
+              status: 'error',
+              durationMs: Date.now() - startedAt,
+            });
+            this.recordToolStep({
+              signalId,
+              stepName: 'chat_tool',
+              status: 'error',
+              inputObj: { tool: toolCall.name, args: toolCall.args },
+              outputObj: { history: toolHistory },
+              errorMessage: errMsg,
+              durationMs: Date.now() - startedAt,
+            });
+            observation = `Tool "${toolCall.name}" could not run:\n${errMsg}`;
+          } else {
+            try {
+              const execRes = await executeRegisteredTool({
+                tool: registered,
+                callArgs: toolCall.args,
+                knownSecrets: this.vault.getAllKnownSecrets(),
+                signal: controller.signal,
+              });
+              toolHistory.push({
+                tool: toolCall.name,
+                args: toolCall.args,
+                status: 'success',
+                durationMs: execRes.durationMs,
+              });
+              this.recordToolStep({
+                signalId,
+                stepName: 'chat_tool',
+                status: 'success',
+                inputObj: { tool: toolCall.name, args: execRes.args },
+                outputObj: {
+                  stdout: execRes.stdout.slice(0, 1500),
+                  stderr: execRes.stderr.slice(0, 500),
+                  history: toolHistory,
+                },
+                durationMs: execRes.durationMs,
+              });
+              observation = `Tool "${toolCall.name}" executed successfully (${execRes.durationMs}ms):\nSTDOUT:\n${execRes.stdout || '(empty)'}${execRes.stderr ? `\nSTDERR:\n${execRes.stderr}` : ''}`;
+            } catch (toolErr) {
+              const rawErr = redactSecrets(
+                toolErr instanceof Error ? toolErr.message : String(toolErr),
+                this.vault.getAllKnownSecrets()
+              );
+              const advisedToolErr = adviseOnError(rawErr, cap ?? undefined);
+              toolHistory.push({
+                tool: toolCall.name,
+                args: toolCall.args,
+                status: 'error',
+                durationMs: Date.now() - startedAt,
+              });
+              this.recordToolStep({
+                signalId,
+                stepName: 'chat_tool',
+                status: 'error',
+                inputObj: { tool: toolCall.name, args: toolCall.args },
+                outputObj: { history: toolHistory },
+                errorMessage: advisedToolErr,
+                durationMs: Date.now() - startedAt,
+              });
+              observation = `Tool "${toolCall.name}" failed:\n${advisedToolErr}`;
+            }
+          }
+
+          llmMessages.push({ role: 'assistant', content: fullText });
+          llmMessages.push({
+            role: 'user',
+            content: `${observation}\n\nProvide a clear, helpful response to the user based on this result.`,
+          });
+          continue;
+        }
+
+        if (!flushed && turnBuffer) {
+          streamedText += turnBuffer;
           this.wsHub.broadcast({
             type: 'chat:chunk',
-            payload: { signalId, messageId: assistantMsg.id, chunk },
+            payload: { signalId, messageId: assistantMsg.id, chunk: turnBuffer },
           });
-        },
-        fetchImpl: this.fetchImpl,
-      });
+        }
+        finalFullText = fullText;
+        break;
+      }
 
-      this.db.updateChatMessageContent(assistantMsg.id, fullText);
+      this.db.updateChatMessageContent(assistantMsg.id, finalFullText);
       if (signal.agentType === 'video_clip' && signal.videoJob) {
-        const parsedClips = parseClipsFromLlm(fullText, signal.videoJob.durationSec);
+        const parsedClips = parseClipsFromLlm(finalFullText, signal.videoJob.durationSec);
         if (parsedClips.length > 0) {
           const existingByKey = new Map(
             signal.videoJob.clips.map((c) => [`${c.startSec}:${c.endSec}:${c.title}`, c])
@@ -638,9 +852,9 @@ export class AnalysisOrchestrator {
       }
       this.wsHub.broadcast({
         type: 'chat:done',
-        payload: { signalId, messageId: assistantMsg.id, content: fullText },
+        payload: { signalId, messageId: assistantMsg.id, content: finalFullText },
       });
-      return { ...assistantMsg, content: fullText };
+      return { ...assistantMsg, content: finalFullText };
     } catch (err) {
       if (controller.signal.aborted) {
         const partial = streamedText.trim()
