@@ -359,6 +359,7 @@ export const ToolStepNameSchema = z.enum([
   'skill_use',
   'web_search',
   'web_fetch',
+  'audio_generate',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 

@@ -115,7 +115,7 @@ export function buildCapabilityGuidance(cap: CapabilitySnapshot): string {
   * Clipper Mode (top bar -> "Clipper"): End-to-end auto-clipper with YouTube yt-dlp download + auto-subtitles, local video upload/path, manual Transcript input, Whisper STT fallback, automatic LLM viral highlight/hook/timestamp detection (plus custom job prompt & chat-driven clip edits), single & batch "Render All" (9:16 crop or original + .srt subtitle burn-in via ffmpeg), and "Mix BGM + SFX" (Gemini Lyria BGM + free local procedural SFX + voice ducking).
   * Crypto Mode (top bar -> "Crypto"): Live Telegram channel monitor + Dexscreener metrics + pre-LLM filters + AI token analysis.
   * Every mode: web_search + fetch_url for current info (news, new releases, docs).
-  * General Chat: start_video_clip_job (clip a YouTube link or local video straight from chat; opens as a linked Clipper session), self-learning memory, /compact & /handoff, GitHub skill search/browse/install, propose_save_skill, approval-gated PowerShell terminal, and registered external tools.
+  * General Chat: start_video_clip_job (clip a YouTube link or local video straight from chat; opens as a linked Clipper session), generate_bgm (Lyria music, needs Gemini key) + generate_sfx (free local SFX) with an in-chat audio player, self-learning memory, /compact & /handoff, GitHub skill search/browse/install, propose_save_skill, approval-gated PowerShell terminal, and registered external tools.
 - Ready: ${ready.join('; ') || 'none'}
 - Missing / Limited: ${missing.join('; ') || 'none'}
 - Enabled skills: ${cap.enabledSkillSlugs.join(', ') || 'none'}
@@ -154,7 +154,7 @@ export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot
   }
 
   if (lower.includes('gemini') && (lower.includes('key') || lower.includes('lyria') || lower.includes('bgm'))) {
-    return `${msg}\n\nSolusi:\n1. Masukkan Google AI Studio API Key di Settings -> Media & STT (atau tambahkan provider Google Gemini di Settings -> LLM Providers) untuk generate BGM via Lyria.\n2. Atau matikan BGM AI dan pakai SFX prosedural lokal (\`whoosh\`, \`impact\`, \`chime\`, \`ambient\`) yang gratis tanpa API key.`;
+    return `${msg}\n\nSolusi:\n1. Masukkan Google AI Studio API Key di Settings -> Media & Audio (atau tambahkan provider Google Gemini di Settings -> LLM Providers) untuk generate BGM via Lyria.\n2. Atau matikan BGM AI dan pakai SFX prosedural lokal (\`whoosh\`, \`impact\`, \`chime\`, \`ambient\`) yang gratis tanpa API key.`;
   }
 
   if (lower.includes('no active llm') || lower.includes('configure and activate an llm')) {

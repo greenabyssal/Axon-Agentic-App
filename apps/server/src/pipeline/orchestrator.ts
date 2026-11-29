@@ -30,6 +30,7 @@ import { buildClipperTools } from '../tools/clipperTools.js';
 import { buildVideoJobBridgeTools } from '../tools/videoJobBridge.js';
 import { buildSkillTools, parseSlashSkill, renderSkillForModel } from '../tools/skillTools.js';
 import { buildWebTools, WebProvenance } from '../tools/webTools.js';
+import { buildChatAudioTools, type ChatAudioDeps } from '../tools/audioTools.js';
 import type { WebClient } from '../web/safeHttp.js';
 import { buildChatStateBlock, buildClipperStateBlock } from './groundTruth.js';
 import { runApprovedShellCommand } from '../tools/builtinChatTools.js';
@@ -293,6 +294,7 @@ export class AnalysisOrchestrator {
   private readonly webClient?: WebClient;
   private readonly attachments?: AttachmentStore;
   private readonly mcpDiscoveryEnv?: DiscoveryEnv;
+  private readonly chatAudio?: ChatAudioDeps;
   private readonly webProvenance = new WebProvenance();
   private readonly activeAborts = new Map<string, AbortController>();
 
@@ -311,6 +313,8 @@ export class AnalysisOrchestrator {
     attachments?: AttachmentStore;
     /** Overrides where find_mcp_configs looks (tests). */
     mcpDiscoveryEnv?: DiscoveryEnv;
+    /** General Chat generate_bgm / generate_sfx (folder + generator; tests pass a fake bridge). */
+    chatAudio?: ChatAudioDeps;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
@@ -323,6 +327,7 @@ export class AnalysisOrchestrator {
     this.webClient = deps.webClient;
     this.attachments = deps.attachments;
     this.mcpDiscoveryEnv = deps.mcpDiscoveryEnv;
+    this.chatAudio = deps.chatAudio;
   }
 
   private recordToolStep(input: {
@@ -912,6 +917,7 @@ export class AnalysisOrchestrator {
       ...(signal.agentType === 'chat' && this.videoOrchestrator
         ? buildVideoJobBridgeTools(this.videoOrchestrator)
         : []),
+      ...(signal.agentType === 'chat' && this.chatAudio ? buildChatAudioTools(this.chatAudio) : []),
       ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
         ? buildClipperTools(this.videoOrchestrator)
         : []),
@@ -955,6 +961,11 @@ export class AnalysisOrchestrator {
             handlerMap.has('propose_add_mcp_server')
               ? `
 4. When the user asks to connect/add an MCP server ("connect ke MCP Blender-ku"), call find_mcp_configs first, then propose_add_mcp_server with the configId it returned. Only invent a command when nothing was found and the user told you what to run. Never write env/secret values yourself.`
+              : ''
+          }${
+            handlerMap.has('generate_bgm')
+              ? `
+5. When the user asks to generate/make music, BGM, a beat, a backsound or a sound effect ("generate bgm random tema lofi", "bikin sfx whoosh"), call generate_bgm (music) or generate_sfx (effects) right away; pick a sensible prompt yourself when they say "random". Never say chat has no audio tool, never send them to Clipper for this, and never use the terminal for it. At most 2 generations per message.`
               : ''
           }`
         : signal.agentType === 'video_clip' && handlerMap.has('render_clips')

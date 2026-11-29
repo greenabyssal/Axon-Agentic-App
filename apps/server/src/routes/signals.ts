@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppDatabase } from '../storage/db.js';
@@ -24,6 +26,7 @@ export async function registerSignalsRoutes(
     orchestrator: AnalysisOrchestrator;
     videoOrchestrator?: VideoClipOrchestrator;
     attachments?: AttachmentStore;
+    chatAudioDir?: string;
   }
 ): Promise<void> {
   const { db, orchestrator, videoOrchestrator, attachments } = deps;
@@ -172,6 +175,9 @@ export async function registerSignalsRoutes(
     const removed = db.deleteSignal(req.params.id);
     if (!removed) return reply.code(404).send({ error: 'Session not found' });
     attachments?.deleteForSignal(req.params.id);
+    if (deps.chatAudioDir && /^[A-Za-z0-9_-]{1,80}$/.test(req.params.id)) {
+      fs.rmSync(path.join(deps.chatAudioDir, req.params.id), { recursive: true, force: true });
+    }
     return { ok: true };
   });
 

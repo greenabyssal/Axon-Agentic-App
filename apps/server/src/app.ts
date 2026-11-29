@@ -21,6 +21,7 @@ import { registerToolsRoutes } from './routes/tools.js';
 import { registerMcpRoutes } from './routes/mcp.js';
 import type { DiscoveryEnv } from './mcp/discovery.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerChatAudioRoutes } from './routes/chatAudio.js';
 import type { AttachmentStore } from './storage/attachments.js';
 import type { McpManager } from './mcp/manager.js';
 import { registerLocalSecurity, type LocalSecurityOptions } from './security.js';
@@ -42,6 +43,8 @@ export interface AppDependencies {
   mcpDiscoveryEnv?: DiscoveryEnv;
   /** Chat image storage (upload / serve routes). */
   attachments?: AttachmentStore;
+  /** Folder of General Chat generate_bgm / generate_sfx output (GET /api/chat-audio). */
+  chatAudioDir?: string;
   /**
    * Host/Origin/session-token guard. Pass `false` only in tests that drive the app
    * through `app.inject` and are not exercising the guard itself.
@@ -81,7 +84,12 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
       orchestrator: deps.orchestrator,
       videoOrchestrator: deps.videoOrchestrator,
       attachments: deps.attachments,
+      chatAudioDir: deps.chatAudioDir,
     });
+  }
+
+  if (deps.chatAudioDir) {
+    await registerChatAudioRoutes(app, { dir: deps.chatAudioDir });
   }
 
   if (deps.attachments) {
