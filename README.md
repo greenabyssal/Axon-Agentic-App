@@ -1,8 +1,8 @@
-# AgentApp — Local AI Agent Studio
+# Axon — Local AI Agent Studio
 
 Aplikasi AI agent lokal serba guna (berjalan di `http://127.0.0.1:3456`) dengan **BYO LLM Providers**, **Instruction Skills (`SKILL.md`)**, dan dua mode kerja terpadu:
 - **Crypto Mode:** Pantau channel/grup **Telegram** real-time + metrik live **Dexscreener** + analisis AI.
-- **Clipper Mode:** Auto-clip video **YouTube** atau **file video lokal** (`.mp4`, `.mov`, `.mkv`, `.webm`) menjadi klip pendek **9:16 Vertical (Shorts/Reels/TikTok)** atau **Original**, lengkap dengan burn-in subtitles, preview player, dan download MP4.
+- **Clipper Mode:** Auto-clip video **YouTube** atau **file video lokal** (`.mp4`, `.mov`, `.mkv`, `.webm`) menjadi klip pendek **9:16 Vertical (Shorts/Reels/TikTok)** atau **Original**, lengkap dengan burn-in subtitles, generator BGM (Gemini Lyria) + SFX prosedural lokal, preview player, dan download MP4.
 
 ## Cara Menjalankan (Windows 1-Klik)
 

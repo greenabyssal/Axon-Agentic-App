@@ -35,10 +35,16 @@ async function main(): Promise<void> {
     vault,
   });
   skillsManager.seedDefaults();
-  const orchestrator = new AnalysisOrchestrator({ db, vault, wsHub, skillsManager });
-  const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
   const mediaDir = path.join(dataDir, 'media');
   const mediaRunner = new MediaRunner();
+  const orchestrator = new AnalysisOrchestrator({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    runner: mediaRunner,
+  });
+  const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
   const videoOrchestrator = new VideoClipOrchestrator({
     db,
     vault,
@@ -71,11 +77,11 @@ async function main(): Promise<void> {
   process.on('SIGTERM', shutdown);
 
   await app.listen({ host, port });
-  console.log(`AgentApp running at http://${host}:${port}`);
+  console.log(`Axon running at http://${host}:${port}`);
   void telegramService.initFromSavedSession();
 }
 
 main().catch((err) => {
-  console.error('Failed to start AgentApp:', err);
+  console.error('Failed to start Axon:', err);
   process.exit(1);
 });

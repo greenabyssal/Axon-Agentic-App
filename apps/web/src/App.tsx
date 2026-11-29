@@ -5,6 +5,7 @@ import type {
   FilterSettings,
   LlmProfilePublic,
   MediaSettingsPublic,
+  MixClipAudioInput,
   SignalRecord,
   SkillRecord,
   TelegramStatus,
@@ -248,6 +249,20 @@ export function App() {
     }
   };
 
+  const handleMixClipAudio = async (
+    signalId: string,
+    clipId: string,
+    input?: Partial<MixClipAudioInput>
+  ) => {
+    setActionError(null);
+    try {
+      const updated = await api.mixClipAudio(signalId, clipId, input);
+      setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Audio mix failed');
+    }
+  };
+
   const handleAnalyze = async (signalId: string, force: boolean) => {
     setActionError(null);
     setSelectedId(signalId);
@@ -367,6 +382,7 @@ export function App() {
               signal={selectedSignal}
               onRenderClip={handleRenderClip}
               onRenderAll={handleRenderAllClips}
+              onMixClipAudio={handleMixClipAudio}
             />
           ) : (
             <TokenContext

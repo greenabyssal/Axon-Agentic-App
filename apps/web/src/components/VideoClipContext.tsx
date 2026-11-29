@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Download, Film, Loader2, Play, Sparkles } from 'lucide-react';
-import type { SignalRecord } from '@agentapp/shared';
+import { Download, Film, Loader2, Music2, Play, Sparkles, Volume2 } from 'lucide-react';
+import type { MixClipAudioInput, SignalRecord } from '@agentapp/shared';
 import { api } from '../lib/api';
 import { formatDurationSec } from '../lib/format';
 
@@ -8,15 +8,23 @@ interface VideoClipContextProps {
   signal: SignalRecord;
   onRenderClip: (signalId: string, clipId: string) => Promise<void>;
   onRenderAll: (signalId: string) => Promise<void>;
+  onMixClipAudio: (
+    signalId: string,
+    clipId: string,
+    input?: Partial<MixClipAudioInput>
+  ) => Promise<void>;
 }
 
 export function VideoClipContext({
   signal,
   onRenderClip,
   onRenderAll,
+  onMixClipAudio,
 }: VideoClipContextProps) {
   const [showTranscript, setShowTranscript] = useState(false);
   const [renderingAll, setRenderingAll] = useState(false);
+  const [mixingClipId, setMixingClipId] = useState<string | null>(null);
+  const [mixRevision, setMixRevision] = useState<Record<string, number>>({});
 
   const job = signal.videoJob;
   if (!job) {
@@ -145,8 +153,32 @@ export function VideoClipContext({
 
               <p className="text-[11px] text-zinc-400">{clip.hookReason}</p>
 
+              {clip.audioPlan && (
+                <div className="space-y-1 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2 text-[11px] text-zinc-300">
+                  {clip.audioPlan.bgm && (
+                    <div className="flex items-start gap-1.5">
+                      <Music2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                      <span className="line-clamp-2">
+                        BGM ({clip.audioPlan.bgm.model}): {clip.audioPlan.bgm.prompt}
+                      </span>
+                    </div>
+                  )}
+                  {clip.audioPlan.sfx.length > 0 && (
+                    <div className="flex items-start gap-1.5">
+                      <Volume2 className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                      <span>
+                        SFX:{' '}
+                        {clip.audioPlan.sfx
+                          .map((s) => `${s.preset}@${s.atSec}s`)
+                          .join(', ')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {clip.errorMessage && (
-                <p className="rounded bg-rose-950/60 px-2 py-1 text-[11px] text-rose-300">
+                <p className="whitespace-pre-wrap rounded bg-rose-950/60 px-2 py-1 text-[11px] text-rose-300">
                   {clip.errorMessage}
                 </p>
               )}
@@ -154,11 +186,64 @@ export function VideoClipContext({
               {clip.status === 'ready' ? (
                 <div className="space-y-2">
                   <video
+                    key={`${clip.id}-${mixRevision[clip.id] ?? 0}-${clip.audioMixed ? 'm' : 'r'}`}
                     controls
                     preload="metadata"
-                    src={api.getClipFileUrl(signal.id, clip.id)}
+                    src={`${api.getClipFileUrl(signal.id, clip.id)}?v=${mixRevision[clip.id] ?? 0}`}
                     className="max-h-56 w-full rounded-lg border border-zinc-800 bg-black"
                   />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {clip.audioMixed && (
+                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Audio Mixed
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={mixingClipId === clip.id}
+                      onClick={async () => {
+                        setMixingClipId(clip.id);
+                        try {
+                          await onMixClipAudio(signal.id, clip.id, {
+                            includeBgm: Boolean(clip.audioPlan?.bgm),
+                            includeSfx: true,
+                          });
+                          setMixRevision((r) => ({ ...r, [clip.id]: (r[clip.id] ?? 0) + 1 }));
+                        } finally {
+                          setMixingClipId(null);
+                        }
+                      }}
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:border-emerald-500/50 disabled:opacity-50"
+                    >
+                      {mixingClipId === clip.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                      ) : (
+                        <Music2 className="h-3 w-3 text-emerald-400" />
+                      )}
+                      {clip.audioPlan?.bgm ? 'Mix BGM + SFX' : 'Add SFX (Free)'}
+                    </button>
+                    {clip.audioPlan?.bgm && (
+                      <button
+                        type="button"
+                        disabled={mixingClipId === clip.id}
+                        onClick={async () => {
+                          setMixingClipId(clip.id);
+                          try {
+                            await onMixClipAudio(signal.id, clip.id, {
+                              includeBgm: false,
+                              includeSfx: true,
+                            });
+                            setMixRevision((r) => ({ ...r, [clip.id]: (r[clip.id] ?? 0) + 1 }));
+                          } finally {
+                            setMixingClipId(null);
+                          }
+                        }}
+                        className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
+                      >
+                        SFX Only
+                      </button>
+                    )}
+                  </div>
                   <a
                     href={api.getClipFileUrl(signal.id, clip.id, true)}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400"

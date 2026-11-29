@@ -1,21 +1,26 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  SignalRecord,
-  ToolRunRecord,
-  ToolStepName,
-  ToolStepStatus,
-  TranscriptSegment,
-  VideoClipCandidate,
-  VideoJobInput,
-  VideoJobSnapshot,
+import {
+  ClipAudioPlanSchema,
+  type ClipAudioPlan,
+  type MixClipAudioInput,
+  type SignalRecord,
+  type ToolRunRecord,
+  type ToolStepName,
+  type ToolStepStatus,
+  type TranscriptSegment,
+  type VideoClipCandidate,
+  type VideoJobInput,
+  type VideoJobSnapshot,
 } from '@agentapp/shared';
 import type { AppDatabase } from '../storage/db.js';
 import { redactSecrets, type SecretVault } from '../storage/vault.js';
 import type { WsHub } from '../ws/hub.js';
 import type { SkillsManager } from '../skills/manager.js';
 import { streamCompletion } from '../llm/client.js';
+import { adviseOnError, collectCapabilitySnapshot } from '../pipeline/capabilityAdvisor.js';
+import { AudioGeneratorBridge, resolveGeminiAudioKey } from './audioGenerator.js';
 import { MediaRunner } from './runner.js';
 import {
   formatTranscriptForLlm,
@@ -61,6 +66,12 @@ export function parseClipsFromLlm(
     }
     if (endSec <= startSec) continue;
 
+    const parsedAudio =
+      obj.audioPlan && typeof obj.audioPlan === 'object'
+        ? ClipAudioPlanSchema.safeParse(obj.audioPlan)
+        : null;
+    const audioPlan: ClipAudioPlan | null = parsedAudio?.success ? parsedAudio.data : null;
+
     const scoreRaw = Number(obj.score ?? 80);
     clips.push({
       id: crypto.randomUUID(),
@@ -72,6 +83,8 @@ export function parseClipsFromLlm(
       status: 'suggested',
       outputFilename: null,
       errorMessage: null,
+      audioPlan,
+      audioMixed: false,
     });
   }
 
@@ -84,6 +97,7 @@ export class VideoClipOrchestrator {
   private readonly wsHub: WsHub;
   private readonly skillsManager: SkillsManager;
   private readonly runner: MediaRunner;
+  private readonly audioBridge: AudioGeneratorBridge;
   private readonly mediaDir: string;
   private readonly fetchImpl?: typeof fetch;
   private readonly activeAborts = new Map<string, AbortController>();
@@ -94,6 +108,7 @@ export class VideoClipOrchestrator {
     wsHub: WsHub;
     skillsManager: SkillsManager;
     runner: MediaRunner;
+    audioBridge?: AudioGeneratorBridge;
     mediaDir: string;
     fetchImpl?: typeof fetch;
   }) {
@@ -102,6 +117,7 @@ export class VideoClipOrchestrator {
     this.wsHub = deps.wsHub;
     this.skillsManager = deps.skillsManager;
     this.runner = deps.runner;
+    this.audioBridge = deps.audioBridge ?? new AudioGeneratorBridge();
     this.mediaDir = path.resolve(deps.mediaDir);
     this.fetchImpl = deps.fetchImpl;
     fs.mkdirSync(path.join(this.mediaDir, 'uploads'), { recursive: true });
@@ -408,6 +424,19 @@ export class VideoClipOrchestrator {
       const systemPrompt = this.skillsManager.buildSystemPrompt(
         `${profile.systemPrompt}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`
       );
+      const hasAudioSkill = this.skillsManager
+        .listSkills()
+        .some((s) => s.slug === 'bgm-sfx-generator' && s.enabled);
+      const wantsAudioHints =
+        hasAudioSkill || /\b(bgm|sfx|sound|music|musik|efek)\b/i.test(currentJob.customPrompt ?? '');
+      const audioSchemaLine = wantsAudioHints
+        ? `,
+    "audioPlan": {
+      "bgm": { "model": "lyria-3-clip-preview", "prompt": "Instrumental mood/BPM prompt with no vocals", "targetLufs": -18 },
+      "sfx": [{ "preset": "whoosh", "atSec": 0.0, "durationSec": 0.45 }]
+    }`
+        : '';
+
       const customGuidance = currentJob.customPrompt
         ? `\nCustom creative brief from user:\n${currentJob.customPrompt}\n`
         : '';
@@ -423,7 +452,7 @@ Return a fenced \`\`\`json\`\`\` array FIRST with exact schema:
     "startSec": 12.5,
     "endSec": 48.0,
     "score": 92,
-    "hookReason": "Why this moment grabs attention"
+    "hookReason": "Why this moment grabs attention"${audioSchemaLine}
   }
 ]
 
@@ -505,19 +534,40 @@ ${formatTranscriptForLlm(segments)}`;
         }
       }
     } catch (err) {
-      const safeError = redactSecrets(
+      const rawSafe = redactSecrets(
         err instanceof Error ? err.message : String(err),
         this.vault.getAllKnownSecrets()
       );
+      const cap = await collectCapabilitySnapshot({
+        db: this.db,
+        vault: this.vault,
+        skillsManager: this.skillsManager,
+        runner: this.runner,
+      }).catch(() => undefined);
+      const advised = adviseOnError(rawSafe, cap);
+
       this.recordToolStep({
         signalId: signal.id,
         stepName: 'llm_clip_detect',
         status: 'error',
-        errorMessage: safeError,
+        errorMessage: advised,
       });
+
+      const adviceMsg = this.db.createChatMessage({
+        signalId: signal.id,
+        role: 'assistant',
+        content: `⚠️ **Clip job terhenti**\n\n${advised}`,
+        modelUsed: profile.model,
+      });
+      this.wsHub.broadcast({ type: 'chat:start', payload: { message: adviceMsg } });
+      this.wsHub.broadcast({
+        type: 'chat:done',
+        payload: { signalId: signal.id, messageId: adviceMsg.id, content: adviceMsg.content },
+      });
+
       signal = this.db.updateSignal(signal.id, {
         status: 'error',
-        filterReason: safeError,
+        filterReason: advised,
       })!;
       this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
       return signal;
@@ -595,6 +645,8 @@ ${formatTranscriptForLlm(segments)}`;
 
       const outputFilename = `${clip.id}.mp4`;
       const outPath = path.join(clipsOutDir, outputFilename);
+      const rawBackupPath = path.join(clipsOutDir, `${clip.id}.raw.mp4`);
+      fs.rmSync(rawBackupPath, { force: true });
       await this.runner.renderClip(mediaCfg.ffmpegPath, {
         sourceVideoPath,
         outPath,
@@ -604,7 +656,7 @@ ${formatTranscriptForLlm(segments)}`;
         srtPath,
       });
 
-      setClipState({ status: 'ready', outputFilename, errorMessage: null });
+      setClipState({ status: 'ready', outputFilename, errorMessage: null, audioMixed: false });
       this.recordToolStep({
         signalId,
         stepName: 'ffmpeg_render',
@@ -615,7 +667,11 @@ ${formatTranscriptForLlm(segments)}`;
       });
       return signal;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.vault.getAllKnownSecrets()
+      );
+      const msg = adviseOnError(rawMsg);
       setClipState({ status: 'error', errorMessage: msg });
       this.recordToolStep({
         signalId,
@@ -624,7 +680,7 @@ ${formatTranscriptForLlm(segments)}`;
         errorMessage: msg,
         durationMs: Date.now() - started,
       });
-      throw err;
+      throw new Error(msg);
     }
   }
 
@@ -640,6 +696,170 @@ ${formatTranscriptForLlm(segments)}`;
       }
     }
     return latest;
+  }
+
+  async mixClipAudio(
+    signalId: string,
+    clipId: string,
+    opts: Partial<MixClipAudioInput> = {}
+  ): Promise<SignalRecord> {
+    let signal = this.db.getSignal(signalId);
+    if (!signal || signal.agentType !== 'video_clip' || !signal.videoJob) {
+      throw new Error('Video clip job not found');
+    }
+    let job = signal.videoJob;
+    const clipIdx = job.clips.findIndex((c) => c.id === clipId);
+    if (clipIdx === -1) {
+      throw new Error('Clip candidate not found');
+    }
+    const clip = job.clips[clipIdx];
+    if (clip.status !== 'ready' || !clip.outputFilename) {
+      throw new Error('Render the MP4 clip first before mixing BGM/SFX.');
+    }
+
+    const mediaCfg = this.db.getMediaSettings();
+    const clipsOutDir = path.resolve(this.mediaDir, 'clips', signalId);
+    const clipMp4Path = path.resolve(clipsOutDir, path.basename(clip.outputFilename));
+    if (!fs.existsSync(clipMp4Path)) {
+      throw new Error('Rendered clip file missing on disk');
+    }
+
+    const rawBackupPath = path.join(clipsOutDir, `${clip.id}.raw.mp4`);
+    if (!fs.existsSync(rawBackupPath)) {
+      fs.copyFileSync(clipMp4Path, rawBackupPath);
+    }
+
+    const includeBgm = opts.includeBgm ?? true;
+    const includeSfx = opts.includeSfx ?? true;
+    const bgmPrompt = opts.bgmPrompt?.trim() || clip.audioPlan?.bgm?.prompt || '';
+    const bgmModel = opts.bgmModel ?? clip.audioPlan?.bgm?.model ?? 'lyria-3-clip-preview';
+    const bgmVolumeDb = opts.bgmVolumeDb ?? -18;
+    const duckVoice = opts.duckVoice ?? true;
+
+    const plannedSfx =
+      includeSfx && clip.audioPlan?.sfx && clip.audioPlan.sfx.length > 0
+        ? clip.audioPlan.sfx
+        : includeSfx && (!includeBgm || !bgmPrompt)
+          ? [{ preset: 'whoosh' as const, atSec: 0, durationSec: 0.45 }]
+          : [];
+
+    const started = Date.now();
+    this.recordToolStep({
+      signalId,
+      stepName: 'audio_mix',
+      status: 'running',
+      inputObj: {
+        clip: clip.title,
+        includeBgm: Boolean(includeBgm && bgmPrompt),
+        sfxCount: plannedSfx.length,
+      },
+    });
+
+    const setClipState = (patch: Partial<VideoClipCandidate>) => {
+      const clips = [...job.clips];
+      clips[clipIdx] = { ...clips[clipIdx], ...patch };
+      job = { ...job, clips };
+      signal = this.db.updateSignal(signalId, { videoJob: job })!;
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+    };
+
+    try {
+      let bgmPath: string | undefined;
+      if (includeBgm && bgmPrompt) {
+        const geminiKey = resolveGeminiAudioKey(this.db, this.vault);
+        if (!geminiKey) {
+          throw new Error(
+            'Gemini API key is not configured for Lyria BGM generation.'
+          );
+        }
+        bgmPath = path.join(clipsOutDir, `${clip.id}-bgm.mp3`);
+        await this.audioBridge.generateBgm(
+          {
+            prompt: bgmPrompt,
+            model: bgmModel,
+            outPath: bgmPath,
+            targetLufs: clip.audioPlan?.bgm?.targetLufs ?? -18,
+            ffmpegPath: mediaCfg.ffmpegPath,
+          },
+          geminiKey
+        );
+      }
+
+      const sfxEvents: Array<{ atSec: number; path: string }> = [];
+      for (let i = 0; i < plannedSfx.length; i++) {
+        const cue = plannedSfx[i];
+        const sfxPath = path.join(clipsOutDir, `${clip.id}-sfx-${i}-${cue.preset}.wav`);
+        await this.audioBridge.generateSfx({
+          preset: cue.preset,
+          outPath: sfxPath,
+          durationSec: cue.durationSec,
+          ffmpegPath: mediaCfg.ffmpegPath,
+        });
+        sfxEvents.push({ atSec: cue.atSec, path: sfxPath });
+      }
+
+      if (!bgmPath && sfxEvents.length === 0) {
+        throw new Error(
+          'No BGM prompt or SFX cues configured for this clip. Ask chat to plan BGM/SFX or enter a custom BGM prompt.'
+        );
+      }
+
+      const mixedTempPath = path.join(clipsOutDir, `${clip.id}.mixed.mp4`);
+      await this.audioBridge.mixVideoAudio({
+        videoPath: rawBackupPath,
+        outPath: mixedTempPath,
+        bgmPath,
+        bgmVolumeDb,
+        duckVoice,
+        sfxEvents,
+        ffmpegPath: mediaCfg.ffmpegPath,
+        ffprobePath: mediaCfg.ffprobePath,
+      });
+
+      fs.renameSync(mixedTempPath, clipMp4Path);
+
+      const nextAudioPlan =
+        opts.bgmPrompt?.trim()
+          ? {
+              bgm: {
+                model: bgmModel,
+                prompt: opts.bgmPrompt.trim(),
+                targetLufs: clip.audioPlan?.bgm?.targetLufs ?? -18,
+              },
+              sfx: plannedSfx,
+            }
+          : clip.audioPlan;
+
+      setClipState({ audioMixed: true, errorMessage: null, audioPlan: nextAudioPlan });
+      this.recordToolStep({
+        signalId,
+        stepName: 'audio_mix',
+        status: 'success',
+        inputObj: { clip: clip.title },
+        outputObj: {
+          hasBgm: Boolean(bgmPath),
+          sfxCount: sfxEvents.length,
+          duckVoice,
+        },
+        durationMs: Date.now() - started,
+      });
+      return signal;
+    } catch (err) {
+      const rawMsg = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.vault.getAllKnownSecrets()
+      );
+      const advised = adviseOnError(rawMsg);
+      setClipState({ errorMessage: advised });
+      this.recordToolStep({
+        signalId,
+        stepName: 'audio_mix',
+        status: 'error',
+        errorMessage: advised,
+        durationMs: Date.now() - started,
+      });
+      throw new Error(advised);
+    }
   }
 
   getClipFilePath(signalId: string, clipId: string): { filePath: string; title: string } {

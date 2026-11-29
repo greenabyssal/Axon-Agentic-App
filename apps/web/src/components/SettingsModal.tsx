@@ -87,7 +87,7 @@ export function SettingsModal({
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
         <h1 id="settings-title" className="text-base font-semibold text-zinc-100">
-          AgentApp Settings
+          Axon Settings
         </h1>
         <button
           type="button"

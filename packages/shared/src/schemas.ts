@@ -148,6 +148,46 @@ export const TranscriptSegmentSchema = z.object({
 });
 export type TranscriptSegment = z.infer<typeof TranscriptSegmentSchema>;
 
+export const SfxPresetSchema = z.enum([
+  'click',
+  'chime',
+  'error',
+  'whoosh',
+  'riser',
+  'impact',
+  'coin',
+  'ambient',
+]);
+export type SfxPreset = z.infer<typeof SfxPresetSchema>;
+
+export const ClipAudioBgmPlanSchema = z.object({
+  model: z.enum(['lyria-3-clip-preview', 'lyria-3.5']).default('lyria-3-clip-preview'),
+  prompt: z.string().trim().min(1),
+  targetLufs: z.number().min(-30).max(-6).default(-18),
+});
+
+export const ClipAudioSfxCueSchema = z.object({
+  preset: SfxPresetSchema,
+  atSec: z.number().min(0),
+  durationSec: z.number().min(0.05).max(10).optional(),
+});
+
+export const ClipAudioPlanSchema = z.object({
+  bgm: ClipAudioBgmPlanSchema.nullable().default(null),
+  sfx: z.array(ClipAudioSfxCueSchema).default([]),
+});
+export type ClipAudioPlan = z.infer<typeof ClipAudioPlanSchema>;
+
+export const MixClipAudioInputSchema = z.object({
+  bgmPrompt: z.string().trim().max(500).optional(),
+  bgmModel: z.enum(['lyria-3-clip-preview', 'lyria-3.5']).optional(),
+  bgmVolumeDb: z.number().min(-40).max(0).default(-18),
+  duckVoice: z.boolean().default(true),
+  includeBgm: z.boolean().default(true),
+  includeSfx: z.boolean().default(true),
+});
+export type MixClipAudioInput = z.infer<typeof MixClipAudioInputSchema>;
+
 export const VideoClipCandidateSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -158,6 +198,8 @@ export const VideoClipCandidateSchema = z.object({
   status: z.enum(['suggested', 'rendering', 'ready', 'error']),
   outputFilename: z.string().nullable(),
   errorMessage: z.string().nullable(),
+  audioPlan: ClipAudioPlanSchema.nullable().default(null),
+  audioMixed: z.boolean().default(false),
 });
 export type VideoClipCandidate = z.infer<typeof VideoClipCandidateSchema>;
 
@@ -198,6 +240,7 @@ export const MediaSettingsSchema = z.object({
   sttBaseUrl: z.string().trim().default('https://api.openai.com/v1'),
   sttModel: z.string().trim().min(1).default('whisper-1'),
   sttApiKey: z.string().trim().optional(),
+  geminiAudioKey: z.string().trim().optional(),
   ffmpegPath: z.string().trim().min(1).default('ffmpeg'),
   ffprobePath: z.string().trim().min(1).default('ffprobe'),
   ytDlpPath: z.string().trim().min(1).default('yt-dlp'),
@@ -219,6 +262,8 @@ export const MediaSettingsPublicSchema = z.object({
   ytDlpPath: z.string(),
   hasSttApiKey: z.boolean(),
   sttApiKeyPreview: z.string().nullable(),
+  hasGeminiAudioKey: z.boolean().default(false),
+  geminiAudioKeyPreview: z.string().nullable().default(null),
   binaries: z.object({
     ffmpeg: BinaryStatusSchema,
     ffprobe: BinaryStatusSchema,
@@ -280,6 +325,7 @@ export const ToolStepNameSchema = z.enum([
   'audio_transcribe',
   'llm_clip_detect',
   'ffmpeg_render',
+  'audio_mix',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 

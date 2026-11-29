@@ -5,12 +5,14 @@ import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance } from 'fastify';
 import {
   MediaSettingsSchema,
+  MixClipAudioInputSchema,
   VideoJobInputSchema,
   type MediaSettingsPublic,
 } from '@agentapp/shared';
 import type { AppDatabase } from '../storage/db.js';
 import { maskSecret, type SecretVault } from '../storage/vault.js';
 import type { MediaRunner } from '../media/runner.js';
+import { resolveGeminiAudioKey } from '../media/audioGenerator.js';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 
 const UPLOAD_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
@@ -22,6 +24,7 @@ async function toPublicMediaSettings(
 ): Promise<MediaSettingsPublic> {
   const cfg = db.getMediaSettings();
   const key = vault.getSttKey();
+  const geminiKey = resolveGeminiAudioKey(db, vault);
   const [ffmpeg, ffprobe, ytDlp] = await Promise.all([
     runner.checkBinary(cfg.ffmpegPath, ['-version']),
     runner.checkBinary(cfg.ffprobePath, ['-version']),
@@ -31,6 +34,8 @@ async function toPublicMediaSettings(
     ...cfg,
     hasSttApiKey: Boolean(key),
     sttApiKeyPreview: maskSecret(key),
+    hasGeminiAudioKey: Boolean(geminiKey),
+    geminiAudioKeyPreview: maskSecret(geminiKey),
     binaries: { ffmpeg, ffprobe, ytDlp },
   };
 }
@@ -56,10 +61,13 @@ export async function registerMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid media settings' });
     }
-    const { sttApiKey, ...rest } = parsed.data;
+    const { sttApiKey, geminiAudioKey, ...rest } = parsed.data;
     db.updateMediaSettings(rest);
     if (sttApiKey) {
       vault.setSttKey(sttApiKey);
+    }
+    if (geminiAudioKey) {
+      vault.setGeminiAudioKey(geminiAudioKey);
     }
     return toPublicMediaSettings(db, vault, runner);
   });
@@ -128,6 +136,23 @@ export async function registerMediaRoutes(
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  app.post<{ Params: { id: string; clipId: string } }>(
+    '/api/video-jobs/:id/clips/:clipId/mix-audio',
+    async (req, reply) => {
+      const parsed = MixClipAudioInputSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return reply
+          .code(400)
+          .send({ error: parsed.error.issues[0]?.message ?? 'Invalid audio mix options' });
+      }
+      try {
+        return await videoOrchestrator.mixClipAudio(req.params.id, req.params.clipId, parsed.data);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
 
   app.get<{ Params: { id: string; clipId: string }; Querystring: { download?: string } }>(
     '/api/video-jobs/:id/clips/:clipId/file',

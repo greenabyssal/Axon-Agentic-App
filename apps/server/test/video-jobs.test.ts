@@ -8,6 +8,7 @@ import { SecretVault } from '../src/storage/vault.js';
 import { WsHub } from '../src/ws/hub.js';
 import { SkillsManager } from '../src/skills/manager.js';
 import { MediaRunner } from '../src/media/runner.js';
+import { AudioGeneratorBridge } from '../src/media/audioGenerator.js';
 import { VideoClipOrchestrator, parseClipsFromLlm } from '../src/media/clipOrchestrator.js';
 import { AnalysisOrchestrator } from '../src/pipeline/orchestrator.js';
 import { buildApp } from '../src/app.js';
@@ -31,6 +32,15 @@ test('parseClipsFromLlm extracts JSON clips and clamps timestamps safely', () =>
   assert.equal(clips.length, 2);
   assert.equal(clips[0].title, 'Opening Hot Take');
   assert.equal(clips[1].endSec, 300);
+  assert.equal(clips[0].audioPlan, null);
+
+  const withAudio = parseClipsFromLlm(
+    `\`\`\`json\n[{"title":"Punchy","startSec":0,"endSec":20,"score":90,"hookReason":"Fast","audioPlan":{"bgm":{"model":"lyria-3-clip-preview","prompt":"Lo-fi 90 BPM","targetLufs":-18},"sfx":[{"preset":"whoosh","atSec":0,"durationSec":0.45}]}}]\n\`\`\``,
+    120
+  );
+  assert.equal(withAudio.length, 1);
+  assert.equal(withAudio[0].audioPlan?.bgm?.prompt, 'Lo-fi 90 BPM');
+  assert.equal(withAudio[0].audioPlan?.sfx[0]?.preset, 'whoosh');
 });
 
 test('VideoClipOrchestrator & media routes create video job, render MP4, serve file, and mask STT key', async () => {
@@ -101,6 +111,26 @@ test('VideoClipOrchestrator & media routes create video job, render MP4, serve f
     return { stdout: '', stderr: '' };
   });
 
+  const bgmKeyCalls: string[] = [];
+  const audioBridge = {
+    async generateBgm(input: { outPath: string }, geminiApiKey?: string) {
+      if (geminiApiKey) bgmKeyCalls.push(geminiApiKey);
+      fs.mkdirSync(path.dirname(input.outPath), { recursive: true });
+      fs.writeFileSync(input.outPath, Buffer.from('fake-bgm-mp3'));
+      return { outPath: input.outPath };
+    },
+    async generateSfx(input: { outPath: string }) {
+      fs.mkdirSync(path.dirname(input.outPath), { recursive: true });
+      fs.writeFileSync(input.outPath, Buffer.from('fake-sfx-wav'));
+      return { outPath: input.outPath };
+    },
+    async mixVideoAudio(input: { outPath: string }) {
+      fs.mkdirSync(path.dirname(input.outPath), { recursive: true });
+      fs.writeFileSync(input.outPath, Buffer.from('mixed-mp4-bytes'));
+      return { outPath: input.outPath };
+    },
+  } as unknown as AudioGeneratorBridge;
+
   const mediaDir = path.join(dir, 'media');
   const videoOrchestrator = new VideoClipOrchestrator({
     db,
@@ -108,6 +138,7 @@ test('VideoClipOrchestrator & media routes create video job, render MP4, serve f
     wsHub,
     skillsManager,
     runner,
+    audioBridge,
     mediaDir,
     fetchImpl: mockFetch,
   });
@@ -116,6 +147,7 @@ test('VideoClipOrchestrator & media routes create video job, render MP4, serve f
     vault,
     wsHub,
     skillsManager,
+    runner,
     fetchImpl: mockFetch,
   });
 
@@ -234,6 +266,49 @@ test('VideoClipOrchestrator & media routes create video job, render MP4, serve f
     assert.equal(qaRes.statusCode, 200);
     const afterQa = await app.inject({ method: 'GET', url: `/api/signals/${job.id}` });
     assert.equal(afterQa.json().signal.videoJob.clips.length, 2);
+
+    // 7. Missing Gemini key for BGM gives actionable Solusi message, while SFX-only works free
+    const missingBgmRes = await app.inject({
+      method: 'POST',
+      url: `/api/video-jobs/${job.id}/clips/${clipId}/mix-audio`,
+      payload: { bgmPrompt: 'Upbeat tech hiphop', includeBgm: true, includeSfx: true },
+    });
+    assert.equal(missingBgmRes.statusCode, 400);
+    assert.ok(missingBgmRes.json().error.includes('Solusi:'));
+
+    const sfxOnlyRes = await app.inject({
+      method: 'POST',
+      url: `/api/video-jobs/${job.id}/clips/${clipId}/mix-audio`,
+      payload: { includeBgm: false, includeSfx: true },
+    });
+    assert.equal(sfxOnlyRes.statusCode, 200);
+    assert.equal(sfxOnlyRes.json().videoJob.clips[0].audioMixed, true);
+
+    // 8. Configuring geminiAudioKey masks it and enables Lyria BGM mixing
+    const putGemini = await app.inject({
+      method: 'PUT',
+      url: '/api/media/settings',
+      payload: {
+        sttBaseUrl: 'https://api.groq.com/openai/v1',
+        sttModel: 'whisper-large-v3-turbo',
+        geminiAudioKey: 'AIzaSy-secret-lyria-9876',
+        ffmpegPath: 'ffmpeg',
+        ffprobePath: 'ffprobe',
+        ytDlpPath: 'yt-dlp',
+      },
+    });
+    assert.equal(putGemini.statusCode, 200);
+    assert.equal(putGemini.body.includes('AIzaSy-secret-lyria-9876'), false);
+    assert.equal(putGemini.json().hasGeminiAudioKey, true);
+
+    const mixBgmRes = await app.inject({
+      method: 'POST',
+      url: `/api/video-jobs/${job.id}/clips/${clipId}/mix-audio`,
+      payload: { bgmPrompt: 'Upbeat tech hiphop', includeBgm: true, includeSfx: true },
+    });
+    assert.equal(mixBgmRes.statusCode, 200);
+    assert.deepEqual(bgmKeyCalls, ['AIzaSy-secret-lyria-9876']);
+    assert.equal(mixBgmRes.json().videoJob.clips[0].audioMixed, true);
   } finally {
     await app.close();
     db.close();

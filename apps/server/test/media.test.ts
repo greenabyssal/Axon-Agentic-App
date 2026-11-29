@@ -15,6 +15,7 @@ import {
   isValidYoutubeUrl,
 } from '../src/media/runner.js';
 import { transcribeAudioWithStt } from '../src/media/stt.js';
+import { adviseOnError, buildCapabilityGuidance } from '../src/pipeline/capabilityAdvisor.js';
 
 test('parseSubtitles parses VTT/SRT, deduplicates rolling YouTube captions, and shifts clip SRT', () => {
   const vtt = `WEBVTT
@@ -128,4 +129,26 @@ test('transcribeAudioWithStt calls verbose_json Whisper API and redacts STT key 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('capabilityAdvisor provides solution-first advice and capability summary', () => {
+  const ytAdvice = adviseOnError('spawn yt-dlp ENOENT');
+  assert.ok(ytAdvice.includes('Solusi:'));
+  assert.ok(ytAdvice.includes('winget install yt-dlp'));
+
+  const bgmAdvice = adviseOnError('Gemini API key is not configured for Lyria BGM');
+  assert.ok(bgmAdvice.includes('Google AI Studio'));
+  assert.ok(bgmAdvice.includes('SFX prosedural'));
+
+  const guidance = buildCapabilityGuidance({
+    activeProfile: { name: 'Local', providerType: 'openai-compatible', model: 'gpt-4o-mini' },
+    hasGeminiAudioKey: false,
+    hasSttConfigured: false,
+    binaries: { ffmpeg: true, ffprobe: true, ytDlp: false },
+    enabledSkillSlugs: ['youtube-viral-clipper', 'bgm-sfx-generator'],
+    telegramConnected: false,
+  });
+  assert.ok(guidance.includes('Ready:'));
+  assert.ok(guidance.includes('Missing / Limited:'));
+  assert.ok(guidance.includes('CRITICAL BEHAVIOR RULE'));
 });

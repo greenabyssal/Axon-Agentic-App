@@ -1,0 +1,153 @@
+import type { AppDatabase } from '../storage/db.js';
+import type { SecretVault } from '../storage/vault.js';
+import type { SkillsManager } from '../skills/manager.js';
+import type { MediaRunner } from '../media/runner.js';
+import { resolveGeminiAudioKey } from '../media/audioGenerator.js';
+
+export interface CapabilitySnapshot {
+  activeProfile: { name: string; providerType: string; model: string } | null;
+  hasGeminiAudioKey: boolean;
+  hasSttConfigured: boolean;
+  binaries: {
+    ffmpeg: boolean;
+    ffprobe: boolean;
+    ytDlp: boolean;
+  };
+  enabledSkillSlugs: string[];
+  telegramConnected: boolean;
+}
+
+export async function collectCapabilitySnapshot(deps: {
+  db: AppDatabase;
+  vault: SecretVault;
+  skillsManager: SkillsManager;
+  runner?: MediaRunner;
+  telegramConnected?: boolean;
+}): Promise<CapabilitySnapshot> {
+  const active = deps.db.getActiveProfile();
+  const mediaCfg = deps.db.getMediaSettings();
+  const sttKey = deps.vault.getSttKey();
+  const isLocalStt = /localhost|127\.0\.0\.1/i.test(mediaCfg.sttBaseUrl);
+
+  let ffmpeg = false;
+  let ffprobe = false;
+  let ytDlp = false;
+  if (deps.runner) {
+    const [ff, fp, yt] = await Promise.all([
+      deps.runner.checkBinary(mediaCfg.ffmpegPath, ['-version']),
+      deps.runner.checkBinary(mediaCfg.ffprobePath, ['-version']),
+      deps.runner.checkBinary(mediaCfg.ytDlpPath, ['--version']),
+    ]);
+    ffmpeg = ff.available;
+    ffprobe = fp.available;
+    ytDlp = yt.available;
+  }
+
+  return {
+    activeProfile: active
+      ? { name: active.name, providerType: active.providerType, model: active.model }
+      : null,
+    hasGeminiAudioKey: Boolean(resolveGeminiAudioKey(deps.db, deps.vault)),
+    hasSttConfigured: Boolean(mediaCfg.sttBaseUrl && (isLocalStt || sttKey)),
+    binaries: { ffmpeg, ffprobe, ytDlp },
+    enabledSkillSlugs: deps.skillsManager
+      .listSkills()
+      .filter((s) => s.enabled)
+      .map((s) => s.slug),
+    telegramConnected: Boolean(deps.telegramConnected),
+  };
+}
+
+export function buildCapabilityGuidance(cap: CapabilitySnapshot): string {
+  const ready: string[] = [];
+  const missing: string[] = [];
+
+  if (cap.activeProfile) {
+    ready.push(`LLM (${cap.activeProfile.providerType}: ${cap.activeProfile.model})`);
+  } else {
+    missing.push('Active LLM profile (configure in Settings -> LLM Providers)');
+  }
+
+  if (cap.binaries.ffmpeg && cap.binaries.ffprobe) {
+    ready.push('ffmpeg/ffprobe video cut, 9:16 crop, subtitle burn-in, procedural SFX & audio mixing');
+  } else {
+    missing.push('ffmpeg/ffprobe binaries (required for video cutting/mixing)');
+  }
+
+  if (cap.binaries.ytDlp) {
+    ready.push('yt-dlp YouTube downloader & caption extractor');
+  } else {
+    missing.push('yt-dlp binary (YouTube URL direct download unavailable; local video & manual Transcript still work)');
+  }
+
+  if (cap.hasSttConfigured) {
+    ready.push('Whisper/STT audio transcription');
+  } else {
+    missing.push('Whisper/STT API key (needed only when video has no captions and no manual Transcript is pasted)');
+  }
+
+  if (cap.hasGeminiAudioKey) {
+    ready.push('Google AI Studio Gemini key for Lyria BGM generation (lyria-3-clip-preview / lyria-3.5)');
+  } else {
+    missing.push('Google AI Studio key for Lyria AI BGM (procedural local SFX still works free without API key)');
+  }
+
+  return `Axon Runtime Capabilities (be honest & solution-first):
+- Ready: ${ready.join('; ') || 'none'}
+- Missing / Limited: ${missing.join('; ') || 'none'}
+- Enabled skills: ${cap.enabledSkillSlugs.join(', ') || 'none'}
+- Unavailable by design in v1: on-chain auto-trade, automatic NFT minting, bypassing CAPTCHAs/anti-bot checks.
+
+CRITICAL BEHAVIOR RULE:
+Never reply with a dead-end refusal or vague error when a capability, binary, API key, or skill is missing.
+Whenever something cannot be run directly, always respond with:
+1. What is missing and why it cannot execute right now.
+2. Concrete actionable solutions the user can pick from (e.g., which Settings tab to configure, exact install command, free local fallback like procedural SFX or manual Transcript paste, or creating a custom SKILL.md in Settings -> Skills).`;
+}
+
+export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot>): string {
+  const msg = rawError.trim() || 'Unknown error';
+  const lower = msg.toLowerCase();
+
+  if (lower.includes('already advised:') || msg.includes('Solusi:')) {
+    return msg;
+  }
+
+  if (lower.includes('yt-dlp') && (lower.includes('not available') || lower.includes('enoent') || lower.includes('not found'))) {
+    return `${msg}\n\nSolusi:\n1. Install yt-dlp di Windows: \`winget install yt-dlp\` lalu klik Save di Settings -> Media & STT.\n2. Atau download videonya manual lalu pakai tab Upload / masukkan local path (.mp4/.mkv).\n3. Atau klik tombol Transcript di bar atas untuk paste subtitle/transkrip manual tanpa download.`;
+  }
+
+  if (lower.includes('sign in to confirm') || lower.includes('bot') || lower.includes('http error 403')) {
+    return `${msg}\n\nSolusi: YouTube menolak akses download otomatis (anti-bot gate, tidak bisa di-bypass). Silakan upload file video lokal via tombol Upload, atau copy-paste transkrip video ke tombol Transcript di bar atas.`;
+  }
+
+  if (lower.includes('no subtitles found') || lower.includes('stt') || lower.includes('whisper') || lower.includes('audio_transcribe')) {
+    return `${msg}\n\nSolusi:\n1. Isi endpoint & API key Whisper/STT (mis. Groq Whisper atau OpenAI Whisper) di Settings -> Media & STT.\n2. Atau klik tombol Transcript di bar Clipper untuk paste transkrip/SRT secara manual.`;
+  }
+
+  if (lower.includes('ffmpeg') || lower.includes('ffprobe')) {
+    return `${msg}\n\nSolusi: Pastikan \`ffmpeg\` dan \`ffprobe\` terpasang (mis. \`winget install Gyan.FFmpeg\`) lalu cek status Ready di Settings -> Media & STT.`;
+  }
+
+  if (lower.includes('gemini') && (lower.includes('key') || lower.includes('lyria') || lower.includes('bgm'))) {
+    return `${msg}\n\nSolusi:\n1. Masukkan Google AI Studio API Key di Settings -> Media & STT (atau tambahkan provider Google Gemini di Settings -> LLM Providers) untuk generate BGM via Lyria.\n2. Atau matikan BGM AI dan pakai SFX prosedural lokal (\`whoosh\`, \`impact\`, \`chime\`, \`ambient\`) yang gratis tanpa API key.`;
+  }
+
+  if (lower.includes('no active llm') || lower.includes('configure and activate an llm')) {
+    return `${msg}\n\nSolusi: Buka Settings -> LLM Providers, isi API key / Base URL provider pilihanmu (OpenAI, Gemini, DeepSeek, Ollama lokal, dll), klik Save lalu pastikan statusnya Active.`;
+  }
+
+  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized') || lower.includes('invalid api key')) {
+    return `${msg}\n\nSolusi: Periksa kembali API key / model ID yang aktif di Settings -> LLM Providers (atau Media & STT), klik Test untuk verifikasi koneksi, lalu coba jalankan ulang.`;
+  }
+
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+    return `${msg}\n\nSolusi: Kuota/rate-limit API provider sedang penuh. Tunggu sebentar, atau ganti ke profile LLM / model cadangan di Settings -> LLM Providers.`;
+  }
+
+  if (cap && (!cap.binaries?.ffmpeg || !cap.activeProfile)) {
+    return `${msg}\n\nSolusi: Cek kesiapan LLM & binaries di Settings (LLM Providers / Media & STT) sebelum menjalankan ulang.`;
+  }
+
+  return `${msg}\n\nSolusi: Kamu bisa tanya di Follow-up Chat di bawah—Axon bisa bantu cek opsi setup atau siapkan workaround sesuai tools yang tersedia.`;
+}

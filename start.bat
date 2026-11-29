@@ -10,7 +10,7 @@ if errorlevel 1 (
 )
 
 if not exist "node_modules" (
-  echo [AgentApp] Installing dependencies...
+  echo [Axon] Installing dependencies...
   call npm install
   if errorlevel 1 (
     echo [ERROR] npm install failed.
@@ -20,7 +20,7 @@ if not exist "node_modules" (
 )
 
 if not exist "apps\web\dist\index.html" (
-  echo [AgentApp] Building application...
+  echo [Axon] Building application...
   call npm run build
   if errorlevel 1 (
     echo [ERROR] Build failed.
@@ -29,7 +29,7 @@ if not exist "apps\web\dist\index.html" (
   )
 ) else (
   if not exist "apps\server\dist\index.js" (
-    echo [AgentApp] Building server...
+    echo [Axon] Building server...
     call npm run build
     if errorlevel 1 (
       echo [ERROR] Build failed.
@@ -39,7 +39,7 @@ if not exist "apps\web\dist\index.html" (
   )
 )
 
-echo [AgentApp] Launching on http://127.0.0.1:3456 ...
+echo [Axon] Launching on http://127.0.0.1:3456 ...
 start "" cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:3456"
 call npm start
 pause

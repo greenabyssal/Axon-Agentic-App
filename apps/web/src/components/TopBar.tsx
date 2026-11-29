@@ -161,7 +161,7 @@ export function TopBar({
               <Activity className="h-4 w-4" />
             </div>
             <div className="flex items-center gap-1.5">
-              <span className="text-sm font-semibold tracking-tight text-zinc-100">AgentApp</span>
+              <span className="text-sm font-semibold tracking-tight text-zinc-100">Axon</span>
               <span
                 title={wsConnected ? 'Live stream connected' : 'Reconnecting'}
                 className="inline-flex items-center text-zinc-400"

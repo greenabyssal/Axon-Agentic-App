@@ -7,6 +7,7 @@ export interface VaultPayload {
   telegramApiHash?: string;
   telegramSession?: string;
   sttApiKey?: string;
+  geminiAudioKey?: string;
 }
 
 interface EncryptedEnvelope {
@@ -80,6 +81,7 @@ export class SecretVault {
       telegramApiHash: parsed.telegramApiHash,
       telegramSession: parsed.telegramSession,
       sttApiKey: parsed.sttApiKey,
+      geminiAudioKey: parsed.geminiAudioKey,
     };
   }
 
@@ -145,11 +147,26 @@ export class SecretVault {
     this.persist();
   }
 
+  getGeminiAudioKey(): string | undefined {
+    return this.cache.geminiAudioKey;
+  }
+
+  setGeminiAudioKey(apiKey: string): void {
+    this.cache.geminiAudioKey = apiKey;
+    this.persist();
+  }
+
+  deleteGeminiAudioKey(): void {
+    delete this.cache.geminiAudioKey;
+    this.persist();
+  }
+
   getAllKnownSecrets(): string[] {
     const secrets = Object.values(this.cache.llmKeys);
     if (this.cache.telegramApiHash) secrets.push(this.cache.telegramApiHash);
     if (this.cache.telegramSession) secrets.push(this.cache.telegramSession);
     if (this.cache.sttApiKey) secrets.push(this.cache.sttApiKey);
+    if (this.cache.geminiAudioKey) secrets.push(this.cache.geminiAudioKey);
     return secrets;
   }
 }

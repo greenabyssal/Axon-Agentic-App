@@ -15,7 +15,13 @@ import type { SkillsManager } from '../skills/manager.js';
 import { extractPrimaryTokenTarget } from '../crypto/extractor.js';
 import { fetchDexscreenerSnapshot } from '../crypto/dexscreener.js';
 import { streamCompletion } from '../llm/client.js';
+import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm } from '../media/clipOrchestrator.js';
+import {
+  adviseOnError,
+  buildCapabilityGuidance,
+  collectCapabilitySnapshot,
+} from './capabilityAdvisor.js';
 
 export function parseVerdict(text: string): SignalVerdict {
   const head = text.slice(0, 300);
@@ -133,6 +139,7 @@ export class AnalysisOrchestrator {
   private readonly vault: SecretVault;
   private readonly wsHub: WsHub;
   private readonly skillsManager: SkillsManager;
+  private readonly runner?: MediaRunner;
   private readonly fetchImpl?: typeof fetch;
   private readonly activeAborts = new Map<string, AbortController>();
 
@@ -141,12 +148,14 @@ export class AnalysisOrchestrator {
     vault: SecretVault;
     wsHub: WsHub;
     skillsManager: SkillsManager;
+    runner?: MediaRunner;
     fetchImpl?: typeof fetch;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
     this.wsHub = deps.wsHub;
     this.skillsManager = deps.skillsManager;
+    this.runner = deps.runner;
     this.fetchImpl = deps.fetchImpl;
   }
 
@@ -565,10 +574,17 @@ export class AnalysisOrchestrator {
     this.wsHub.broadcast({ type: 'chat:start', payload: { message: assistantMsg } });
 
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+    const cap = await collectCapabilitySnapshot({
+      db: this.db,
+      vault: this.vault,
+      skillsManager: this.skillsManager,
+      runner: this.runner,
+    }).catch(() => null);
+    const capGuidance = cap ? `\n\n${buildCapabilityGuidance(cap)}` : '';
     const baseSystemPrompt =
       signal.agentType === 'video_clip'
-        ? `${profile.systemPrompt}\n\nYou are assisting with a short-form video clipping job. If the user asks to revise timestamps, add, remove, or reorder clip choices, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string}) followed by a concise explanation. If the user is only asking a question without requesting clip changes, do NOT output a JSON array.`
-        : profile.systemPrompt;
+        ? `${profile.systemPrompt}${capGuidance}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
+        : `${profile.systemPrompt}${capGuidance}`;
     const systemPrompt = this.skillsManager.buildSystemPrompt(baseSystemPrompt);
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
@@ -601,7 +617,14 @@ export class AnalysisOrchestrator {
           const mergedClips = parsedClips.map((c) => {
             const prev = existingByKey.get(`${c.startSec}:${c.endSec}:${c.title}`);
             return prev && prev.status === 'ready' && prev.outputFilename
-              ? { ...c, id: prev.id, status: prev.status, outputFilename: prev.outputFilename }
+              ? {
+                  ...c,
+                  id: prev.id,
+                  status: prev.status,
+                  outputFilename: prev.outputFilename,
+                  audioMixed: prev.audioMixed,
+                  audioPlan: c.audioPlan ?? prev.audioPlan,
+                }
               : c;
           });
           const updated = this.db.updateSignal(signalId, {
@@ -633,11 +656,12 @@ export class AnalysisOrchestrator {
 
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
-      const content = `⚠️ Chat failed: ${safeError}`;
+      const advisedError = adviseOnError(safeError, cap ?? undefined);
+      const content = `⚠️ Chat failed: ${advisedError}`;
       this.db.updateChatMessageContent(assistantMsg.id, content);
       this.wsHub.broadcast({
         type: 'chat:error',
-        payload: { signalId, messageId: assistantMsg.id, error: safeError },
+        payload: { signalId, messageId: assistantMsg.id, error: advisedError },
       });
       return { ...assistantMsg, content };
     } finally {

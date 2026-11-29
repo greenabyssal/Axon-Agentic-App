@@ -56,6 +56,48 @@ When selecting short-form video clips from a timestamped transcript:
 4. **Hook Titles:** Write punchy, curiosity-driven titles (under 65 chars) suited for YouTube Shorts / Reels / TikTok.
 `,
   },
+  {
+    slug: 'bgm-sfx-generator',
+    rawMarkdown: `---
+name: BGM & SFX Generator
+description: Plan, prompt, and generate background music (BGM via Gemini Lyria 3.5 / Lyria 3 Clip) and procedural sound effects (SFX) with loudness-safe mixing for short-form video clips.
+---
+
+# BGM & SFX Generator Playbook
+
+Use this skill when a clip job needs background music (BGM), short loops, UI/transition sound effects (SFX), or audio sweetening for Shorts/Reels/TikTok.
+
+## 1. Choose the Right Audio Source
+- **BGM / Music Bed (\`lyria-3-clip-preview\` or \`lyria-3.5\`):**
+  - Use \`lyria-3-clip-preview\` for 30-second loops/beds and \`lyria-3.5\` for full songs.
+  - Specify **genre, tempo (BPM), mood, instruments**, and \`"instrumental only, no vocals, clean midrange space for voiceover"\` when spoken dialogue exists.
+- **SFX / Transitions (Procedural Local Synthesis — zero API cost):**
+  - \`whoosh\` — fast scene cut or text pop (0.35–0.6s)
+  - \`impact\` — punchy sub-drop for key claims or title cards (0.5–0.8s)
+  - \`riser\` — tension build right before a reveal (1.0–2.0s)
+  - \`chime\` / \`coin\` — positive takeaway, insight, or reward ping
+  - \`click\` / \`error\` / \`ambient\` — micro tap, caution cue, or soft stereo drone
+
+## 2. Clip Audio Plan Schema
+When planning clips, attach an optional \`audioPlan\` object inside each clip JSON item with clip-relative \`atSec\` offsets (\`0.0\` = start of clip):
+\`\`\`json
+"audioPlan": {
+  "bgm": {
+    "model": "lyria-3-clip-preview",
+    "prompt": "Lo-fi chillhop instrumental, 88 BPM, warm Rhodes piano, no vocals, clean space for voiceover",
+    "targetLufs": -18
+  },
+  "sfx": [
+    { "preset": "whoosh", "atSec": 0.0, "durationSec": 0.45 },
+    { "preset": "impact", "atSec": 0.4, "durationSec": 0.6 }
+  ]
+}
+\`\`\`
+
+## 3. Mixing Guardrails
+- Keep BGM attenuated (\`-16 dB\` to \`-22 dB\` with voice ducking) under speech so dialogue stays crisp.
+`,
+  },
 ];
 
 export function sanitizeSlug(raw: string): string {

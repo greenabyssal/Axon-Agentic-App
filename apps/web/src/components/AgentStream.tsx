@@ -39,6 +39,7 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   audio_transcribe: 'Transcribe Audio (Whisper STT)',
   llm_clip_detect: 'Detect Viral Clip Timestamps',
   ffmpeg_render: 'Render MP4 Clip (ffmpeg)',
+  audio_mix: 'Mix BGM & SFX (ffmpeg + Lyria)',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -178,7 +179,7 @@ export function AgentStream({
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-zinc-900 text-emerald-400 ring-1 ring-zinc-800">
             <Terminal className="h-6 w-6" />
           </div>
-          <h1 className="text-lg font-semibold text-zinc-100">AgentApp — Local AI Agent Studio</h1>
+          <h1 className="text-lg font-semibold text-zinc-100">Axon — Local AI Agent Studio</h1>
           <p className="text-sm text-zinc-400">
             Switch between <strong>Crypto</strong> (Telegram + Dexscreener analyzer) and{' '}
             <strong>Clipper</strong> (YouTube &amp; local video auto-clipper) in the top bar. Configure

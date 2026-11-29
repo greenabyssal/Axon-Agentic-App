@@ -5,6 +5,7 @@ import type {
   LlmProfilePublic,
   MediaSettings,
   MediaSettingsPublic,
+  MixClipAudioInput,
   SignalRecord,
   SkillRecord,
   SkillSource,
@@ -179,6 +180,11 @@ export const api = {
     request<SignalRecord>(`/api/video-jobs/${signalId}/render-all`, {
       method: 'POST',
       body: '{}',
+    }),
+  mixClipAudio: (signalId: string, clipId: string, input: Partial<MixClipAudioInput> = {}) =>
+    request<SignalRecord>(`/api/video-jobs/${signalId}/clips/${clipId}/mix-audio`, {
+      method: 'POST',
+      body: JSON.stringify(input),
     }),
   getClipFileUrl: (signalId: string, clipId: string, download = false) =>
     `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,

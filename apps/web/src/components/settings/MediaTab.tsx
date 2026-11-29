@@ -32,6 +32,7 @@ export function MediaTab({ mediaSettings, onChanged }: MediaTabProps) {
   );
   const [sttModel, setSttModel] = useState(mediaSettings?.sttModel ?? 'whisper-1');
   const [sttApiKey, setSttApiKey] = useState('');
+  const [geminiAudioKey, setGeminiAudioKey] = useState('');
   const [ffmpegPath, setFfmpegPath] = useState(mediaSettings?.ffmpegPath ?? 'ffmpeg');
   const [ffprobePath, setFfprobePath] = useState(mediaSettings?.ffprobePath ?? 'ffprobe');
   const [ytDlpPath, setYtDlpPath] = useState(mediaSettings?.ytDlpPath ?? 'yt-dlp');
@@ -59,11 +60,13 @@ export function MediaTab({ mediaSettings, onChanged }: MediaTabProps) {
         sttBaseUrl: sttBaseUrl.trim(),
         sttModel: sttModel.trim(),
         sttApiKey: sttApiKey.trim() || undefined,
+        geminiAudioKey: geminiAudioKey.trim() || undefined,
         ffmpegPath: ffmpegPath.trim() || 'ffmpeg',
         ffprobePath: ffprobePath.trim() || 'ffprobe',
         ytDlpPath: ytDlpPath.trim() || 'yt-dlp',
       });
       setSttApiKey('');
+      setGeminiAudioKey('');
       await onChanged();
       setSaved(true);
     } catch (err) {
@@ -176,6 +179,34 @@ export function MediaTab({ mediaSettings, onChanged }: MediaTabProps) {
             />
           </label>
         </div>
+      </div>
+
+      <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+        <h3 className="font-semibold tracking-wide text-zinc-300 uppercase">
+          BGM Generator (Google AI Studio / Gemini Lyria)
+        </h3>
+        <p className="text-zinc-400">
+          Used for AI background music (<code>lyria-3-clip-preview</code> / <code>lyria-3.5</code>).
+          If you already saved a Google Gemini profile in <strong>LLM Providers</strong>, Axon
+          reuses it automatically. Procedural local SFX works free without any API key.
+        </p>
+        <label className="block">
+          <span className="mb-1 block text-zinc-400">
+            Google AI Studio API Key{' '}
+            {mediaSettings?.hasGeminiAudioKey
+              ? `(active: ${mediaSettings.geminiAudioKeyPreview} — leave blank to keep)`
+              : '(optional — encrypted locally)'}
+          </span>
+          <input
+            type="password"
+            value={geminiAudioKey}
+            onChange={(e) => setGeminiAudioKey(e.target.value)}
+            placeholder={
+              mediaSettings?.hasGeminiAudioKey ? '•••••••• (active)' : 'AIzaSy...'
+            }
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-zinc-100"
+          />
+        </label>
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
