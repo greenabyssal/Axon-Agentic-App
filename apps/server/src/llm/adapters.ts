@@ -18,6 +18,13 @@ export interface LlmChatMessage {
   toolCalls?: ParsedToolCall[];
   toolCallId?: string;
   toolName?: string;
+  /** Images attached to a user message (base64, no data: prefix). */
+  images?: LlmImage[];
+}
+
+export interface LlmImage {
+  mimeType: string;
+  dataBase64: string;
 }
 
 export interface AdapterRequestSpec {
@@ -76,6 +83,17 @@ function toOpenAiMessages(systemPrompt: string, messages: LlmChatMessage[]): unk
           function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
         })),
       });
+    } else if (m.role === 'user' && m.images?.length) {
+      out.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: m.content || ' ' },
+          ...m.images.map((img) => ({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
+          })),
+        ],
+      });
     } else {
       out.push({ role: m.role, content: m.content });
     }
@@ -127,6 +145,9 @@ function toAnthropicMessages(
       };
     }
     const blocks: AnthropicBlock[] = [];
+    for (const img of m.role === 'user' ? m.images ?? [] : []) {
+      blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.dataBase64 } });
+    }
     if (m.content) blocks.push({ type: 'text', text: m.content });
     if (m.role === 'assistant') {
       for (const tc of m.toolCalls ?? []) {
@@ -202,6 +223,9 @@ function toGeminiContents(messages: LlmChatMessage[]): GeminiContent[] {
     }
     const parts: Array<Record<string, unknown>> = [];
     if (m.content) parts.push({ text: m.content });
+    for (const img of m.role === 'user' ? m.images ?? [] : []) {
+      parts.push({ inlineData: { mimeType: img.mimeType, data: img.dataBase64 } });
+    }
     if (m.role === 'assistant') {
       for (const tc of m.toolCalls ?? []) {
         parts.push({ functionCall: { name: tc.name, args: tc.arguments } });

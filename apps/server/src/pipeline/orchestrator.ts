@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  MAX_CHAT_ATTACHMENTS,
   type ChatMessageRecord,
   type DexscreenerSnapshot,
   type FilterSettings,
@@ -21,7 +22,8 @@ import {
   streamCompletion,
   type StreamCompletionResult,
 } from '../llm/client.js';
-import type { LlmChatMessage } from '../llm/adapters.js';
+import type { LlmChatMessage, LlmImage } from '../llm/adapters.js';
+import { AttachmentError, type AttachmentStore } from '../storage/attachments.js';
 import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import { buildClipperTools } from '../tools/clipperTools.js';
@@ -286,6 +288,7 @@ export class AnalysisOrchestrator {
   private readonly mcpManager?: McpManager;
   private readonly videoOrchestrator?: VideoClipOrchestrator;
   private readonly webClient?: WebClient;
+  private readonly attachments?: AttachmentStore;
   private readonly webProvenance = new WebProvenance();
   private readonly activeAborts = new Map<string, AbortController>();
 
@@ -300,6 +303,8 @@ export class AnalysisOrchestrator {
     videoOrchestrator?: VideoClipOrchestrator;
     /** Overrides the guarded HTTP client used by web_search / fetch_url (tests). */
     webClient?: WebClient;
+    /** Chat image storage; without it, image attachments are refused. */
+    attachments?: AttachmentStore;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
@@ -310,6 +315,7 @@ export class AnalysisOrchestrator {
     this.mcpManager = deps.mcpManager;
     this.videoOrchestrator = deps.videoOrchestrator;
     this.webClient = deps.webClient;
+    this.attachments = deps.attachments;
   }
 
   private recordToolStep(input: {
@@ -678,18 +684,25 @@ export class AnalysisOrchestrator {
   }
 
   async startGeneralChat(
-    userMessage: string
+    userMessage: string,
+    opts: { attachmentIds?: string[] } = {}
   ): Promise<{ signal: SignalRecord; message: ChatMessageRecord }> {
     const trimmed = userMessage.trim();
-    if (!trimmed) {
+    const attachmentIds = opts.attachmentIds ?? [];
+    if (!trimmed && attachmentIds.length === 0) {
       throw new Error('Message cannot be empty');
+    }
+    if (attachmentIds.length > 0) {
+      if (!this.attachments) throw new AttachmentError('Image attachments are not available');
+      this.attachments.assertClaimable(attachmentIds, '');
     }
     const profile = this.db.getActiveProfile();
     if (!profile) {
       throw new Error(adviseOnError('No active LLM profile configured'));
     }
 
-    const title = trimmed.replace(/\s+/g, ' ').slice(0, 60) || 'New Chat';
+    const title =
+      trimmed.replace(/\s+/g, ' ').slice(0, 60) || (attachmentIds.length ? 'Image chat' : 'New Chat');
     const signal = this.db.createSignal({
       agentType: 'chat',
       title,
@@ -704,7 +717,7 @@ export class AnalysisOrchestrator {
       verdict: 'NEUTRAL',
     });
     this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
-    const message = await this.sendFollowUpChat(signal.id, trimmed);
+    const message = await this.sendFollowUpChat(signal.id, trimmed, { attachmentIds });
     const updated = this.db.getSignal(signal.id) ?? signal;
     return { signal: updated, message };
   }
@@ -715,6 +728,8 @@ export class AnalysisOrchestrator {
     opts: {
       /** Continue the conversation with this model-only context instead of a new user message. */
       internalContext?: string;
+      /** Uploaded images (POST /api/attachments) to send with this message. */
+      attachmentIds?: string[];
     } = {}
   ): Promise<ChatMessageRecord> {
     const signal = this.db.getSignal(signalId);
@@ -730,6 +745,16 @@ export class AnalysisOrchestrator {
 
     const trimmedInput = userMessage.trim();
     const internal = opts.internalContext !== undefined;
+    const attachmentIds = internal ? [] : [...new Set(opts.attachmentIds ?? [])];
+    if (attachmentIds.length > MAX_CHAT_ATTACHMENTS) {
+      throw new AttachmentError(`At most ${MAX_CHAT_ATTACHMENTS} images per message`);
+    }
+    if (attachmentIds.length > 0) {
+      if (!this.attachments) throw new AttachmentError('Image attachments are not available');
+      this.attachments.assertClaimable(attachmentIds, signalId);
+    } else if (!internal && !trimmedInput) {
+      throw new Error('Message cannot be empty');
+    }
     if (!internal && /^\/compact\b/i.test(trimmedInput)) {
       const res = await this.compactSession(signalId);
       return res.message;
@@ -755,6 +780,11 @@ export class AnalysisOrchestrator {
         content: trimmedInput,
         modelUsed: null,
       });
+      if (attachmentIds.length > 0) {
+        userMsg.attachments = this.db.claimAttachments(attachmentIds, signalId, userMsg.id).map(
+          ({ id, filename, mimeType, sizeBytes }) => ({ id, filename, mimeType, sizeBytes })
+        );
+      }
       this.wsHub.broadcast({ type: 'chat:start', payload: { message: userMsg } });
 
       // Learn explicit nicknames or persistent preferences immediately so this turn already uses them
@@ -798,29 +828,45 @@ export class AnalysisOrchestrator {
       .filter(
         (m) =>
           (m.role === 'user' || m.role === 'assistant') &&
-          m.content.trim().length > 0 &&
+          (m.content.trim().length > 0 || (m.attachments?.length ?? 0) > 0) &&
           !m.content.startsWith('⚠️ ')
       );
 
-    const rawMessages: Array<{ role: 'user' | 'assistant'; content: string }> =
+    // Images go to the model only with the newest user message; older ones become a text note so
+    // a long chat does not resend every screenshot. The note is also there for the newest images,
+    // so a router that silently drops images cannot make the model believe there were none.
+    const lastUserWithImages = [...history].reverse().find((m) => m.role === 'user');
+    const turnImages =
+      this.attachments && lastUserWithImages?.attachments?.length
+        ? this.attachments.loadForModel(lastUserWithImages.attachments)
+        : [];
+    const imageNote = (m: ChatMessageRecord): string => {
+      const names = (m.attachments ?? []).map((a) => a.filename).join(', ');
+      if (!names) return '';
+      return m === lastUserWithImages && turnImages.length > 0
+        ? `[The user attached ${m.attachments!.length} image(s): ${names}]`
+        : `[Earlier image(s), not resent: ${names}]`;
+    };
+    const toRaw = (m: ChatMessageRecord): { role: 'user' | 'assistant'; content: string; images?: LlmImage[] } => {
+      const note = m.role === 'user' ? imageNote(m) : '';
+      return {
+        role: m.role as 'user' | 'assistant',
+        content: note ? `${m.content}${m.content ? '\n\n' : ''}${note}` : m.content,
+        ...(m === lastUserWithImages && turnImages.length > 0 ? { images: turnImages } : {}),
+      };
+    };
+
+    const rawMessages: Array<{ role: 'user' | 'assistant'; content: string; images?: LlmImage[] }> =
       signal.agentType === 'chat'
-        ? history.map((m) => ({
-            role: m.role as 'user' | 'assistant',
-            content: m.content,
-          }))
-        : [
-            { role: 'user', content: formatSignalContext(signal) },
-            ...history.map((m) => ({
-              role: m.role as 'user' | 'assistant',
-              content: m.content,
-            })),
-          ];
+        ? history.map(toRaw)
+        : [{ role: 'user', content: formatSignalContext(signal) }, ...history.map(toRaw)];
 
     const llmMessages: LlmChatMessage[] = [];
     for (const msg of rawMessages) {
       const prev = llmMessages.at(-1);
       if (prev && prev.role === msg.role) {
         prev.content = `${prev.content}\n\n${msg.content}`;
+        if (msg.images) prev.images = [...(prev.images ?? []), ...msg.images];
       } else {
         llmMessages.push({ ...msg });
       }
@@ -940,7 +986,11 @@ Reply to simple greetings with one short friendly line in the user's language.${
       : `Your name as the AI assistant is "${aiName}".${languageLockRule}\n${profile.systemPrompt}${memBlock}`;
 
     const composeSystemPrompt = (toolCallingProtocol: string): string =>
-      `${composeBasePrompt(toolCallingProtocol)}${invokedSkillBlock}`;
+      `${composeBasePrompt(toolCallingProtocol)}${invokedSkillBlock}${
+        turnImages.length > 0
+          ? `\n\nIMAGES: The newest user message carries ${turnImages.length} image(s). Describe only what you actually see in them. If you received no image content (only the "[The user attached ...]" note), say plainly that you cannot see the image and that the active model may not support images — never guess or invent what it shows.`
+          : ''
+      }`;
     const composeBasePrompt = (toolCallingProtocol: string): string => {
       const baseSystemPrompt =
         signal.agentType === 'chat'
@@ -1237,7 +1287,10 @@ Reply to simple greetings with one short friendly line in the user's language.${
 
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
-      const advisedError = adviseOnError(safeError, cap ?? undefined);
+      const imageRejected = turnImages.length > 0 && /LLM HTTP (400|404|413|415|422)/.test(safeError);
+      const advisedError = imageRejected
+        ? `Model \`${profile.model}\` menolak gambar (kemungkinan tidak mendukung vision, atau gambarnya terlalu besar).\n\nSolusi: pilih profil/model yang mendukung gambar di **Settings → LLM Providers**, atau kirim ulang tanpa gambar.\n\nDetail: ${safeError}`
+        : adviseOnError(safeError, cap ?? undefined);
       const content = `⚠️ Chat failed: ${advisedError}`;
       this.db.updateChatMessageContent(assistantMsg.id, content);
       this.wsHub.broadcast({

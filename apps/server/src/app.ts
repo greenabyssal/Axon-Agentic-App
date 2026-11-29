@@ -19,6 +19,8 @@ import { registerTelegramRoutes } from './routes/telegram.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerToolsRoutes } from './routes/tools.js';
 import { registerMcpRoutes } from './routes/mcp.js';
+import { registerAttachmentRoutes } from './routes/attachments.js';
+import type { AttachmentStore } from './storage/attachments.js';
 import type { McpManager } from './mcp/manager.js';
 import { registerLocalSecurity, type LocalSecurityOptions } from './security.js';
 
@@ -35,6 +37,8 @@ export interface AppDependencies {
   webDistDir?: string;
   fetchImpl?: typeof fetch;
   mcpManager?: McpManager;
+  /** Chat image storage (upload / serve routes). */
+  attachments?: AttachmentStore;
   /**
    * Host/Origin/session-token guard. Pass `false` only in tests that drive the app
    * through `app.inject` and are not exercising the guard itself.
@@ -73,7 +77,12 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
       db: deps.db,
       orchestrator: deps.orchestrator,
       videoOrchestrator: deps.videoOrchestrator,
+      attachments: deps.attachments,
     });
+  }
+
+  if (deps.attachments) {
+    await registerAttachmentRoutes(app, deps.attachments);
   }
 
   if (deps.telegramService) {

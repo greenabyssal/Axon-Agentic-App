@@ -38,6 +38,8 @@ function toResult(
 export function isToolsUnsupportedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   if (!/LLM HTTP (400|404|422|501)/.test(msg)) return false;
+  // An image rejection is not a tools rejection: do not switch the profile to text mode for it.
+  if (/image|vision|multimodal|image_url|inline_?data/i.test(msg)) return false;
   return /tool|function/i.test(msg);
 }
 

@@ -32,6 +32,7 @@ import type {
   SkillRecord,
   ToolRunRecord,
 } from '@agentapp/shared';
+import { AttachImageButton, ImageTray, MessageImages, useImageAttachments } from './ImageAttachments';
 
 interface AgentStreamProps {
   signal: SignalRecord | null;
@@ -41,8 +42,8 @@ interface AgentStreamProps {
   streamingMessageId: string | null;
   onAnalyze: (signalId: string, force: boolean) => Promise<void>;
   onAbort: (signalId: string) => Promise<void>;
-  onSendChat: (signalId: string, message: string) => Promise<void>;
-  onStartGeneralChat: (message: string) => Promise<void>;
+  onSendChat: (signalId: string, message: string, attachmentIds?: string[]) => Promise<void>;
+  onStartGeneralChat: (message: string, attachmentIds?: string[]) => Promise<void>;
   onApproveAction: (actionId: string) => Promise<void>;
   onRejectAction: (actionId: string) => Promise<void>;
   onDismissAction: (actionId: string) => Promise<void>;
@@ -543,6 +544,7 @@ export function AgentStream({
   const isChat = signal?.agentType === 'chat';
   const isVideo = signal?.agentType === 'video_clip';
   const isStreaming = Boolean(streamingMessageId) || signal?.status === 'analyzing';
+  const imgs = useImageAttachments();
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const slashItems = slashDismissed ? [] : slashItemsFor(chatInput, skills, Boolean(signal));
@@ -554,16 +556,18 @@ export function AgentStream({
 
   const submitChat = async (overrideMsg?: string) => {
     const msg = (overrideMsg ?? chatInput).trim();
-    if (!msg || sending || isStreaming) return;
+    const attachmentIds = overrideMsg ? [] : imgs.readyIds;
+    if ((!msg && attachmentIds.length === 0) || sending || isStreaming || (!overrideMsg && imgs.uploading)) return;
     setSending(true);
     setChatError(null);
     if (!overrideMsg) setChatInput('');
     try {
       if (signal) {
-        await onSendChat(signal.id, msg);
+        await onSendChat(signal.id, msg, attachmentIds.length ? attachmentIds : undefined);
       } else {
-        await onStartGeneralChat(msg);
+        await onStartGeneralChat(msg, attachmentIds.length ? attachmentIds : undefined);
       }
+      if (attachmentIds.length) imgs.clear();
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to send message');
       if (!overrideMsg) setChatInput(msg);
@@ -640,8 +644,10 @@ export function AgentStream({
 
         <form
           onSubmit={handleFormSubmit}
+          {...imgs.dropProps}
           className="border-t border-zinc-800/80 bg-zinc-950/80 p-3 backdrop-blur-md"
         >
+          <ImageTray images={imgs.images} notice={imgs.notice} onRemove={imgs.remove} />
           {chatError && (
             <p className="mb-2 text-xs text-rose-400" role="alert">
               {chatError}
@@ -651,18 +657,20 @@ export function AgentStream({
             <SlashMenu items={slashItems} activeIndex={slashIndex} onPick={pickSlash} />
           )}
           <div className="flex items-end gap-2">
+            <AttachImageButton onFiles={imgs.addFiles} disabled={sending} />
             <textarea
               rows={2}
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               onKeyDown={handleKeyDown}
+              onPaste={imgs.onPaste}
               placeholder="Ask Axon anything, or type / to run a skill... (Enter to send)"
               aria-label="Start new chat input"
               className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
             />
             <button
               type="submit"
-              disabled={!chatInput.trim() || sending}
+              disabled={(!chatInput.trim() && imgs.readyIds.length === 0) || imgs.uploading || sending}
               className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" />
@@ -921,7 +929,10 @@ export function AgentStream({
                     </div>
                   )}
                   {isUser ? (
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
+                    <>
+                      {msg.attachments?.length ? <MessageImages attachments={msg.attachments} /> : null}
+                      {msg.content && <p className="whitespace-pre-wrap">{msg.content}</p>}
+                    </>
                   ) : (
                     <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
                       <Markdown
@@ -1019,8 +1030,10 @@ export function AgentStream({
 
       <form
         onSubmit={handleFormSubmit}
+        {...imgs.dropProps}
         className="border-t border-zinc-800 bg-zinc-950/90 p-3"
       >
+        <ImageTray images={imgs.images} notice={imgs.notice} onRemove={imgs.remove} />
         {chatError && (
           <p className="mb-2 text-xs text-rose-400" role="alert">
             {chatError}
@@ -1030,11 +1043,13 @@ export function AgentStream({
             <SlashMenu items={slashItems} activeIndex={slashIndex} onPick={pickSlash} />
           )}
         <div className="flex items-end gap-2">
+          <AttachImageButton onFiles={imgs.addFiles} disabled={sending || isStreaming} />
           <textarea
             rows={2}
             value={chatInput}
             onChange={(e) => setChatInput(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={imgs.onPaste}
             placeholder={
               isChat
                 ? 'Continue chatting, or type / for skills, /compact, /handoff... (Enter to send)'
@@ -1047,7 +1062,7 @@ export function AgentStream({
           />
           <button
             type="submit"
-            disabled={!chatInput.trim() || sending || isStreaming}
+            disabled={(!chatInput.trim() && imgs.readyIds.length === 0) || imgs.uploading || sending || isStreaming}
             className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />

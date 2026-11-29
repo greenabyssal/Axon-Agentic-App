@@ -1,4 +1,5 @@
 import type {
+  ChatAttachment,
   CapabilitySummary,
   ChatMessageRecord,
   FilterSettings,
@@ -104,16 +105,21 @@ export const api = {
     request<SignalRecord>(`/api/signals/${id}/refresh`, { method: 'POST', body: '{}' }),
   abortSignal: (id: string) =>
     request<{ aborted: boolean }>(`/api/signals/${id}/abort`, { method: 'POST', body: '{}' }),
-  startGeneralChat: (message: string) =>
+  startGeneralChat: (message: string, attachmentIds?: string[]) =>
     request<{ signal: SignalRecord; message: ChatMessageRecord }>('/api/chats', {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, attachmentIds }),
     }),
-  sendFollowUpChat: (id: string, message: string) =>
+  sendFollowUpChat: (id: string, message: string, attachmentIds?: string[]) =>
     request<ChatMessageRecord>(`/api/signals/${id}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, attachmentIds }),
     }),
+  uploadAttachment: (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return request<ChatAttachment>('/api/attachments', { method: 'POST', body: form });
+  },
 
   // LLM Profiles
   listProfiles: () => request<LlmProfilePublic[]>('/api/llm-profiles'),

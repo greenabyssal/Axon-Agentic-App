@@ -384,6 +384,18 @@ export type ToolRunRecord = z.infer<typeof ToolRunRecordSchema>;
 export const ChatRoleSchema = z.enum(['user', 'assistant', 'system']);
 export type ChatRole = z.infer<typeof ChatRoleSchema>;
 
+export const ChatAttachmentSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
+
+/** Images per message and per file (also enforced by the server). */
+export const MAX_CHAT_ATTACHMENTS = 4;
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
 export const ChatMessageRecordSchema = z.object({
   id: z.string(),
   signalId: z.string(),
@@ -391,6 +403,8 @@ export const ChatMessageRecordSchema = z.object({
   content: z.string(),
   modelUsed: z.string().nullable(),
   createdAt: z.string(),
+  /** Images the user attached to this message. */
+  attachments: z.array(ChatAttachmentSchema).optional(),
 });
 export type ChatMessageRecord = z.infer<typeof ChatMessageRecordSchema>;
 
