@@ -101,12 +101,25 @@ function describeAction(a: PendingActionRecord): string {
 export function buildChatStateBlock(input: {
   skillsDir: string;
   pendingActions: PendingActionRecord[];
+  linkedClipJobs?: SignalRecord[];
 }): string {
   const recent = input.pendingActions.slice(-8);
   const actions =
     recent.length > 0 ? recent.map(describeAction).join('\n') : '  - none in this session';
+  const jobs = (input.linkedClipJobs ?? []).slice(0, 5);
+  const jobLines =
+    jobs.length > 0
+      ? jobs
+          .map(
+            (s) =>
+              `  - "${oneLine(s.title ?? s.videoJob?.sourceInput ?? '', 80)}" (session ${s.id}) — ${JOB_STATUS_TEXT[s.status]}; ${s.videoJob?.clips.length ?? 0} clips, ${s.videoJob?.clips.filter((c) => c.status === 'ready').length ?? 0} rendered`
+          )
+          .join('\n')
+      : '  - none';
   return `AXON STATE (ground truth read from Axon right now; it overrides anything said earlier in the chat):
 - Skills folder: ${input.skillsDir} (each skill is <folder>/<slug>/SKILL.md). Enabled skills are listed under Runtime Capabilities.
 - Approval cards in this session (oldest first, latest 8):
-${actions}`;
+${actions}
+- Clipper jobs started from this chat (newest first; open them with "Open in Clipper →" on their card):
+${jobLines}`;
 }

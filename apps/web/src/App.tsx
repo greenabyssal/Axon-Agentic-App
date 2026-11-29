@@ -127,11 +127,15 @@ export function App() {
         const created = event.payload.signal;
         setSignals((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
         setSelectedId((cur) =>
-          created.sourceType === 'manual' ||
-          created.sourceType === 'chat' ||
-          created.agentType === 'video_clip'
-            ? created.id
-            : cur ?? created.id
+          // A Clipper job started from a chat stays in the background: the chat shows a
+          // linked card and the user opens it with "Open in Clipper →".
+          created.videoJob?.sourceChatId
+            ? cur ?? created.id
+            : created.sourceType === 'manual' ||
+                created.sourceType === 'chat' ||
+                created.agentType === 'video_clip'
+              ? created.id
+              : cur ?? created.id
         );
         return;
       }
@@ -537,6 +541,16 @@ export function App() {
               onRenameSession={handleRenameSignal}
               onCompactSession={handleCompactSession}
               onHandoffSession={handleHandoffSession}
+              linkedJobs={
+                selectedSignal?.agentType === 'chat'
+                  ? signals
+                      .filter(
+                        (s) => s.agentType === 'video_clip' && s.videoJob?.sourceChatId === selectedSignal.id
+                      )
+                      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+                  : []
+              }
+              onOpenSignal={(id) => setSelectedId(id)}
             />
           </div>
 

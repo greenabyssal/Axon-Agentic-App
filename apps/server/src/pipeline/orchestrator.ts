@@ -25,6 +25,7 @@ import type { LlmChatMessage } from '../llm/adapters.js';
 import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import { buildClipperTools } from '../tools/clipperTools.js';
+import { buildVideoJobBridgeTools } from '../tools/videoJobBridge.js';
 import { buildChatStateBlock, buildClipperStateBlock } from './groundTruth.js';
 import { runApprovedShellCommand } from '../tools/builtinChatTools.js';
 import {
@@ -815,6 +816,9 @@ export class AnalysisOrchestrator {
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
+      ...(signal.agentType === 'chat' && this.videoOrchestrator
+        ? buildVideoJobBridgeTools(this.videoOrchestrator)
+        : []),
       ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
         ? buildClipperTools(this.videoOrchestrator)
         : []),
@@ -838,6 +842,9 @@ export class AnalysisOrchestrator {
           ? buildChatStateBlock({
               skillsDir: this.skillsManager.getSkillsDir(),
               pendingActions: this.db.listPendingActions(signal.id),
+              linkedClipJobs: this.db
+                .listSignals(200)
+                .filter((s) => s.agentType === 'video_clip' && s.videoJob?.sourceChatId === signal.id),
             })
           : '';
     const stateGuidance = stateBlock ? `\n\n${stateBlock}` : '';
@@ -845,7 +852,12 @@ export class AnalysisOrchestrator {
       signal.agentType === 'chat'
         ? `\n\nTOOL RULES:
 1. NEVER tell the user an approval card was created (or tell them to click "Approve & Run") unless you actually called the tool and its result confirmed the card exists.
-2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. If the user pastes a YouTube URL in General Chat wanting clips or video analysis, point them to Axon's built-in **Clipper** tab in the top bar (1-click auto-clipping with yt-dlp + captions + ffmpeg) instead of repeatedly running manual CLI checks—only propose a terminal command when a CLI install/check is genuinely necessary.`
+2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. Only propose a terminal command when a CLI install/check is genuinely necessary.${
+            handlerMap.has('start_video_clip_job')
+              ? `
+3. When the user sends a YouTube link or a local video path and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips and point to the "Open in Clipper →" button on the job card for preview, edits, render and mix.`
+              : ''
+          }`
         : signal.agentType === 'video_clip' && handlerMap.has('render_clips')
           ? `\n\nCLIPPER TOOL RULES:
 1. When the user asks to render ("render", "klik render", "render semua", "render clip 2"), call render_clips right away; for SFX/BGM on a rendered clip call mix_clip_audio. Never answer that you cannot click buttons.

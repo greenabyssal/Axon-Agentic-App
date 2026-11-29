@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Film,
   Loader2,
   Minimize2,
   Pencil,
@@ -48,6 +49,9 @@ interface AgentStreamProps {
   onRenameSession: (signalId: string, title: string) => Promise<void>;
   onCompactSession: (signalId: string) => Promise<void>;
   onHandoffSession: (signalId: string) => Promise<void>;
+  /** Clipper jobs this chat started via start_video_clip_job. */
+  linkedJobs?: SignalRecord[];
+  onOpenSignal?: (signalId: string) => void;
 }
 
 const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
@@ -67,6 +71,7 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   github_skills: 'Inspect / Install GitHub Skills',
   terminal_cmd: 'Run Approved Terminal Command',
   mcp_tool: 'Call MCP Tool',
+  video_job: 'Start Clipper Job',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -152,6 +157,49 @@ function ToolCard({ run }: { run: ToolRunRecord }) {
             </div>
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+const JOB_BADGE: Record<SignalRecord['status'], { label: string; cls: string }> = {
+  pending: { label: 'Queued', cls: 'bg-zinc-800 text-zinc-300' },
+  analyzing: { label: 'Analyzing', cls: 'bg-amber-500/15 text-amber-300' },
+  completed: { label: 'Ready', cls: 'bg-emerald-500/15 text-emerald-300' },
+  filtered_out: { label: 'Filtered', cls: 'bg-zinc-800 text-zinc-300' },
+  error: { label: 'Error', cls: 'bg-rose-500/15 text-rose-300' },
+};
+
+function LinkedJobCard({ job, onOpen }: { job: SignalRecord; onOpen?: (id: string) => void }) {
+  const badge = JOB_BADGE[job.status];
+  const clips = job.videoJob?.clips ?? [];
+  const rendered = clips.filter((c) => c.status === 'ready').length;
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2.5 text-xs">
+      <div className="flex min-w-0 items-center gap-2.5">
+        {job.status === 'analyzing' ? (
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-400" />
+        ) : (
+          <Film className="h-4 w-4 shrink-0 text-emerald-400" />
+        )}
+        <div className="min-w-0">
+          <div className="truncate font-medium text-zinc-200">{job.title ?? job.videoJob?.sourceInput}</div>
+          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-zinc-500">
+            <span className={`rounded px-1.5 py-0.5 text-[10px] uppercase ${badge.cls}`}>{badge.label}</span>
+            <span>
+              {clips.length} clips{rendered > 0 ? `, ${rendered} rendered` : ''}
+            </span>
+          </div>
+        </div>
+      </div>
+      {onOpen && (
+        <button
+          type="button"
+          onClick={() => onOpen(job.id)}
+          className="shrink-0 rounded-md bg-emerald-500/15 px-2.5 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25"
+        >
+          Open in Clipper →
+        </button>
       )}
     </div>
   );
@@ -403,6 +451,8 @@ export function AgentStream({
   onRenameSession,
   onCompactSession,
   onHandoffSession,
+  linkedJobs = [],
+  onOpenSignal,
 }: AgentStreamProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -833,6 +883,14 @@ export function AgentStream({
             );
           })}
         </section>
+
+        {linkedJobs.length > 0 && (
+          <section aria-label="Linked Clipper jobs" className="space-y-2">
+            {linkedJobs.map((job) => (
+              <LinkedJobCard key={job.id} job={job} onOpen={onOpenSignal} />
+            ))}
+          </section>
+        )}
 
         {pendingActions.length > 0 && (
           <section aria-label="Approval actions" className="space-y-2">

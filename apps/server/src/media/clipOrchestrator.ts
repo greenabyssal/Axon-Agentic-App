@@ -282,7 +282,15 @@ export class VideoClipOrchestrator {
     return resolved;
   }
 
-  async startVideoJob(input: VideoJobInput): Promise<SignalRecord> {
+  async startVideoJob(
+    input: VideoJobInput,
+    opts: {
+      /** General Chat session that asked for this job (shown there as a linked card). */
+      sourceChatId?: string;
+      /** Called once the job's own session exists, before the long pipeline runs. */
+      onCreated?: (signal: SignalRecord) => void;
+    } = {}
+  ): Promise<SignalRecord> {
     const profile = this.db.getActiveProfile();
     if (!profile) {
       throw new Error('Configure and activate an LLM profile in Settings first');
@@ -321,6 +329,7 @@ export class VideoClipOrchestrator {
       transcriptSegments: [],
       clips: [],
       customPrompt: input.customPrompt?.trim() || null,
+      sourceChatId: opts.sourceChatId ?? null,
     };
 
     let signal = this.db.createSignal({
@@ -338,6 +347,7 @@ export class VideoClipOrchestrator {
       videoJob: initialJob,
     });
     this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
+    opts.onCreated?.(signal);
 
     const mediaCfg = this.db.getMediaSettings();
     const jobWorkDir = path.join(this.mediaDir, 'jobs', signal.id);
