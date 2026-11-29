@@ -349,6 +349,9 @@ export class AnalysisOrchestrator {
   ): Promise<SignalRecord> {
     let signal = this.db.getSignal(signalId);
     if (!signal) throw new Error('Signal not found');
+    if (this.activeAborts.has(signalId)) {
+      throw new Error('Analysis already in progress for this signal');
+    }
 
     const profile = this.db.getActiveProfile();
     if (!profile) {
@@ -380,6 +383,7 @@ export class AnalysisOrchestrator {
 
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
+    let streamedText = '';
 
     try {
       const { fullText } = await streamCompletion({
@@ -389,6 +393,7 @@ export class AnalysisOrchestrator {
         messages: [{ role: 'user', content: contextPrompt }],
         signal: controller.signal,
         onChunk: (chunk) => {
+          streamedText += chunk;
           this.wsHub.broadcast({
             type: 'chat:chunk',
             payload: { signalId, messageId: assistantMsg.id, chunk },
@@ -418,6 +423,33 @@ export class AnalysisOrchestrator {
       this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: doneSignal } });
       return doneSignal;
     } catch (err) {
+      if (controller.signal.aborted) {
+        const partial = streamedText.trim()
+          ? `${streamedText}\n\n_[Stopped by user]_`
+          : '_[Stopped by user]_';
+        const verdict = streamedText.trim() ? parseVerdict(streamedText) : signal.verdict;
+        const nextStatus = streamedText.trim() ? 'completed' : 'pending';
+        this.db.updateChatMessageContent(assistantMsg.id, partial);
+        this.recordToolStep({
+          signalId,
+          stepName: 'llm_analyze',
+          status: 'skipped',
+          inputObj: { profile: profile.name, model: profile.model },
+          outputObj: { reason: 'Stopped by user', chars: streamedText.length },
+          durationMs: Date.now() - started,
+        });
+        const stoppedSignal = this.db.updateSignal(signalId, {
+          status: nextStatus,
+          verdict,
+        })!;
+        this.wsHub.broadcast({
+          type: 'chat:done',
+          payload: { signalId, messageId: assistantMsg.id, content: partial, verdict },
+        });
+        this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: stoppedSignal } });
+        return stoppedSignal;
+      }
+
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
       this.db.updateChatMessageContent(
@@ -440,13 +472,18 @@ export class AnalysisOrchestrator {
       this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: errSignal } });
       return errSignal;
     } finally {
-      this.activeAborts.delete(signalId);
+      if (this.activeAborts.get(signalId) === controller) {
+        this.activeAborts.delete(signalId);
+      }
     }
   }
 
   async sendFollowUpChat(signalId: string, userMessage: string): Promise<ChatMessageRecord> {
     const signal = this.db.getSignal(signalId);
     if (!signal) throw new Error('Signal not found');
+    if (this.activeAborts.has(signalId)) {
+      throw new Error('Analysis or chat already in progress for this signal');
+    }
 
     const profile = this.db.getActiveProfile();
     if (!profile) {
@@ -463,15 +500,30 @@ export class AnalysisOrchestrator {
 
     const history = this.db
       .listChatMessages(signalId)
-      .filter((m) => m.role === 'user' || m.role === 'assistant');
+      .filter(
+        (m) =>
+          (m.role === 'user' || m.role === 'assistant') &&
+          m.content.trim().length > 0 &&
+          !m.content.startsWith('⚠️ ')
+      );
 
-    const llmMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+    const rawMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
       { role: 'user', content: formatSignalContext(signal) },
       ...history.map((m) => ({
         role: m.role as 'user' | 'assistant',
         content: m.content,
       })),
     ];
+
+    const llmMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const msg of rawMessages) {
+      const prev = llmMessages.at(-1);
+      if (prev && prev.role === msg.role) {
+        prev.content = `${prev.content}\n\n${msg.content}`;
+      } else {
+        llmMessages.push({ ...msg });
+      }
+    }
 
     const assistantMsg = this.db.createChatMessage({
       signalId,
@@ -485,6 +537,7 @@ export class AnalysisOrchestrator {
     const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt);
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
+    let streamedText = '';
 
     try {
       const { fullText } = await streamCompletion({
@@ -494,6 +547,7 @@ export class AnalysisOrchestrator {
         messages: llmMessages,
         signal: controller.signal,
         onChunk: (chunk) => {
+          streamedText += chunk;
           this.wsHub.broadcast({
             type: 'chat:chunk',
             payload: { signalId, messageId: assistantMsg.id, chunk },
@@ -509,6 +563,18 @@ export class AnalysisOrchestrator {
       });
       return { ...assistantMsg, content: fullText };
     } catch (err) {
+      if (controller.signal.aborted) {
+        const partial = streamedText.trim()
+          ? `${streamedText}\n\n_[Stopped by user]_`
+          : '_[Stopped by user]_';
+        this.db.updateChatMessageContent(assistantMsg.id, partial);
+        this.wsHub.broadcast({
+          type: 'chat:done',
+          payload: { signalId, messageId: assistantMsg.id, content: partial },
+        });
+        return { ...assistantMsg, content: partial };
+      }
+
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
       const content = `⚠️ Chat failed: ${safeError}`;
@@ -519,7 +585,9 @@ export class AnalysisOrchestrator {
       });
       return { ...assistantMsg, content };
     } finally {
-      this.activeAborts.delete(signalId);
+      if (this.activeAborts.get(signalId) === controller) {
+        this.activeAborts.delete(signalId);
+      }
     }
   }
 }

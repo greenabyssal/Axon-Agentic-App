@@ -47,9 +47,8 @@ export async function streamCompletion(
 
   if (!response.ok) {
     const errText = await response.text().catch(() => response.statusText);
-    throw new Error(
-      redactSecrets(`LLM HTTP ${response.status}: ${errText.slice(0, 400)}`, secrets)
-    );
+    const safeBody = redactSecrets(errText, secrets).slice(0, 400);
+    throw new Error(`LLM HTTP ${response.status}: ${safeBody}`);
   }
 
   if (!response.body) {
@@ -69,14 +68,20 @@ export async function streamCompletion(
   }
 
   await consumeSseStream(response.body, (dataPayload) => {
+    let delta = '';
     try {
-      const delta = spec.parseSseData(dataPayload);
-      if (delta) {
-        fullText += delta;
-        params.onChunk(delta);
+      delta = spec.parseSseData(dataPayload);
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return; // Ignore non-JSON keepalive lines
       }
-    } catch {
-      // Ignore non-JSON keepalive lines
+      throw new Error(
+        redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+      );
+    }
+    if (delta) {
+      fullText += delta;
+      params.onChunk(delta);
     }
   });
 

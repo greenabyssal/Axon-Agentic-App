@@ -21,7 +21,8 @@ export function normalizeGeminiBaseUrl(baseUrl: string, model: string): string {
     .trim()
     .replace(/\/+$/, '');
   if (clean.includes(':streamGenerateContent')) return clean;
-  const encodedModel = encodeURIComponent(model);
+  const normalizedModel = model.trim().replace(/^models\//i, '');
+  const encodedModel = encodeURIComponent(normalizedModel);
   if (clean.endsWith('/v1beta')) {
     return `${clean}/models/${encodedModel}:streamGenerateContent?alt=sse`;
   }

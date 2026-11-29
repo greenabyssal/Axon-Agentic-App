@@ -56,11 +56,17 @@ export function sanitizeSlug(raw: string): string {
 
 export function parseSkillMarkdown(
   rawMarkdown: string,
-  fallbackSlug: string
+  fallbackSlug: string,
+  opts: { requireFrontmatter?: boolean } = {}
 ): { name: string; description: string; body: string } {
   const trimmed = rawMarkdown.trim();
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(trimmed);
   if (!match) {
+    if (opts.requireFrontmatter) {
+      throw new Error(
+        'SKILL.md must include YAML frontmatter (--- with name and description) followed by markdown instructions'
+      );
+    }
     return {
       name: fallbackSlug,
       description: 'Custom analysis instruction skill',
@@ -69,8 +75,8 @@ export function parseSkillMarkdown(
   }
   const frontmatter = match[1];
   const body = match[2].trim();
-  let name = fallbackSlug;
-  let description = 'Custom analysis instruction skill';
+  let name = '';
+  let description = '';
   for (const line of frontmatter.split(/\r?\n/)) {
     const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(line.trim());
     if (!kv) continue;
@@ -79,7 +85,16 @@ export function parseSkillMarkdown(
     if (key === 'name' && val) name = val;
     if (key === 'description' && val) description = val;
   }
-  return { name, description, body };
+  if (opts.requireFrontmatter && (!name || !body)) {
+    throw new Error(
+      'SKILL.md frontmatter must define "name" and have non-empty markdown body'
+    );
+  }
+  return {
+    name: name || fallbackSlug,
+    description: description || 'Custom analysis instruction skill',
+    body,
+  };
 }
 
 export class SkillsManager {
@@ -176,6 +191,8 @@ export class SkillsManager {
       throw new Error('Skill markdown exceeds 100KB limit');
     }
 
+    const parsed = parseSkillMarkdown(trimmed, input.slug, { requireFrontmatter: true });
+
     const filePath = this.resolveSkillFile(input.slug);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, `${trimmed}\n`, 'utf8');
@@ -187,7 +204,6 @@ export class SkillsManager {
       input.source ?? existingState?.source ?? 'local'
     );
 
-    const parsed = parseSkillMarkdown(trimmed, input.slug);
     return {
       slug: input.slug,
       name: parsed.name,
@@ -231,11 +247,32 @@ export class SkillsManager {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
     let text: string;
+    let finalUrl = parsedUrl;
     try {
-      const res = await fetchFn(parsedUrl.toString(), {
-        headers: { Accept: 'text/markdown, text/plain, */*' },
-        signal: controller.signal,
-      });
+      let res: Response | null = null;
+      for (let hops = 0; hops < 4; hops++) {
+        res = await fetchFn(finalUrl.toString(), {
+          headers: { Accept: 'text/markdown, text/plain, */*' },
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get('location');
+          if (!location) {
+            throw new Error(`Redirect missing Location header (HTTP ${res.status})`);
+          }
+          const nextUrl = new URL(location, finalUrl);
+          if (nextUrl.protocol !== 'https:') {
+            throw new Error('Only HTTPS URLs are allowed for skill imports');
+          }
+          finalUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
+      if (!res || (res.status >= 300 && res.status < 400)) {
+        throw new Error('Too many redirects while fetching skill URL');
+      }
       if (!res.ok) {
         throw new Error(`Failed to fetch skill URL (HTTP ${res.status})`);
       }
@@ -248,11 +285,27 @@ export class SkillsManager {
       ) {
         throw new Error(`Unsupported content-type for SKILL.md: ${contentType}`);
       }
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.byteLength > MAX_IMPORT_BYTES) {
+      const contentLength = Number(res.headers.get('content-length') || '0');
+      if (contentLength > MAX_IMPORT_BYTES) {
         throw new Error('Imported skill exceeds 100KB size limit');
       }
-      text = buf.toString('utf8').trim();
+
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      if (res.body) {
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_IMPORT_BYTES) {
+            await reader.cancel();
+            throw new Error('Imported skill exceeds 100KB size limit');
+          }
+          chunks.push(value);
+        }
+      }
+      text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8').trim();
     } finally {
       clearTimeout(timer);
     }
@@ -261,8 +314,8 @@ export class SkillsManager {
       throw new Error('Imported skill file is empty');
     }
 
-    const parsedMeta = parseSkillMarkdown(text, 'imported-skill');
-    const pathParts = parsedUrl.pathname.split('/').filter(Boolean);
+    const parsedMeta = parseSkillMarkdown(text, 'imported-skill', { requireFrontmatter: true });
+    const pathParts = finalUrl.pathname.split('/').filter(Boolean);
     const parentOrFile =
       pathParts.at(-1)?.toLowerCase() === 'skill.md' && pathParts.length >= 2
         ? pathParts.at(-2)!

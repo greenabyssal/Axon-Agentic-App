@@ -46,6 +46,7 @@ export function App() {
 
   const [scanning, setScanning] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('llm');
   const [feedDrawerOpen, setFeedDrawerOpen] = useState(false);
@@ -102,7 +103,9 @@ export function App() {
           event.payload.signal,
           ...prev.filter((s) => s.id !== event.payload.signal.id),
         ]);
-        setSelectedId((cur) => cur ?? event.payload.signal.id);
+        setSelectedId((cur) =>
+          event.payload.signal.sourceType === 'manual' ? event.payload.signal.id : cur ?? event.payload.signal.id
+        );
         return;
       }
       if (event.type === 'signal:updated') {
@@ -178,11 +181,17 @@ export function App() {
   const activeSkillCount = skills.filter((s) => s.enabled).length;
 
   const handleToggleAutoAnalyze = async () => {
-    const next = await api.updateFilters({ ...filters, autoAnalyze: !filters.autoAnalyze });
-    setFilters(next);
+    setActionError(null);
+    try {
+      const next = await api.updateFilters({ ...filters, autoAnalyze: !filters.autoAnalyze });
+      setFilters(next);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to toggle Auto-Analyze');
+    }
   };
 
   const handleManualScan = async (input: string) => {
+    setActionError(null);
     setScanning(true);
     try {
       const created = await api.runManualScan(input);
@@ -194,21 +203,34 @@ export function App() {
   };
 
   const handleAnalyze = async (signalId: string, force: boolean) => {
+    setActionError(null);
     setSelectedId(signalId);
-    const updated = await api.analyzeSignal(signalId, force);
-    setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    try {
+      const updated = await api.analyzeSignal(signalId, force);
+      setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Analysis failed');
+    }
   };
 
   const handleAbort = async (signalId: string) => {
-    await api.abortSignal(signalId);
-    setStreamingMessageId(null);
+    setActionError(null);
+    try {
+      await api.abortSignal(signalId);
+      setStreamingMessageId(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to stop stream');
+    }
   };
 
   const handleRefresh = async (signalId: string) => {
+    setActionError(null);
     setRefreshing(true);
     try {
       const updated = await api.refreshSignal(signalId);
       setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to refresh metrics');
     } finally {
       setRefreshing(false);
     }
@@ -236,6 +258,22 @@ export function App() {
         onToggleFeedDrawer={() => setFeedDrawerOpen((v) => !v)}
         onToggleContextDrawer={() => setContextDrawerOpen((v) => !v)}
       />
+
+      {actionError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/70 px-4 py-1.5 text-xs text-rose-200"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="rounded px-2 py-0.5 text-rose-300 hover:bg-rose-900/60"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="relative grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[290px_1fr] xl:grid-cols-[290px_1fr_320px]">
         <div

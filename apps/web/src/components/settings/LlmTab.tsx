@@ -157,6 +157,26 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
     }
   };
 
+  const handleActivate = async (id: string) => {
+    setError(null);
+    try {
+      await api.activateProfile(id);
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to activate profile');
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setError(null);
+    try {
+      await api.deleteProfile(id);
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete profile');
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="space-y-2">
@@ -171,7 +191,27 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
           <div className="space-y-2">
             {profiles.map((p) => {
               const testRes = testResults[p.id];
-              return (
+              const handleActivate = async (id: string) => {
+    setError(null);
+    try {
+      await api.activateProfile(id);
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to activate profile');
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setError(null);
+    try {
+      await api.deleteProfile(id);
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete profile');
+    }
+  };
+
+  return (
                 <div
                   key={p.id}
                   className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 text-xs"
@@ -208,7 +248,7 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
                       {!p.isActive && (
                         <button
                           type="button"
-                          onClick={() => void api.activateProfile(p.id).then(onChanged)}
+                          onClick={() => void handleActivate(p.id)}
                           className="rounded bg-emerald-500/20 px-2 py-1 font-medium text-emerald-300 hover:bg-emerald-500/30"
                         >
                           Set Active
@@ -223,7 +263,7 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void api.deleteProfile(p.id).then(onChanged)}
+                        onClick={() => void handleDelete(p.id)}
                         aria-label={`Delete ${p.name}`}
                         className="rounded border border-zinc-800 p-1 text-zinc-400 hover:text-rose-400"
                       >

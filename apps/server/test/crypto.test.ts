@@ -33,13 +33,21 @@ test('extractPrimaryTokenTarget picks first EVM or Solana CA when no Dexscreener
   });
 });
 
-test('extractPrimaryTokenTarget rejects URLs, all-lowercase words, and base64 noise', () => {
+test('extractPrimaryTokenTarget rejects URLs, all-lowercase words, base64 +/=, and non-token Dexscreener pages', () => {
   assert.equal(
     extractPrimaryTokenTarget('Read https://example.com/posts/abcdefghijklmnopqrstuvwxyz1234567890'),
     null
   );
   assert.equal(
     extractPrimaryTokenTarget('superlonglowercaseidentifierwithoutmixedcasecharacters'),
+    null
+  );
+  assert.equal(
+    extractPrimaryTokenTarget('Token AbCd1234EfGh5678IjKl9012MnOp3456QrSt== and XyZa1234BcDe5678FgHi9012JkLm3456NoPq/rSt'),
+    null
+  );
+  assert.equal(
+    extractPrimaryTokenTarget('Browse https://dexscreener.com/new-pairs/solana for plays'),
     null
   );
   assert.equal(extractPrimaryTokenTarget('No token mentioned here at all!'), null);

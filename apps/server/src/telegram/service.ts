@@ -23,7 +23,7 @@ export interface MtprotoClientLike {
     phoneNumber: () => Promise<string>;
     phoneCode: () => Promise<string>;
     password: () => Promise<string>;
-    onError: (err: Error) => void;
+    onError: (err: Error) => Promise<boolean> | boolean;
   }): Promise<string>;
   connectSaved(): Promise<void>;
   disconnect(): Promise<void>;
@@ -52,7 +52,7 @@ function createGramJsClient(opts: {
         phoneNumber: handlers.phoneNumber,
         phoneCode: handlers.phoneCode,
         password: handlers.password,
-        onError: handlers.onError,
+        onError: async (err) => Boolean(await handlers.onError(err)),
       });
       return String(client.session.save() ?? '');
     },
@@ -268,29 +268,42 @@ export class TelegramService {
         phoneNumber: async () => input.phone,
         phoneCode: () =>
           new Promise<string>((resolve, reject) => {
+            if (this.client !== client) {
+              reject(new Error('RESTART_AUTH'));
+              return;
+            }
             this.pendingCode = { resolve, reject };
             this.setState('awaiting_code');
           }),
         password: () =>
           new Promise<string>((resolve, reject) => {
+            if (this.client !== client) {
+              reject(new Error('RESTART_AUTH'));
+              return;
+            }
             this.pendingPassword = { resolve, reject };
             this.setState('awaiting_password');
           }),
-        onError: (err) => {
+        onError: async (err) => {
+          if (this.client !== client) return true;
           const safeMsg = redactSecrets(err.message, this.vault.getAllKnownSecrets());
           this.setState('error', safeMsg);
+          return true;
         },
       })
       .then((sessionString) => {
+        if (this.client !== client) return;
         this.vault.setTelegramSecrets({ session: sessionString });
         this.attachListener(client);
         this.setState('connected');
       })
       .catch((err) => {
-        const safeMsg = redactSecrets(
-          err instanceof Error ? err.message : String(err),
-          this.vault.getAllKnownSecrets()
-        );
+        if (this.client !== client) return;
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if (rawMsg === 'AUTH_USER_CANCEL' && this.state === 'error') {
+          return;
+        }
+        const safeMsg = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
         this.setState('error', safeMsg);
       });
 
@@ -320,17 +333,18 @@ export class TelegramService {
   }
 
   private async cleanupClientOnly(): Promise<void> {
-    this.pendingCode?.reject(new Error('Auth cancelled'));
+    const prevClient = this.client;
+    this.client = null;
+    this.pendingCode?.reject(new Error('RESTART_AUTH'));
     this.pendingCode = null;
-    this.pendingPassword?.reject(new Error('Auth cancelled'));
+    this.pendingPassword?.reject(new Error('RESTART_AUTH'));
     this.pendingPassword = null;
-    if (this.client) {
+    if (prevClient) {
       try {
-        await this.client.disconnect();
+        await prevClient.disconnect();
       } catch {
         // Ignore disconnect error
       }
-      this.client = null;
     }
   }
 

@@ -49,10 +49,18 @@ export function buildAdapterRequest(params: {
       parseSseData: (jsonText) => {
         const parsed = JSON.parse(jsonText) as {
           type?: string;
+          error?: { message?: string };
           delta?: { type?: string; text?: string };
+          content?: Array<{ type?: string; text?: string }>;
         };
+        if (parsed.type === 'error' || parsed.error?.message) {
+          throw new Error(parsed.error?.message || 'Anthropic stream error');
+        }
         if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
           return parsed.delta.text;
+        }
+        if (parsed.type === 'message' && Array.isArray(parsed.content)) {
+          return parsed.content.map((c) => c.text ?? '').join('');
         }
         return '';
       },
@@ -79,8 +87,12 @@ export function buildAdapterRequest(params: {
       }),
       parseSseData: (jsonText) => {
         const parsed = JSON.parse(jsonText) as {
+          error?: { message?: string };
           candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
         };
+        if (parsed.error?.message) {
+          throw new Error(parsed.error.message);
+        }
         const parts = parsed.candidates?.[0]?.content?.parts ?? [];
         return parts.map((p) => p.text ?? '').join('');
       },
@@ -105,8 +117,12 @@ export function buildAdapterRequest(params: {
     }),
     parseSseData: (jsonText) => {
       const parsed = JSON.parse(jsonText) as {
+        error?: { message?: string };
         choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
       };
+      if (parsed.error?.message) {
+        throw new Error(parsed.error.message);
+      }
       return (
         parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? ''
       );

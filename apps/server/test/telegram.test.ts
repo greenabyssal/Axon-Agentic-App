@@ -151,3 +151,60 @@ test('TelegramService transitions OTP -> 2FA -> connected, persists session, fil
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('TelegramService onError returns true to stop GramJS retry loop and preserves error state', async () => {
+  const dir = makeTempDir();
+  const db = new AppDatabase(path.join(dir, 'agentapp.db'));
+  db.migrate();
+  const vault = new SecretVault(dir);
+  const wsHub = new WsHub();
+  const skillsManager = new SkillsManager({ skillsDir: path.join(dir, 'skills'), db, vault });
+  const orchestrator = new AnalysisOrchestrator({ db, vault, wsHub, skillsManager });
+
+  let errorCalls = 0;
+  const service = new TelegramService({
+    db,
+    vault,
+    wsHub,
+    orchestrator,
+    clientFactory: (): MtprotoClientLike => ({
+      async startInteractive(handlers) {
+        await handlers.phoneNumber();
+        await handlers.phoneCode();
+        // Simulate GramJS while(1) retry loop checking boolean return of onError
+        for (let i = 0; i < 5; i++) {
+          errorCalls++;
+          const stop = await handlers.onError(new Error('PHONE_CODE_INVALID'));
+          if (stop) {
+            throw new Error('AUTH_USER_CANCEL');
+          }
+        }
+        return 'should-not-reach';
+      },
+      async connectSaved() {},
+      async disconnect() {},
+      async getDialogs() {
+        return [];
+      },
+      onMessage() {},
+    }),
+  });
+
+  try {
+    const s1 = await service.startAuth({
+      apiId: 12345,
+      apiHash: 'hash-1234567890',
+      phone: '+6281234567890',
+    });
+    assert.equal(s1.state, 'awaiting_code');
+
+    const s2 = await service.submitCode('00000');
+    assert.equal(s2.state, 'error');
+    assert.equal(errorCalls, 1);
+    assert.ok(s2.error?.includes('PHONE_CODE_INVALID'));
+    assert.equal(s2.error?.includes('AUTH_USER_CANCEL'), false);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -26,8 +26,22 @@ export function SkillsTab({ skills, onChanged }: SkillsTabProps) {
 
   const handleToggle = async (skill: SkillRecord) => {
     setError(null);
-    await api.updateSkill(skill.slug, { enabled: !skill.enabled });
-    await onChanged();
+    try {
+      await api.updateSkill(skill.slug, { enabled: !skill.enabled });
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to toggle skill');
+    }
+  };
+
+  const handleDelete = async (slug: string) => {
+    setError(null);
+    try {
+      await api.deleteSkill(slug);
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete skill');
+    }
   };
 
   const handleSaveEdit = async (slug: string) => {
@@ -177,7 +191,7 @@ export function SkillsTab({ skills, onChanged }: SkillsTabProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void api.deleteSkill(skill.slug).then(onChanged)}
+                    onClick={() => void handleDelete(skill.slug)}
                     aria-label={`Delete ${skill.name}`}
                     className="rounded border border-zinc-800 p-1 text-zinc-400 hover:text-rose-400"
                   >

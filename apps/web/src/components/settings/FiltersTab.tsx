@@ -11,6 +11,7 @@ export function FiltersTab({ filters, onChanged }: FiltersTabProps) {
   const [form, setForm] = useState<FilterSettings>(filters);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(filters);
@@ -20,10 +21,13 @@ export function FiltersTab({ filters, onChanged }: FiltersTabProps) {
     e.preventDefault();
     setSaving(true);
     setSaved(false);
+    setError(null);
     try {
       await api.updateFilters(form);
       await onChanged();
       setSaved(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save filters');
     } finally {
       setSaving(false);
     }
@@ -106,6 +110,7 @@ export function FiltersTab({ filters, onChanged }: FiltersTabProps) {
           {saving ? 'Saving…' : 'Save Filters'}
         </button>
         {saved && <span className="text-emerald-400">Filters saved!</span>}
+        {error && <span className="text-rose-400">{error}</span>}
       </div>
     </form>
   );

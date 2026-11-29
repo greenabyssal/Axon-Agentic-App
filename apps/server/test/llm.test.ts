@@ -77,6 +77,10 @@ test('baseUrl normalizers handle trailing slashes and optional /v1', () => {
     normalizeGeminiBaseUrl('', 'gemini-2.5-flash'),
     'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse'
   );
+  assert.equal(
+    normalizeGeminiBaseUrl('', 'models/gemini-2.5-flash'),
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse'
+  );
 });
 
 test('streamCompletion handles split-chunk SSE across OpenAI, Anthropic, and Gemini', async () => {
@@ -132,6 +136,42 @@ test('streamCompletion handles split-chunk SSE across OpenAI, Anthropic, and Gem
       ]),
   });
   assert.equal(geminiRes.fullText, 'Gemini ready');
+
+  // Anthropic non-streaming JSON fallback
+  const anthNonStream = await streamCompletion({
+    profile: makeProfile({
+      providerType: 'anthropic',
+      baseUrl: '',
+      model: 'claude-3-5-sonnet-latest',
+    }),
+    apiKey: 'sk-ant-test',
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    onChunk: () => {},
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ type: 'message', content: [{ type: 'text', text: 'Anthropic JSON' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  assert.equal(anthNonStream.fullText, 'Anthropic JSON');
+
+  // HTTP 200 SSE carrying error event must throw rather than return empty success
+  await assert.rejects(
+    () =>
+      streamCompletion({
+        profile: makeProfile({ providerType: 'anthropic', baseUrl: '' }),
+        apiKey: 'sk-ant-test',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        onChunk: () => {},
+        fetchImpl: async () =>
+          makeSseResponse([
+            'event: error\ndata: {"type":"error","error":{"message":"overloaded_error"}}\n\n',
+          ]),
+      }),
+    /overloaded_error/
+  );
 });
 
 test('streamCompletion and testLlmConnection redact API keys on HTTP errors', async () => {

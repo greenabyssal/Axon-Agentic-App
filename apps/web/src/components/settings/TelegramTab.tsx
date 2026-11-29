@@ -40,8 +40,27 @@ export function TelegramTab({ status, onChanged }: TelegramTabProps) {
   useEffect(() => {
     if (status.state === 'connected' && dialogs.length === 0) {
       void loadDialogs().catch(() => {});
+    } else if (status.state !== 'connected' && dialogs.length > 0) {
+      setDialogs([]);
+      setSelectedIds(new Set());
     }
   }, [status.state]);
+
+  const handleDisconnect = async () => {
+    setBusy(true);
+    setError(null);
+    setSavedNotice(null);
+    try {
+      await api.disconnectTelegram();
+      setDialogs([]);
+      setSelectedIds(new Set());
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to disconnect Telegram');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleStartAuth = async (e: FormEvent) => {
     e.preventDefault();
@@ -127,8 +146,9 @@ export function TelegramTab({ status, onChanged }: TelegramTabProps) {
         {status.state !== 'disconnected' && (
           <button
             type="button"
-            onClick={() => void api.disconnectTelegram().then(onChanged)}
-            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-rose-300 hover:bg-rose-500/20"
+            disabled={busy}
+            onClick={() => void handleDisconnect()}
+            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
           >
             <LogOut className="h-3.5 w-3.5" />
             Disconnect

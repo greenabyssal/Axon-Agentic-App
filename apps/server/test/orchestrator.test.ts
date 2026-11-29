@@ -206,3 +206,121 @@ test('Orchestrator handles Auto-Analyze OFF -> pending, liquidity filter -> filt
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Orchestrator preserves partial stream on abort and merges consecutive same-role messages for Anthropic', async () => {
+  const dir = makeTempDir();
+  const db = new AppDatabase(path.join(dir, 'agentapp.db'));
+  db.migrate();
+  const vault = new SecretVault(dir);
+  const wsHub = new WsHub();
+  const events: WsEvent[] = [];
+  wsHub.broadcast = (e: WsEvent) => {
+    events.push(e);
+  };
+
+  let capturedAnthropicMessages: Array<{ role: string; content: string }> = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('dexscreener.com')) {
+      return new Response(JSON.stringify(makeDexPayload(25000)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    const parsedBody = JSON.parse(String(init?.body)) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    capturedAnthropicMessages = parsedBody.messages;
+
+    if (parsedBody.messages.some((m) => m.content.includes('Follow up question'))) {
+      return new Response(
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Answer OK"}}\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+
+    // Slow stream that yields 1 chunk then waits for abort
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"VERDICT: BULLISH\\nPartial "}}\n\n'
+          )
+        );
+        init?.signal?.addEventListener('abort', () => {
+          controller.error(new DOMException('Aborted', 'AbortError'));
+        });
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  };
+
+  const skillsManager = new SkillsManager({
+    skillsDir: path.join(dir, 'skills'),
+    db,
+    vault,
+    fetchImpl: mockFetch,
+  });
+  const orchestrator = new AnalysisOrchestrator({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    // 1. Follow-up chat on a pending signal must merge context + user prompt (no consecutive user roles)
+    const prof = db.createProfile({
+      name: 'Claude',
+      providerType: 'anthropic',
+      baseUrl: '',
+      model: 'claude-3-5-sonnet-latest',
+      systemPrompt: 'Analyze',
+      temperature: 0.2,
+      maxTokens: 1000,
+      isActive: true,
+    });
+    vault.setLlmKey(prof.id, 'sk-ant-test');
+    db.updateFilterSettings({
+      autoAnalyze: false,
+      dedupeMinutes: 0,
+      minLiquidityUsd: 0,
+      minVolume24hUsd: 0,
+      maxPairAgeHours: 0,
+    });
+
+    const sig = await orchestrator.ingestTelegramMessage({
+      channelId: '-1001',
+      channelName: 'Alpha',
+      messageId: '500',
+      rawText: 'Check 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
+    });
+    assert.ok(sig);
+
+    await orchestrator.sendFollowUpChat(sig.id, 'Follow up question');
+    assert.equal(capturedAnthropicMessages.length, 1);
+    assert.equal(capturedAnthropicMessages[0].role, 'user');
+    assert.ok(capturedAnthropicMessages[0].content.includes('Follow up question'));
+
+    // 2. Abort mid-stream preserves partial text and finishes cleanly without chat:error
+    events.length = 0;
+    const analyzePromise = orchestrator.analyzeSignal(sig.id, { force: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(orchestrator.abortSignal(sig.id), true);
+    const afterAbort = await analyzePromise;
+
+    assert.equal(afterAbort.status, 'completed');
+    assert.equal(events.some((e) => e.type === 'chat:error'), false);
+    assert.equal(events.some((e) => e.type === 'chat:done'), true);
+    const msgs = db.listChatMessages(sig.id);
+    assert.ok(msgs.at(-1)?.content.includes('Partial'));
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
