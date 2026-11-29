@@ -353,6 +353,8 @@ export const ToolStepNameSchema = z.enum([
   'github_skills',
   'terminal_cmd',
   'mcp_tool',
+  'mcp_discover',
+  'mcp_connect',
   'video_job',
   'skill_use',
   'web_search',
@@ -485,22 +487,58 @@ export type RegisteredToolRecord = z.infer<typeof RegisteredToolRecordSchema>;
 
 // --- MCP servers ---------------------------------------------------------------
 
+export const McpTransportSchema = z.enum(['stdio', 'http']);
+export type McpTransport = z.infer<typeof McpTransportSchema>;
+
+export const MCP_SERVER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+/** Env variable names (stdio) or HTTP header names (http). */
+export const MCP_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/;
+
 export const McpServerInputSchema = z.object({
   name: z
     .string()
     .trim()
     .min(1)
     .max(32)
-    .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, 'Use lowercase letters, numbers, underscores, or hyphens'),
-  command: z.string().trim().min(1).max(500),
+    .regex(MCP_SERVER_NAME_RE, 'Use lowercase letters, numbers, underscores, or hyphens'),
+  /** stdio = local child process; http = remote Streamable HTTP endpoint. */
+  transport: McpTransportSchema.default('stdio'),
+  /** Required for stdio (checked with mcpLaunchProblem). */
+  command: z.string().trim().max(500).default(''),
   args: z.array(z.string().max(1000)).max(48).default([]),
   cwd: z.string().trim().max(500).default(''),
-  /** Write-only: stored encrypted in the vault, never returned by the API. */
-  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(4000)).optional(),
+  /** Required for http: https://… (plain http only for localhost). */
+  url: z.string().trim().max(1000).default(''),
+  /**
+   * Write-only: stored encrypted in the vault, never returned by the API. For stdio these are
+   * environment variables; for http they are request headers (e.g. Authorization=Bearer …).
+   */
+  env: z.record(z.string().regex(MCP_ENV_KEY_RE), z.string().max(4000)).optional(),
   enabled: z.boolean().default(true),
   modes: z.array(AgentTypeSchema).min(1).default(['chat']),
 });
 export type McpServerInput = z.infer<typeof McpServerInputSchema>;
+
+/** Returns why a server cannot be launched as configured, or null when it can. */
+export function mcpLaunchProblem(s: {
+  transport: McpTransport;
+  command: string;
+  url: string;
+}): string | null {
+  if (s.transport === 'stdio') {
+    return s.command.trim() ? null : 'A stdio MCP server needs a command.';
+  }
+  let u: URL;
+  try {
+    u = new URL(s.url);
+  } catch {
+    return 'An HTTP MCP server needs a valid URL.';
+  }
+  if (u.protocol === 'https:') return null;
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  if (u.protocol === 'http:' && loopback) return null;
+  return 'Use an https:// URL (plain http:// is only allowed for localhost).';
+}
 
 export const McpToolInfoSchema = z.object({
   name: z.string(),
@@ -538,6 +576,39 @@ export const McpToolSettingsInputSchema = z.object({
   pinnedTools: z.array(z.string().max(128)).max(8),
 });
 export type McpToolSettingsInput = z.infer<typeof McpToolSettingsInputSchema>;
+
+/** An MCP server found in another app's config file (env/header values never included). */
+export const McpConfigCandidateSchema = z.object({
+  id: z.string(),
+  /** e.g. "Claude Desktop", "Claude Code (project D:/x)", "Antigravity". */
+  source: z.string(),
+  configPath: z.string(),
+  /** Name as written in the config file. */
+  name: z.string(),
+  /** Name normalized to Axon's rules. */
+  suggestedName: z.string(),
+  transport: McpTransportSchema,
+  command: z.string(),
+  args: z.array(z.string()),
+  cwd: z.string(),
+  url: z.string(),
+  envKeys: z.array(z.string()),
+  /** True when some args looked like secrets and were replaced with [HIDDEN]. */
+  argsMasked: z.boolean(),
+  disabled: z.boolean(),
+  /** Set when Axon cannot run this entry (e.g. legacy SSE transport). */
+  unsupported: z.string().nullable(),
+});
+export type McpConfigCandidate = z.infer<typeof McpConfigCandidateSchema>;
+
+export const McpImportInputSchema = z.object({
+  id: z.string().min(1).max(64),
+  /** Extra folders whose .mcp.json was scanned (must match the scan that produced id). */
+  folders: z.array(z.string().max(500)).max(10).default([]),
+  /** Optional override of the Axon server name. */
+  name: z.string().trim().max(32).regex(MCP_SERVER_NAME_RE).optional(),
+});
+export type McpImportInput = z.infer<typeof McpImportInputSchema>;
 
 export const CapabilitySummarySchema = z.object({
   activeProfile: z
@@ -591,6 +662,7 @@ export const PendingActionTypeSchema = z.enum([
   'save_skill',
   'save_memory',
   'mcp_tool_call',
+  'add_mcp_server',
 ]);
 export type PendingActionType = z.infer<typeof PendingActionTypeSchema>;
 
@@ -617,6 +689,26 @@ export const PendingActionPayloadSchema = z.object({
   mcpServerName: z.string().optional(),
   mcpTool: z.string().optional(),
   mcpArguments: z.record(z.string(), z.unknown()).optional(),
+  /** add_mcp_server: what will be created. Env NAMES only; the user sets values in Settings. */
+  mcpNewServer: z
+    .object({
+      name: z.string(),
+      transport: McpTransportSchema,
+      command: z.string(),
+      args: z.array(z.string()),
+      cwd: z.string(),
+      url: z.string(),
+      envKeys: z.array(z.string()),
+      /**
+       * Set when the card was built from find_mcp_configs. On approval the server re-reads that
+       * file and copies the real args/env values itself (shown masked on the card).
+       */
+      configId: z.string().optional(),
+      configSource: z.string().optional(),
+      configPath: z.string().optional(),
+      configFolders: z.array(z.string()).optional(),
+    })
+    .optional(),
 });
 export type PendingActionPayload = z.infer<typeof PendingActionPayloadSchema>;
 

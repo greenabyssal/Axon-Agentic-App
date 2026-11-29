@@ -36,6 +36,7 @@ import {
   type LlmToolMode,
   type McpServerInput,
   type McpServerRecord,
+  type McpTransport,
   type McpToolInfo,
 } from '@agentapp/shared';
 
@@ -262,6 +263,18 @@ export class AppDatabase {
     );
     if (!profileCols.has('tool_mode')) {
       this.db.exec(`ALTER TABLE llm_profiles ADD COLUMN tool_mode TEXT NOT NULL DEFAULT 'auto'`);
+    }
+
+    const mcpCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(mcp_servers)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+    );
+    if (!mcpCols.has('transport')) {
+      this.db.exec(`ALTER TABLE mcp_servers ADD COLUMN transport TEXT NOT NULL DEFAULT 'stdio'`);
+    }
+    if (!mcpCols.has('url')) {
+      this.db.exec(`ALTER TABLE mcp_servers ADD COLUMN url TEXT NOT NULL DEFAULT ''`);
     }
 
     const now = new Date().toISOString();
@@ -1070,20 +1083,28 @@ export class AppDatabase {
     return row ? this.mapMcpServer(row) : null;
   }
 
-  createMcpServer(input: Omit<McpServerInput, 'env'> & { envKeys: string[] }): McpServerRecord {
+  createMcpServer(
+    input: Omit<McpServerInput, 'env' | 'transport' | 'url'> & {
+      envKeys: string[];
+      transport?: McpTransport;
+      url?: string;
+    }
+  ): McpServerRecord {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO mcp_servers (id, name, command, args_json, cwd, env_keys_json, enabled, modes_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO mcp_servers (id, name, transport, command, args_json, cwd, url, env_keys_json, enabled, modes_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         input.name,
+        input.transport ?? 'stdio',
         input.command,
         JSON.stringify(input.args),
         input.cwd,
+        input.url ?? '',
         JSON.stringify(input.envKeys),
         input.enabled ? 1 : 0,
         JSON.stringify(input.modes),
@@ -1107,15 +1128,17 @@ export class AppDatabase {
     const next = { ...existing, ...patch };
     this.db
       .prepare(
-        `UPDATE mcp_servers SET name = ?, command = ?, args_json = ?, cwd = ?, env_keys_json = ?, enabled = ?,
+        `UPDATE mcp_servers SET name = ?, transport = ?, command = ?, args_json = ?, cwd = ?, url = ?, env_keys_json = ?, enabled = ?,
            modes_json = ?, auto_run_tools_json = ?, pinned_tools_json = ?, tools_cache_json = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
         next.name,
+        next.transport,
         next.command,
         JSON.stringify(next.args),
         next.cwd,
+        next.url,
         JSON.stringify(next.envKeys),
         next.enabled ? 1 : 0,
         JSON.stringify(next.modes),
@@ -1152,9 +1175,11 @@ export class AppDatabase {
     return {
       id: String(r.id),
       name: String(r.name),
+      transport: r.transport === 'http' ? 'http' : 'stdio',
       command: String(r.command),
       args: arr(r.args_json),
       cwd: String(r.cwd ?? ''),
+      url: String(r.url ?? ''),
       envKeys: arr(r.env_keys_json),
       enabled: Number(r.enabled) === 1,
       modes: arr(r.modes_json).filter((m): m is AgentType =>

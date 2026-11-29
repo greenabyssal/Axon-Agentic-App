@@ -45,6 +45,9 @@ import {
 import type { ParsedToolCall } from '../llm/toolTypes.js';
 import type { McpManager } from '../mcp/manager.js';
 import { buildMcpToolHandlers, wrapMcpOutput } from '../mcp/tools.js';
+import { buildMcpConnectTools } from '../mcp/connectTools.js';
+import { addMcpServerFromAction } from '../mcp/addServer.js';
+import type { DiscoveryEnv } from '../mcp/discovery.js';
 import {
   adviseOnError,
   buildCapabilityGuidance,
@@ -289,6 +292,7 @@ export class AnalysisOrchestrator {
   private readonly videoOrchestrator?: VideoClipOrchestrator;
   private readonly webClient?: WebClient;
   private readonly attachments?: AttachmentStore;
+  private readonly mcpDiscoveryEnv?: DiscoveryEnv;
   private readonly webProvenance = new WebProvenance();
   private readonly activeAborts = new Map<string, AbortController>();
 
@@ -305,6 +309,8 @@ export class AnalysisOrchestrator {
     webClient?: WebClient;
     /** Chat image storage; without it, image attachments are refused. */
     attachments?: AttachmentStore;
+    /** Overrides where find_mcp_configs looks (tests). */
+    mcpDiscoveryEnv?: DiscoveryEnv;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
@@ -316,6 +322,7 @@ export class AnalysisOrchestrator {
     this.videoOrchestrator = deps.videoOrchestrator;
     this.webClient = deps.webClient;
     this.attachments = deps.attachments;
+    this.mcpDiscoveryEnv = deps.mcpDiscoveryEnv;
   }
 
   private recordToolStep(input: {
@@ -901,6 +908,7 @@ export class AnalysisOrchestrator {
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
       ...(signal.agentType === 'chat' ? buildSkillTools(this.skillsManager) : []),
+      ...(signal.agentType === 'chat' && this.mcpManager ? buildMcpConnectTools(this.mcpDiscoveryEnv) : []),
       ...(signal.agentType === 'chat' && this.videoOrchestrator
         ? buildVideoJobBridgeTools(this.videoOrchestrator)
         : []),
@@ -942,6 +950,11 @@ export class AnalysisOrchestrator {
             handlerMap.has('start_video_clip_job')
               ? `
 3. When the user sends a YouTube link or a local video path and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips and point to the "Open in Clipper →" button on the job card for preview, edits, render and mix.`
+              : ''
+          }${
+            handlerMap.has('propose_add_mcp_server')
+              ? `
+4. When the user asks to connect/add an MCP server ("connect ke MCP Blender-ku"), call find_mcp_configs first, then propose_add_mcp_server with the configId it returned. Only invent a command when nothing was found and the user told you what to run. Never write env/secret values yourself.`
               : ''
           }`
         : signal.agentType === 'video_clip' && handlerMap.has('render_clips')
@@ -1370,6 +1383,31 @@ Reply to simple greetings with one short friendly line in the user's language.${
           `${res.isError ? 'The approved MCP tool call failed.' : 'The user approved the MCP tool call and it ran.'}\n${wrapMcpOutput(serverName, toolName, res.text)}\nUse this result to finish answering the user's last request directly.`
         );
         return current;
+      } else if (existing.actionType === 'add_mcp_server') {
+        if (!this.mcpManager) throw new Error('MCP is not available in this Axon build');
+        const res = await addMcpServerFromAction({
+          action: existing,
+          db: this.db,
+          vault: this.vault,
+          manager: this.mcpManager,
+          discoveryEnv: this.mcpDiscoveryEnv,
+        });
+        current = this.db.updatePendingAction(actionId, {
+          status: res.ok ? 'executed' : 'failed',
+          resultText: res.resultText,
+        })!;
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'mcp_connect',
+          status: res.ok ? 'success' : 'error',
+          inputObj: { name: existing.payload.mcpNewServer?.name },
+          outputObj: { serverId: res.serverId, tools: res.toolNames.slice(0, 50) },
+          errorMessage: res.ok ? null : res.resultText.slice(0, 500),
+          durationMs: Date.now() - started,
+        });
+        this.wsHub.broadcast({ type: 'action:updated', payload: { action: current } });
+        this.resumeAfterAction(existing.signalId, res.modelContext);
+        return current;
       } else if (existing.actionType === 'save_memory') {
         const content = (existing.payload.memoryContent ?? '').trim();
         if (!content) throw new Error('Memory content is empty');
@@ -1462,7 +1500,9 @@ Reply to simple greetings with one short friendly line in the user's language.${
             ? 'github_skills'
             : existing.actionType === 'mcp_tool_call'
               ? 'mcp_tool'
-              : 'terminal_cmd',
+              : existing.actionType === 'add_mcp_server'
+                ? 'mcp_connect'
+                : 'terminal_cmd',
         status: 'error',
         errorMessage: advised,
         durationMs: Date.now() - started,

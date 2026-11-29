@@ -75,6 +75,8 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   github_skills: 'Inspect / Install GitHub Skills',
   terminal_cmd: 'Run Approved Terminal Command',
   mcp_tool: 'Call MCP Tool',
+  mcp_discover: 'Find MCP Configs',
+  mcp_connect: 'Connect MCP Server',
   video_job: 'Start Clipper Job',
   skill_use: 'Load Skill',
   web_search: 'Search the Web',
@@ -321,8 +323,14 @@ function ActionApprovalCard({
   const isSaveSkill = act.actionType === 'save_skill';
   const isSaveMemory = act.actionType === 'save_memory';
   const isMcp = act.actionType === 'mcp_tool_call';
+  const isAddMcp = act.actionType === 'add_mcp_server';
+  const newMcp = act.payload.mcpNewServer;
   const isBusy = busyActionId === act.id || act.status === 'approved';
-  const summaryTarget = isMcp
+  const summaryTarget = isAddMcp
+    ? newMcp?.transport === 'http'
+      ? newMcp.url
+      : [newMcp?.command, ...(newMcp?.args ?? [])].join(' ')
+    : isMcp
     ? `${act.payload.mcpServerName ?? ''}/${act.payload.mcpTool ?? ''}`
     : isRunCmd
     ? act.payload.command
@@ -351,7 +359,7 @@ function ActionApprovalCard({
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
           )}
-          {isRunCmd || isMcp ? (
+          {isRunCmd || isMcp || isAddMcp ? (
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           ) : (
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -408,12 +416,44 @@ function ActionApprovalCard({
               </pre>
             </div>
           )}
+          {isAddMcp && newMcp && (
+            <div className="mb-2.5 space-y-1.5">
+              <div className="font-mono text-[11px] text-emerald-300">
+                {newMcp.name} · {newMcp.transport === 'http' ? 'remote (Streamable HTTP)' : 'local program (stdio)'}
+              </div>
+              <pre className="max-h-48 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
+                {newMcp.transport === 'http'
+                  ? newMcp.url
+                  : `> ${[newMcp.command, ...newMcp.args].join(' ')}${newMcp.cwd ? `\n  (in ${newMcp.cwd})` : ''}`}
+              </pre>
+              {newMcp.configSource && (
+                <div className="text-[11px] text-zinc-500">
+                  From {newMcp.configSource}: <span className="font-mono">{newMcp.configPath}</span>
+                </div>
+              )}
+              {newMcp.envKeys.length > 0 && (
+                <div className="text-[11px] text-zinc-400">
+                  {newMcp.transport === 'http' ? 'Headers' : 'Env'}:{' '}
+                  <span className="font-mono text-zinc-200">{newMcp.envKeys.join(', ')}</span>
+                  {' — '}
+                  {newMcp.configId
+                    ? 'values are copied from that config file (not shown to the AI).'
+                    : 'fill in the values in Settings → MCP Servers after approving.'}
+                </div>
+              )}
+              {isPending && <div className="text-[11px] text-amber-300/80">
+                {newMcp.transport === 'http'
+                  ? 'Approving lets Axon call tools on this remote server (each call still needs approval).'
+                  : 'Approving runs this program on your computer now and whenever its tools are used.'}
+              </div>}
+            </div>
+          )}
           {isSaveMemory && act.payload.memoryContent && (
             <div className="mb-2.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[11px] whitespace-pre-wrap text-zinc-200">
               {act.payload.memoryContent}
             </div>
           )}
-          {!isRunCmd && !isSaveSkill && !isSaveMemory && !isMcp && act.payload.skillUrl && (
+          {!isRunCmd && !isSaveSkill && !isSaveMemory && !isMcp && !isAddMcp && act.payload.skillUrl && (
             <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
               {act.payload.skillUrl}
             </div>
@@ -443,7 +483,7 @@ function ActionApprovalCard({
               >
                 {isBusy ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : isRunCmd || isMcp ? (
+                ) : isRunCmd || isMcp || isAddMcp ? (
                   <Play className="h-3.5 w-3.5 fill-current" />
                 ) : isSaveSkill || isSaveMemory ? (
                   <Sparkles className="h-3.5 w-3.5" />
@@ -451,12 +491,16 @@ function ActionApprovalCard({
                   <Download className="h-3.5 w-3.5" />
                 )}
                 {isBusy
-                  ? isRunCmd || isMcp
+                  ? isAddMcp
+                    ? 'Connecting…'
+                    : isRunCmd || isMcp
                     ? 'Running…'
                     : isSaveSkill || isSaveMemory
                       ? 'Saving…'
                       : 'Installing…'
-                  : isRunCmd || isMcp
+                  : isAddMcp
+                    ? 'Approve & Connect'
+                    : isRunCmd || isMcp
                     ? 'Approve & Run'
                     : isSaveSkill
                       ? 'Approve & Save Skill'

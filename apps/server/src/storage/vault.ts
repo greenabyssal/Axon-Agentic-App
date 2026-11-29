@@ -212,7 +212,12 @@ export class SecretVault {
     for (const k of Object.values(this.cache.webSearchKeys ?? {})) if (k) secrets.push(k);
     for (const env of Object.values(this.cache.mcpEnv ?? {})) {
       // Short values (ports, flags like "1") are not secrets and would over-redact output.
-      for (const v of Object.values(env)) if (v.length >= 8) secrets.push(v);
+      for (const v of Object.values(env)) {
+        if (v.length >= 8) secrets.push(v);
+        // HTTP MCP headers: also hide the bare token behind "Bearer ".
+        const bare = /^(?:bearer|token|basic)\s+(.+)$/i.exec(v.trim())?.[1];
+        if (bare && bare.length >= 8) secrets.push(bare);
+      }
     }
     return secrets;
   }

@@ -1,9 +1,14 @@
-import type {
-  RegisteredToolRecord,
-  ToolRunRecord,
-  ToolStepName,
-  ToolStepStatus,
+import {
+  MCP_ENV_KEY_RE,
+  MCP_SERVER_NAME_RE,
+  mcpLaunchProblem,
+  type PendingActionPayload,
+  type RegisteredToolRecord,
+  type ToolRunRecord,
+  type ToolStepName,
+  type ToolStepStatus,
 } from '@agentapp/shared';
+import { discoverMcpConfigs, HIDDEN, type DiscoveryEnv } from '../mcp/discovery.js';
 import type { AppDatabase } from '../storage/db.js';
 import { redactSecrets, type SecretVault } from '../storage/vault.js';
 import type { WsHub } from '../ws/hub.js';
@@ -426,6 +431,145 @@ const proposeRunCommandTool: ToolHandler = {
     };
   },
 };
+
+const strList = (description: string): JsonSchema => ({
+  type: 'array',
+  items: { type: 'string' },
+  description,
+});
+
+/**
+ * Proposes adding an MCP server. Nothing is created or started until the user approves the
+ * card. The model only ever supplies env NAMES; values come from the user (Settings) or, when
+ * configId points at a config found by find_mcp_configs, are copied from that file on approval.
+ */
+export function proposeAddMcpServerTool(discoveryEnv?: DiscoveryEnv): ToolHandler {
+  return {
+    spec: {
+      name: 'propose_add_mcp_server',
+      description:
+        'Propose connecting a new MCP server to Axon. Creates an approval card; nothing is added or started until the user approves. Prefer configId from find_mcp_configs. Never put secret values in args; list only env variable NAMES in envKeys.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          configId: str('id from find_mcp_configs (copies command, args and env from that config)'),
+          folder: str('Folder passed to find_mcp_configs when that config came from its .mcp.json'),
+          name: str('Axon server name: lowercase letters, digits, - or _ (max 32)'),
+          transport: { type: 'string', enum: ['stdio', 'http'], description: 'stdio (local program, default) or http (remote URL)' },
+          command: str('stdio: program to start, e.g. "npx" or "uvx"'),
+          args: strList('stdio: command-line arguments'),
+          cwd: str('stdio: optional working directory'),
+          url: str('http: Streamable HTTP endpoint (https://…)'),
+          envKeys: strList('NAMES of env variables (stdio) or headers (http) the user must fill in. Never values.'),
+          reason: str('One line on what this server is for'),
+        },
+      },
+    },
+    textExample:
+      '{"toolCall":{"name":"propose_add_mcp_server","arguments":{"configId":"<id from find_mcp_configs>","name":"blender","reason":"Control Blender from chat"}}}',
+    async run(args, ctx) {
+      const reason = asText(args.reason) || 'Connect an MCP server';
+      const configId = asText(args.configId);
+      let server: NonNullable<PendingActionPayload['mcpNewServer']>;
+
+      if (configId) {
+        const folder = asText(args.folder);
+        const folders = folder ? [folder] : [];
+        const found = discoverMcpConfigs({ folders, env: discoveryEnv }).candidates.find((c) => c.id === configId);
+        if (!found) {
+          return {
+            observation: `No MCP config with id "${configId}". Call find_mcp_configs again (pass the same folder) and use an id from its result.`,
+            isError: true,
+          };
+        }
+        if (found.unsupported) {
+          return { observation: `Cannot add "${found.name}": ${found.unsupported}`, isError: true };
+        }
+        server = {
+          name: asText(args.name).toLowerCase() || found.suggestedName,
+          transport: found.transport,
+          command: found.command,
+          args: found.args,
+          cwd: found.cwd,
+          url: found.url,
+          envKeys: found.envKeys,
+          configId: found.id,
+          configSource: found.source,
+          configPath: found.configPath,
+          configFolders: folders,
+        };
+      } else {
+        const transport = asText(args.transport) === 'http' ? 'http' : 'stdio';
+        const listArg = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x)) : []);
+        server = {
+          name: asText(args.name).toLowerCase(),
+          transport,
+          command: transport === 'stdio' ? asText(args.command) : '',
+          args: transport === 'stdio' ? listArg(args.args) : [],
+          cwd: transport === 'stdio' ? asText(args.cwd) : '',
+          url: transport === 'http' ? asText(args.url) : '',
+          envKeys: [...new Set(listArg(args.envKeys).map((k) => k.trim()).filter(Boolean))],
+        };
+        const badKey = server.envKeys.find((k) => !MCP_ENV_KEY_RE.test(k));
+        if (badKey) {
+          return {
+            observation: `envKeys must be plain variable NAMES (e.g. "GITHUB_TOKEN"), not "${badKey.slice(0, 40)}". Never pass secret values; the user fills them in Settings → MCP Servers.`,
+            isError: true,
+          };
+        }
+        if (server.args.some((a) => a.includes(HIDDEN))) {
+          return {
+            observation: `These args contain ${HIDDEN} placeholders. Pass configId from find_mcp_configs instead so Axon copies the real values from the config file.`,
+            isError: true,
+          };
+        }
+      }
+
+      if (!MCP_SERVER_NAME_RE.test(server.name)) {
+        return {
+          observation: `Invalid server name "${server.name}". Use lowercase letters, digits, "-" or "_" (max 32), e.g. "blender".`,
+          isError: true,
+        };
+      }
+      const problem = mcpLaunchProblem(server);
+      if (problem) return { observation: `Cannot propose this MCP server: ${problem}`, isError: true };
+      if (ctx.db.getMcpServerByName(server.name)) {
+        return {
+          observation: `An MCP server named "${server.name}" already exists in Axon. Use it via mcp_find_tools, or propose a different name.`,
+          isError: true,
+        };
+      }
+
+      const target = server.transport === 'http' ? server.url : [server.command, ...server.args].join(' ');
+      const action = ctx.db.createPendingAction({
+        signalId: ctx.signalId,
+        actionType: 'add_mcp_server',
+        title: `Connect MCP: ${server.name}`,
+        description: reason,
+        payload: { mcpServerName: server.name, mcpNewServer: server },
+      });
+      ctx.wsHub.broadcast({ type: 'action:updated', payload: { action } });
+      ctx.recordToolStep({
+        signalId: ctx.signalId,
+        stepName: 'mcp_connect',
+        status: 'success',
+        inputObj: { name: server.name, transport: server.transport, target, envKeys: server.envKeys },
+        outputObj: { actionId: action.id, status: 'pending_approval' },
+        durationMs: 0,
+      });
+      const envNote =
+        server.envKeys.length === 0
+          ? ''
+          : server.configId
+            ? ` Env values (${server.envKeys.join(', ')}) will be copied from ${server.configSource}'s config on approval.`
+            : ` After approval the user must fill in ${server.envKeys.join(', ')} in Settings → MCP Servers before it can connect.`;
+      return {
+        observation: `Created an approval card "${action.title}" (${target}). The server has NOT been added or started yet. Tell the user in one line what it is and to click "Approve & Connect".${envNote} Do not claim it is connected until the follow-up turn confirms it.`,
+        createdApprovalCard: true,
+      };
+    },
+  };
+}
 
 export const BUILTIN_CHAT_TOOLS: ToolHandler[] = [
   searchGithubSkillsTool,
