@@ -3,6 +3,19 @@ import { z } from 'zod';
 import type { AppDatabase } from '../storage/db.js';
 import type { AnalysisOrchestrator } from '../pipeline/orchestrator.js';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
+import { AttachmentError, type AttachmentStore } from '../storage/attachments.js';
+
+const ChatBodySchema = z
+  .object({
+    message: z.string().trim().max(100_000).default(''),
+    attachmentIds: z.array(z.string().uuid()).max(4).optional(),
+  })
+  .refine((b) => b.message.length > 0 || (b.attachmentIds?.length ?? 0) > 0, {
+    message: 'Message cannot be empty',
+  });
+
+const errStatus = (err: unknown, msg: string) =>
+  err instanceof AttachmentError ? err.statusCode : msg.includes('not found') ? 404 : 400;
 
 export async function registerSignalsRoutes(
   app: FastifyInstance,
@@ -10,9 +23,10 @@ export async function registerSignalsRoutes(
     db: AppDatabase;
     orchestrator: AnalysisOrchestrator;
     videoOrchestrator?: VideoClipOrchestrator;
+    attachments?: AttachmentStore;
   }
 ): Promise<void> {
-  const { db, orchestrator, videoOrchestrator } = deps;
+  const { db, orchestrator, videoOrchestrator, attachments } = deps;
 
   app.get<{ Querystring: { limit?: string } }>('/api/signals', async (req) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
@@ -70,28 +84,33 @@ export async function registerSignalsRoutes(
   });
 
   app.post('/api/chats', async (req, reply) => {
-    const parsed = z.object({ message: z.string().trim().min(1) }).safeParse(req.body);
+    const parsed = ChatBodySchema.safeParse(req.body);
     if (!parsed.success) {
-      return reply.code(400).send({ error: 'Message cannot be empty' });
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Message cannot be empty' });
     }
     try {
-      const res = await orchestrator.startGeneralChat(parsed.data.message);
+      const res = await orchestrator.startGeneralChat(parsed.data.message, {
+        attachmentIds: parsed.data.attachmentIds,
+      });
       return reply.code(201).send(res);
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(errStatus(err, msg)).send({ error: msg });
     }
   });
 
   app.post<{ Params: { id: string } }>('/api/signals/:id/chat', async (req, reply) => {
-    const parsed = z.object({ message: z.string().trim().min(1) }).safeParse(req.body);
+    const parsed = ChatBodySchema.safeParse(req.body);
     if (!parsed.success) {
-      return reply.code(400).send({ error: 'Message cannot be empty' });
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Message cannot be empty' });
     }
     try {
-      return await orchestrator.sendFollowUpChat(req.params.id, parsed.data.message);
+      return await orchestrator.sendFollowUpChat(req.params.id, parsed.data.message, {
+        attachmentIds: parsed.data.attachmentIds,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+      return reply.code(errStatus(err, msg)).send({ error: msg });
     }
   });
 
@@ -152,6 +171,7 @@ export async function registerSignalsRoutes(
     videoOrchestrator?.abortJob(req.params.id);
     const removed = db.deleteSignal(req.params.id);
     if (!removed) return reply.code(404).send({ error: 'Session not found' });
+    attachments?.deleteForSignal(req.params.id);
     return { ok: true };
   });
 

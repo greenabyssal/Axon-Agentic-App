@@ -1,0 +1,218 @@
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { ImagePlus, Loader2, X } from 'lucide-react';
+import { MAX_ATTACHMENT_BYTES, MAX_CHAT_ATTACHMENTS, type ChatAttachment } from '@agentapp/shared';
+import { api } from '../lib/api';
+
+const ACCEPTED = ['image/png', 'image/jpeg', 'image/webp'];
+
+interface PendingImage {
+  localId: string;
+  name: string;
+  previewUrl: string;
+  status: 'uploading' | 'ready' | 'error';
+  id?: string;
+  error?: string;
+}
+
+/** Images picked, pasted or dropped into the chat input, uploaded right away. */
+export function useImageAttachments() {
+  const [images, setImages] = useState<PendingImage[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
+
+  useEffect(
+    () => () => {
+      for (const img of imagesRef.current) URL.revokeObjectURL(img.previewUrl);
+    },
+    []
+  );
+
+  const addFiles = useCallback((files: File[]) => {
+    setNotice(null);
+    const room = MAX_CHAT_ATTACHMENTS - imagesRef.current.length;
+    const picked: File[] = [];
+    for (const f of files) {
+      if (!ACCEPTED.includes(f.type)) {
+        setNotice(`${f.name || 'File'}: only PNG, JPEG or WebP images`);
+      } else if (f.size > MAX_ATTACHMENT_BYTES) {
+        setNotice(`${f.name || 'Image'} is larger than ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
+      } else if (picked.length >= room) {
+        setNotice(`At most ${MAX_CHAT_ATTACHMENTS} images per message`);
+      } else {
+        picked.push(f);
+      }
+    }
+    for (const file of picked) {
+      const localId = crypto.randomUUID();
+      const name = file.name && file.name !== 'image.png' ? file.name : `screenshot-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`;
+      const entry: PendingImage = { localId, name, previewUrl: URL.createObjectURL(file), status: 'uploading' };
+      setImages((prev) => [...prev, entry]);
+      const named = new File([file], name, { type: file.type });
+      api
+        .uploadAttachment(named)
+        .then((meta) =>
+          setImages((prev) => prev.map((p) => (p.localId === localId ? { ...p, status: 'ready', id: meta.id } : p)))
+        )
+        .catch((err) =>
+          setImages((prev) =>
+            prev.map((p) =>
+              p.localId === localId
+                ? { ...p, status: 'error', error: err instanceof Error ? err.message : 'Upload failed' }
+                : p
+            )
+          )
+        );
+    }
+  }, []);
+
+  const remove = useCallback((localId: string) => {
+    setImages((prev) => {
+      const gone = prev.find((p) => p.localId === localId);
+      if (gone) URL.revokeObjectURL(gone.previewUrl);
+      return prev.filter((p) => p.localId !== localId);
+    });
+  }, []);
+
+  const clear = useCallback(() => {
+    for (const img of imagesRef.current) URL.revokeObjectURL(img.previewUrl);
+    setImages([]);
+    setNotice(null);
+  }, []);
+
+  const onPaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const files = [...e.clipboardData.items]
+        .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+        .map((it) => it.getAsFile())
+        .filter((f): f is File => Boolean(f));
+      if (files.length > 0) {
+        e.preventDefault();
+        addFiles(files);
+      }
+    },
+    [addFiles]
+  );
+
+  const dropProps = {
+    onDragOver: (e: DragEvent<HTMLElement>) => {
+      if ([...e.dataTransfer.items].some((it) => it.kind === 'file')) e.preventDefault();
+    },
+    onDrop: (e: DragEvent<HTMLElement>) => {
+      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
+      if (files.length > 0) {
+        e.preventDefault();
+        addFiles(files);
+      }
+    },
+  };
+
+  return {
+    images,
+    notice,
+    addFiles,
+    remove,
+    clear,
+    onPaste,
+    dropProps,
+    uploading: images.some((i) => i.status === 'uploading'),
+    readyIds: images.filter((i) => i.status === 'ready' && i.id).map((i) => i.id!),
+  };
+}
+
+export function ImageTray({
+  images,
+  notice,
+  onRemove,
+}: {
+  images: PendingImage[];
+  notice: string | null;
+  onRemove: (localId: string) => void;
+}) {
+  if (images.length === 0 && !notice) return null;
+  return (
+    <div className="mb-2 space-y-1">
+      {images.length > 0 && (
+        <div className="flex flex-wrap gap-2" aria-label="Attached images">
+          {images.map((img) => (
+            <div
+              key={img.localId}
+              title={img.error ?? img.name}
+              className={`relative h-16 w-16 overflow-hidden rounded-lg border ${
+                img.status === 'error' ? 'border-rose-500/60' : 'border-zinc-700'
+              } bg-zinc-900`}
+            >
+              <img src={img.previewUrl} alt={img.name} className="h-full w-full object-cover" />
+              {img.status === 'uploading' && (
+                <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/60">
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => onRemove(img.localId)}
+                aria-label={`Remove ${img.name}`}
+                className="absolute top-0.5 right-0.5 rounded-full bg-zinc-950/80 p-0.5 text-zinc-300 hover:text-rose-300"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {(notice || images.some((i) => i.status === 'error')) && (
+        <p className="text-xs text-rose-400" role="alert">
+          {notice ?? images.find((i) => i.status === 'error')?.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function AttachImageButton({ onFiles, disabled }: { onFiles: (files: File[]) => void; disabled?: boolean }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={ACCEPTED.join(',')}
+        multiple
+        hidden
+        onChange={(e) => {
+          onFiles([...(e.target.files ?? [])]);
+          e.target.value = '';
+        }}
+      />
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => inputRef.current?.click()}
+        aria-label="Attach image"
+        title="Attach image (or paste / drop a screenshot)"
+        className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
+      >
+        <ImagePlus className="h-4 w-4" />
+      </button>
+    </>
+  );
+}
+
+export function MessageImages({ attachments }: { attachments: ChatAttachment[] }) {
+  return (
+    <div className="mb-2 flex flex-wrap gap-2">
+      {attachments.map((a) => (
+        <a
+          key={a.id}
+          href={`/api/attachments/${a.id}`}
+          target="_blank"
+          rel="noreferrer"
+          title={a.filename}
+          className="block h-24 w-24 overflow-hidden rounded-lg border border-emerald-500/20 bg-zinc-900"
+        >
+          <img src={`/api/attachments/${a.id}`} alt={a.filename} className="h-full w-full object-cover" loading="lazy" />
+        </a>
+      ))}
+    </div>
+  );
+}

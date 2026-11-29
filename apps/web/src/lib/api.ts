@@ -1,4 +1,5 @@
 import type {
+  ChatAttachment,
   CapabilitySummary,
   ChatMessageRecord,
   FilterSettings,
@@ -24,6 +25,8 @@ import type {
   UserMemoryInput,
   UserMemoryRecord,
   VideoJobInput,
+  WebSearchSettingsInput,
+  WebSearchSettingsPublic,
 } from '@agentapp/shared';
 
 export type McpServerView = McpServerRecord & { status: McpServerStatus };
@@ -102,16 +105,21 @@ export const api = {
     request<SignalRecord>(`/api/signals/${id}/refresh`, { method: 'POST', body: '{}' }),
   abortSignal: (id: string) =>
     request<{ aborted: boolean }>(`/api/signals/${id}/abort`, { method: 'POST', body: '{}' }),
-  startGeneralChat: (message: string) =>
+  startGeneralChat: (message: string, attachmentIds?: string[]) =>
     request<{ signal: SignalRecord; message: ChatMessageRecord }>('/api/chats', {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, attachmentIds }),
     }),
-  sendFollowUpChat: (id: string, message: string) =>
+  sendFollowUpChat: (id: string, message: string, attachmentIds?: string[]) =>
     request<ChatMessageRecord>(`/api/signals/${id}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, attachmentIds }),
     }),
+  uploadAttachment: (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return request<ChatAttachment>('/api/attachments', { method: 'POST', body: form });
+  },
 
   // LLM Profiles
   listProfiles: () => request<LlmProfilePublic[]>('/api/llm-profiles'),
@@ -204,6 +212,12 @@ export const api = {
     }),
 
   // Media & Video Clipper
+  getWebSearchSettings: () => request<WebSearchSettingsPublic>('/api/web-search/settings'),
+  updateWebSearchSettings: (input: WebSearchSettingsInput) =>
+    request<WebSearchSettingsPublic>('/api/web-search/settings', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
   getMediaSettings: () => request<MediaSettingsPublic>('/api/media/settings'),
   updateMediaSettings: (input: MediaSettings) =>
     request<MediaSettingsPublic>('/api/media/settings', {

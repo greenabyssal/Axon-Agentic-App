@@ -263,6 +263,20 @@ export const BinaryStatusSchema = z.object({
 });
 export type BinaryStatus = z.infer<typeof BinaryStatusSchema>;
 
+export const WebSearchSettingsInputSchema = z.object({
+  /** Empty string removes the saved key; omitted leaves it unchanged. */
+  braveApiKey: z.string().trim().max(200).optional(),
+  tavilyApiKey: z.string().trim().max(200).optional(),
+});
+export type WebSearchSettingsInput = z.infer<typeof WebSearchSettingsInputSchema>;
+
+export const WebSearchSettingsPublicSchema = z.object({
+  activeProvider: z.enum(['brave', 'tavily', 'duckduckgo']),
+  braveKeyMasked: z.string().nullable(),
+  tavilyKeyMasked: z.string().nullable(),
+});
+export type WebSearchSettingsPublic = z.infer<typeof WebSearchSettingsPublicSchema>;
+
 export const MediaSettingsPublicSchema = z.object({
   sttBaseUrl: z.string(),
   sttModel: z.string(),
@@ -340,6 +354,9 @@ export const ToolStepNameSchema = z.enum([
   'terminal_cmd',
   'mcp_tool',
   'video_job',
+  'skill_use',
+  'web_search',
+  'web_fetch',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 
@@ -367,6 +384,18 @@ export type ToolRunRecord = z.infer<typeof ToolRunRecordSchema>;
 export const ChatRoleSchema = z.enum(['user', 'assistant', 'system']);
 export type ChatRole = z.infer<typeof ChatRoleSchema>;
 
+export const ChatAttachmentSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
+
+/** Images per message and per file (also enforced by the server). */
+export const MAX_CHAT_ATTACHMENTS = 4;
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
 export const ChatMessageRecordSchema = z.object({
   id: z.string(),
   signalId: z.string(),
@@ -374,6 +403,8 @@ export const ChatMessageRecordSchema = z.object({
   content: z.string(),
   modelUsed: z.string().nullable(),
   createdAt: z.string(),
+  /** Images the user attached to this message. */
+  attachments: z.array(ChatAttachmentSchema).optional(),
 });
 export type ChatMessageRecord = z.infer<typeof ChatMessageRecordSchema>;
 

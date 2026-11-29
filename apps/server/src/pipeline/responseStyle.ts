@@ -19,6 +19,16 @@ export const GROUNDING_RULES = `GROUNDING (mandatory — no made-up facts about 
 - Never claim that an action ran, a file exists, or an approval card was created unless a tool result in this turn says so.
 - When one of your tools can do what the user asks, call it instead of telling the user to click something or saying you have no access.`;
 
+/**
+ * The model does not know today's date on its own, so anything newer than its training data
+ * (new models, versions, news) looked "wrong" to it and got corrected instead of checked.
+ */
+export function buildDateContext(now: Date): string {
+  const iso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const human = now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  return `CURRENT DATE: ${human} (${iso}, the user's local time). Your training data is older than this, so newer models, products, versions, prices and events exist that you do not know. When the user mentions a name you do not recognize, or asks about anything recent, call web_search before answering. Never tell the user a name or release is wrong just because you have not heard of it.`;
+}
+
 export const VERSATILE_ASSISTANT_ROLE = (name: string) =>
   `You are ${name}, a capable, direct local AI agent that handles anything the user brings: coding, debugging, setup, video editing, crypto research, writing, and planning. You solve the problem; you do not just discuss it.
 Your own name is "${name}" — refer to yourself as "${name}" when asked, and do NOT confuse "${name}" with the human user's name.`;

@@ -10,6 +10,8 @@ export interface VaultPayload {
   geminiAudioKey?: string;
   /** Environment variables (often API tokens) for each MCP server, keyed by server id. */
   mcpEnv?: Record<string, Record<string, string>>;
+  /** API keys for the web_search tool (optional; DuckDuckGo is used without them). */
+  webSearchKeys?: { brave?: string; tavily?: string };
 }
 
 interface EncryptedEnvelope {
@@ -184,12 +186,30 @@ export class SecretVault {
     }
   }
 
+  getWebSearchKeys(): { brave?: string; tavily?: string } {
+    return { ...(this.cache.webSearchKeys ?? {}) };
+  }
+
+  /** undefined leaves a key as is; an empty string removes it. */
+  setWebSearchKeys(next: { brave?: string; tavily?: string }): void {
+    const keys = { ...(this.cache.webSearchKeys ?? {}) };
+    for (const name of ['brave', 'tavily'] as const) {
+      const v = next[name];
+      if (v === undefined) continue;
+      if (v.trim()) keys[name] = v.trim();
+      else delete keys[name];
+    }
+    this.cache.webSearchKeys = keys;
+    this.persist();
+  }
+
   getAllKnownSecrets(): string[] {
     const secrets = Object.values(this.cache.llmKeys);
     if (this.cache.telegramApiHash) secrets.push(this.cache.telegramApiHash);
     if (this.cache.telegramSession) secrets.push(this.cache.telegramSession);
     if (this.cache.sttApiKey) secrets.push(this.cache.sttApiKey);
     if (this.cache.geminiAudioKey) secrets.push(this.cache.geminiAudioKey);
+    for (const k of Object.values(this.cache.webSearchKeys ?? {})) if (k) secrets.push(k);
     for (const env of Object.values(this.cache.mcpEnv ?? {})) {
       // Short values (ports, flags like "1") are not secrets and would over-redact output.
       for (const v of Object.values(env)) if (v.length >= 8) secrets.push(v);

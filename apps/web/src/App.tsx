@@ -401,9 +401,9 @@ export function App() {
     }
   };
 
-  const handleStartGeneralChat = async (message: string) => {
+  const handleStartGeneralChat = async (message: string, attachmentIds?: string[]) => {
     setActionError(null);
-    const res = await api.startGeneralChat(message);
+    const res = await api.startGeneralChat(message, attachmentIds);
     setSignals((prev) => [res.signal, ...prev.filter((s) => s.id !== res.signal.id)]);
     setSelectedId(res.signal.id);
     void api.listMemories().then(setMemories).catch(() => {});
@@ -419,8 +419,8 @@ export function App() {
     setMemories((prev) => prev.filter((m) => m.id !== id));
   };
 
-  const handleSendChat = async (signalId: string, message: string) => {
-    await api.sendFollowUpChat(signalId, message);
+  const handleSendChat = async (signalId: string, message: string, attachmentIds?: string[]) => {
+    await api.sendFollowUpChat(signalId, message, attachmentIds);
     if (/^\/compact\b/i.test(message.trim())) {
       const detail = await api.getSignalDetail(signalId);
       setChatMessages(detail.chatMessages);
@@ -551,6 +551,7 @@ export function App() {
                   : []
               }
               onOpenSignal={(id) => setSelectedId(id)}
+              skills={skills}
             />
           </div>
 

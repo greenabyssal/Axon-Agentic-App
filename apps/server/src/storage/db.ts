@@ -7,6 +7,7 @@ import {
   FilterSettingsSchema,
   MediaSettingsSchema,
   type AgentType,
+  type ChatAttachment,
   type ChatMessageRecord,
   type ChatRole,
   type DexscreenerSnapshot,
@@ -157,6 +158,17 @@ export class AppDatabase {
         created_at TEXT NOT NULL,
         UNIQUE(signal_id, step_name)
       );
+
+      CREATE TABLE IF NOT EXISTS chat_attachments (
+        id TEXT PRIMARY KEY,
+        signal_id TEXT,
+        message_id TEXT,
+        filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_attachments_signal ON chat_attachments(signal_id);
 
       CREATE TABLE IF NOT EXISTS chat_messages (
         id TEXT PRIMARY KEY,
@@ -755,6 +767,77 @@ export class AppDatabase {
     }));
   }
 
+  // --- Chat attachments (images) ---
+
+  private rowToAttachment(row: Record<string, unknown>): ChatAttachment {
+    return {
+      id: String(row.id),
+      filename: String(row.filename),
+      mimeType: row.mime_type as ChatAttachment['mimeType'],
+      sizeBytes: Number(row.size_bytes),
+    };
+  }
+
+  insertAttachment(input: Omit<ChatAttachment, 'id'>): ChatAttachment {
+    const id = crypto.randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO chat_attachments (id, signal_id, message_id, filename, mime_type, size_bytes, created_at)
+         VALUES (?, NULL, NULL, ?, ?, ?, ?)`
+      )
+      .run(id, input.filename, input.mimeType, input.sizeBytes, new Date().toISOString());
+    return { id, ...input };
+  }
+
+  getAttachment(id: string): (ChatAttachment & { signalId: string | null; messageId: string | null }) | null {
+    const row = this.db.prepare('SELECT * FROM chat_attachments WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      ...this.rowToAttachment(row),
+      signalId: row.signal_id === null ? null : String(row.signal_id),
+      messageId: row.message_id === null ? null : String(row.message_id),
+    };
+  }
+
+  /** Links uploaded, not yet used attachments to one message. */
+  claimAttachments(ids: string[], signalId: string, messageId: string): ChatAttachment[] {
+    const stmt = this.db.prepare(
+      'UPDATE chat_attachments SET signal_id = ?, message_id = ? WHERE id = ? AND message_id IS NULL'
+    );
+    for (const id of ids) stmt.run(signalId, messageId, id);
+    return ids.map((id) => this.getAttachment(id)).filter((a): a is NonNullable<typeof a> => Boolean(a));
+  }
+
+  listAttachmentsBySignal(signalId: string): Map<string, ChatAttachment[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM chat_attachments WHERE signal_id = ? ORDER BY created_at ASC')
+      .all(signalId) as Array<Record<string, unknown>>;
+    const byMessage = new Map<string, ChatAttachment[]>();
+    for (const row of rows) {
+      const key = String(row.message_id);
+      byMessage.set(key, [...(byMessage.get(key) ?? []), this.rowToAttachment(row)]);
+    }
+    return byMessage;
+  }
+
+  /** Removes the rows and returns what was removed so the caller can delete the files. */
+  deleteAttachmentsBySignal(signalId: string): ChatAttachment[] {
+    const removed = [...this.listAttachmentsBySignal(signalId).values()].flat();
+    this.db.prepare('DELETE FROM chat_attachments WHERE signal_id = ?').run(signalId);
+    return removed;
+  }
+
+  /** Uploads that were never sent with a message, older than the cutoff. */
+  deleteUnclaimedAttachments(olderThanIso: string): ChatAttachment[] {
+    const rows = this.db
+      .prepare('SELECT * FROM chat_attachments WHERE message_id IS NULL AND created_at < ?')
+      .all(olderThanIso) as Array<Record<string, unknown>>;
+    this.db.prepare('DELETE FROM chat_attachments WHERE message_id IS NULL AND created_at < ?').run(olderThanIso);
+    return rows.map((r) => this.rowToAttachment(r));
+  }
+
   // --- Chat Messages ---
 
   createChatMessage(input: {
@@ -805,7 +888,9 @@ export class AppDatabase {
     const rows = this.db
       .prepare('SELECT * FROM chat_messages WHERE signal_id = ? ORDER BY created_at ASC')
       .all(signalId) as Array<Record<string, unknown>>;
+    const attachments = this.listAttachmentsBySignal(signalId);
     return rows.map((row) => ({
+      ...(attachments.has(String(row.id)) ? { attachments: attachments.get(String(row.id)) } : {}),
       id: String(row.id),
       signalId: String(row.signal_id),
       role: row.role as ChatRole,
