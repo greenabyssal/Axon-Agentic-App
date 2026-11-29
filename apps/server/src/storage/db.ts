@@ -32,6 +32,7 @@ import {
   type ToolStepName,
   type ToolStepStatus,
   type VideoJobSnapshot,
+  type LlmToolMode,
 } from '@agentapp/shared';
 
 export interface LlmProfileRow {
@@ -43,6 +44,7 @@ export interface LlmProfileRow {
   systemPrompt: string;
   temperature: number;
   maxTokens: number;
+  toolMode: LlmToolMode;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -222,6 +224,15 @@ export class AppDatabase {
       this.db.exec(`ALTER TABLE signals ADD COLUMN video_job_json TEXT`);
     }
 
+    const profileCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(llm_profiles)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+    );
+    if (!profileCols.has('tool_mode')) {
+      this.db.exec(`ALTER TABLE llm_profiles ADD COLUMN tool_mode TEXT NOT NULL DEFAULT 'auto'`);
+    }
+
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -252,7 +263,7 @@ export class AppDatabase {
   listProfiles(): LlmProfileRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at
+        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, tool_mode, is_active, created_at, updated_at
          FROM llm_profiles ORDER BY created_at ASC`
       )
       .all() as Array<Record<string, unknown>>;
@@ -262,7 +273,7 @@ export class AppDatabase {
   getProfile(id: string): LlmProfileRow | null {
     const row = this.db
       .prepare(
-        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at
+        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, tool_mode, is_active, created_at, updated_at
          FROM llm_profiles WHERE id = ?`
       )
       .get(id) as Record<string, unknown> | undefined;
@@ -272,7 +283,7 @@ export class AppDatabase {
   getActiveProfile(): LlmProfileRow | null {
     const row = this.db
       .prepare(
-        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at
+        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, tool_mode, is_active, created_at, updated_at
          FROM llm_profiles WHERE is_active = 1 LIMIT 1`
       )
       .get() as Record<string, unknown> | undefined;
@@ -287,6 +298,7 @@ export class AppDatabase {
     systemPrompt: string;
     temperature: number;
     maxTokens: number;
+    toolMode?: LlmToolMode;
     isActive: boolean;
   }): LlmProfileRow {
     const id = crypto.randomUUID();
@@ -296,8 +308,8 @@ export class AppDatabase {
     }
     this.db
       .prepare(
-        `INSERT INTO llm_profiles (id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO llm_profiles (id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, tool_mode, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -308,6 +320,7 @@ export class AppDatabase {
         input.systemPrompt,
         input.temperature,
         input.maxTokens,
+        input.toolMode ?? 'auto',
         input.isActive ? 1 : 0,
         now,
         now
@@ -325,6 +338,7 @@ export class AppDatabase {
       systemPrompt: string;
       temperature: number;
       maxTokens: number;
+      toolMode?: LlmToolMode;
       isActive: boolean;
     }
   ): LlmProfileRow | null {
@@ -337,7 +351,7 @@ export class AppDatabase {
     this.db
       .prepare(
         `UPDATE llm_profiles
-         SET name = ?, provider_type = ?, base_url = ?, model = ?, system_prompt = ?, temperature = ?, max_tokens = ?, is_active = ?, updated_at = ?
+         SET name = ?, provider_type = ?, base_url = ?, model = ?, system_prompt = ?, temperature = ?, max_tokens = ?, tool_mode = ?, is_active = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -348,6 +362,7 @@ export class AppDatabase {
         input.systemPrompt,
         input.temperature,
         input.maxTokens,
+        input.toolMode ?? existing.toolMode,
         input.isActive ? 1 : 0,
         now,
         id
@@ -365,6 +380,13 @@ export class AppDatabase {
     return this.getProfile(id);
   }
 
+  /** Remember that this provider rejects native tool calling, so later turns go straight to text mode. */
+  setProfileToolMode(id: string, toolMode: LlmToolMode): void {
+    this.db
+      .prepare('UPDATE llm_profiles SET tool_mode = ?, updated_at = ? WHERE id = ?')
+      .run(toolMode, new Date().toISOString(), id);
+  }
+
   deleteProfile(id: string): boolean {
     const res = this.db.prepare('DELETE FROM llm_profiles WHERE id = ?').run(id);
     return Number(res.changes) > 0;
@@ -380,6 +402,9 @@ export class AppDatabase {
       systemPrompt: String(r.system_prompt),
       temperature: Number(r.temperature),
       maxTokens: Number(r.max_tokens),
+      toolMode: (['auto', 'native', 'text'].includes(String(r.tool_mode))
+        ? String(r.tool_mode)
+        : 'auto') as LlmToolMode,
       isActive: Number(r.is_active) === 1,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),

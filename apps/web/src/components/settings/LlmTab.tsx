@@ -4,6 +4,7 @@ import {
   DEFAULT_ANALYSIS_SYSTEM_PROMPT,
   type LlmProfilePublic,
   type LlmProviderType,
+  type LlmToolMode,
 } from '@agentapp/shared';
 import { api } from '../../lib/api';
 
@@ -66,6 +67,7 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
   const [systemPrompt, setSystemPrompt] = useState(DEFAULT_ANALYSIS_SYSTEM_PROMPT);
   const [temperature, setTemperature] = useState(0.2);
   const [maxTokens, setMaxTokens] = useState(1500);
+  const [toolMode, setToolMode] = useState<LlmToolMode>('auto');
   const [isActive, setIsActive] = useState(true);
 
   const [saving, setSaving] = useState(false);
@@ -84,6 +86,7 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
     setSystemPrompt(DEFAULT_ANALYSIS_SYSTEM_PROMPT);
     setTemperature(0.2);
     setMaxTokens(1500);
+    setToolMode('auto');
     setIsActive(profiles.length === 0);
     setError(null);
   };
@@ -98,6 +101,7 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
     setSystemPrompt(p.systemPrompt);
     setTemperature(p.temperature);
     setMaxTokens(p.maxTokens);
+    setToolMode(p.toolMode ?? 'auto');
     setIsActive(p.isActive);
     setError(null);
   };
@@ -116,6 +120,7 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
         systemPrompt,
         temperature: Number(temperature),
         maxTokens: Number(maxTokens),
+        toolMode,
         isActive,
       };
       if (editingId) {
@@ -397,6 +402,19 @@ export function LlmTab({ profiles, onChanged }: LlmTabProps) {
             />
           </label>
         </div>
+
+        <label className="block text-xs">
+          <span className="mb-1 block text-zinc-400">Tool Calling</span>
+          <select
+            value={toolMode}
+            onChange={(e) => setToolMode(e.target.value as LlmToolMode)}
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-zinc-100"
+          >
+            <option value="auto">Auto (native, falls back to text if the provider rejects tools)</option>
+            <option value="native">Native function calling</option>
+            <option value="text">Text JSON (for models/routers without tool support)</option>
+          </select>
+        </label>
 
         <label className="block text-xs">
           <span className="mb-1 block text-zinc-400">System Prompt</span>
