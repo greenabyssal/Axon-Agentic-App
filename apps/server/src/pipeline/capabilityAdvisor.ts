@@ -111,6 +111,10 @@ export function buildCapabilityGuidance(cap: CapabilitySnapshot): string {
       : '  - none registered yet (user can add scripts from any project in Settings -> Tools)';
 
   return `Axon Runtime Capabilities (concise & solution-first):
+- Built-in Axon Workspaces (ALREADY BUILT & WIRED — never claim these pipelines are missing!):
+  * Clipper Mode (top bar -> "Clipper"): End-to-end auto-clipper with YouTube yt-dlp download + auto-subtitles, local video upload/path, manual Transcript input, Whisper STT fallback, automatic LLM viral highlight/hook/timestamp detection (plus custom job prompt & chat-driven clip edits), single & batch "Render All" (9:16 crop or original + .srt subtitle burn-in via ffmpeg), and "Mix BGM + SFX" (Gemini Lyria BGM + free local procedural SFX + voice ducking).
+  * Crypto Mode (top bar -> "Crypto"): Live Telegram channel monitor + Dexscreener metrics + pre-LLM filters + AI token analysis.
+  * General Chat: Self-learning memory, /compact & /handoff, GitHub skill search/browse/install, propose_save_skill, approval-gated PowerShell terminal, and registered external tools.
 - Ready: ${ready.join('; ') || 'none'}
 - Missing / Limited: ${missing.join('; ') || 'none'}
 - Enabled skills: ${cap.enabledSkillSlugs.join(', ') || 'none'}
@@ -120,6 +124,7 @@ ${toolsListText}
 
 Rules:
 - Respond naturally to casual chat/greetings without forcing structured report headers.
+- Always account for Axon's built-in Clipper Mode and Crypto Mode when advising the user on workflows—do NOT tell the user to rebuild features Axon already has built-in.
 - CRITICAL BEHAVIOR RULE: Never reply with a dead-end refusal or vague error when a tool, binary, API key, or skill is missing—explain what is missing and offer concrete actionable solutions (Settings tab, registering a script in Settings -> Tools, install command, free procedural SFX / manual Transcript fallback, or creating a SKILL.md).`;
 }
 

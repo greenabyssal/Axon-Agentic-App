@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import {
   AlertCircle,
   ArrowRightCircle,
@@ -675,9 +676,36 @@ export function AgentStream({
                   ) : (
                     <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
                       <Markdown
+                        remarkPlugins={[remarkGfm]}
                         components={{
                           pre({ children }) {
                             return <>{children}</>;
+                          },
+                          table({ children }) {
+                            return (
+                              <div className="my-2.5 overflow-x-auto rounded-lg border border-zinc-800">
+                                <table className="w-full border-collapse text-left text-xs">
+                                  {children}
+                                </table>
+                              </div>
+                            );
+                          },
+                          thead({ children }) {
+                            return <thead className="bg-zinc-950/90 text-zinc-200">{children}</thead>;
+                          },
+                          th({ children }) {
+                            return (
+                              <th className="border-b border-zinc-800 px-3 py-2 font-semibold text-zinc-100">
+                                {children}
+                              </th>
+                            );
+                          },
+                          td({ children }) {
+                            return (
+                              <td className="border-b border-zinc-800/70 px-3 py-2 align-top text-zinc-300">
+                                {children}
+                              </td>
+                            );
                           },
                           code({ className, children }) {
                             const text = String(children).replace(/\n$/, '');
