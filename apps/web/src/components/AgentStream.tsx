@@ -81,6 +81,7 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   skill_use: 'Load Skill',
   web_search: 'Search the Web',
   web_fetch: 'Read Web Page',
+  audio_generate: 'Generate Audio',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -94,6 +95,46 @@ function summarizeJson(raw: string | null): Array<[string, string]> {
   } catch {
     return [['details', raw]];
   }
+}
+
+const CHAT_AUDIO_FILE_RE = /^(?:bgm|sfx)-[a-z0-9-]{1,80}\.(?:mp3|wav)$/;
+
+/** Players + downloads for every file generate_bgm / generate_sfx made in this chat. */
+function GeneratedAudio({ run }: { run: ToolRunRecord }) {
+  if (run.stepName !== 'audio_generate' || !run.outputJson) return null;
+  let files: Array<{ kind: string; fileName: string }> = [];
+  try {
+    const out = JSON.parse(run.outputJson) as { files?: unknown; fileName?: unknown; kind?: unknown };
+    const list = Array.isArray(out.files) ? out.files : [out];
+    files = list
+      .map((f) => f as { kind?: unknown; fileName?: unknown })
+      .filter((f) => typeof f.fileName === 'string' && CHAT_AUDIO_FILE_RE.test(f.fileName))
+      .map((f) => ({ kind: f.kind === 'sfx' ? 'sfx' : 'bgm', fileName: f.fileName as string }));
+  } catch {
+    return null;
+  }
+  if (files.length === 0) return null;
+  return (
+    <div className="space-y-1.5 border-t border-zinc-800 px-3 py-2">
+      {files.map((f) => {
+        const src = `/api/chat-audio/${encodeURIComponent(run.signalId)}/${encodeURIComponent(f.fileName)}`;
+        return (
+          <div key={f.fileName} className="flex flex-wrap items-center gap-2">
+            <audio controls preload="metadata" src={src} className="h-9 min-w-0 flex-1" />
+            <a
+              href={`${src}?download=1`}
+              download={f.fileName}
+              title={f.fileName}
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download {f.kind === 'sfx' ? 'SFX' : 'BGM'}
+            </a>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function ToolCard({ run }: { run: ToolRunRecord }) {
@@ -133,6 +174,8 @@ function ToolCard({ run }: { run: ToolRunRecord }) {
           {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </div>
       </button>
+
+      <GeneratedAudio run={run} />
 
       {open && (
         <div className="space-y-2 border-t border-zinc-800 px-3 py-2 text-[11px] text-zinc-300">
