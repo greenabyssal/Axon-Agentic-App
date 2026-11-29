@@ -470,7 +470,7 @@ export const CapabilitySummarySchema = z.object({
 });
 export type CapabilitySummary = z.infer<typeof CapabilitySummarySchema>;
 
-export const MemoryCategorySchema = z.enum(['persona', 'preference', 'workflow', 'fact']);
+export const MemoryCategorySchema = z.enum(['persona', 'preference', 'workflow', 'lesson', 'fact']);
 export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
 
 export const UserMemoryInputSchema = z.object({
@@ -487,7 +487,7 @@ export const UserMemoryRecordSchema = UserMemoryInputSchema.extend({
 });
 export type UserMemoryRecord = z.infer<typeof UserMemoryRecordSchema>;
 
-export const PendingActionTypeSchema = z.enum(['run_command', 'install_skill']);
+export const PendingActionTypeSchema = z.enum(['run_command', 'install_skill', 'save_skill']);
 export type PendingActionType = z.infer<typeof PendingActionTypeSchema>;
 
 export const PendingActionStatusSchema = z.enum([
@@ -504,6 +504,9 @@ export const PendingActionPayloadSchema = z.object({
   workingDir: z.string().optional(),
   skillUrl: z.string().optional(),
   skillSlug: z.string().optional(),
+  skillName: z.string().optional(),
+  skillDescription: z.string().optional(),
+  skillMarkdown: z.string().optional(),
 });
 export type PendingActionPayload = z.infer<typeof PendingActionPayloadSchema>;
 

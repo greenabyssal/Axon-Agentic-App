@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { computeMemoryOverlap } from '../pipeline/memory.js';
 import {
   FilterSettingsSchema,
   MediaSettingsSchema,
@@ -922,16 +923,20 @@ export class AppDatabase {
     const now = new Date().toISOString();
     const existingAll = this.listMemories(200);
 
-    // Replace existing persona naming rule or exact duplicate content
+    // Replace existing persona naming rule, user naming rule, exact duplicate, or near-duplicate (>= 0.65 overlap)
     const isAiNameRule = (txt: string) => /nickname|panggilan|assistant name is/i.test(txt);
+    const isUserNameRule = (txt: string) => /human user prefers to be called/i.test(txt);
     const match =
       input.category === 'persona' && isAiNameRule(cleanContent)
         ? existingAll.find((m) => m.category === 'persona' && isAiNameRule(m.content))
-        : existingAll.find(
-            (m) =>
-              m.category === input.category &&
-              m.content.toLowerCase() === cleanContent.toLowerCase()
-          );
+        : input.category === 'fact' && isUserNameRule(cleanContent)
+          ? existingAll.find((m) => m.category === 'fact' && isUserNameRule(m.content))
+          : existingAll.find(
+              (m) =>
+                m.category === input.category &&
+                (m.content.toLowerCase() === cleanContent.toLowerCase() ||
+                  computeMemoryOverlap(m.content, cleanContent) >= 0.65)
+            );
 
     if (match) {
       this.db

@@ -194,8 +194,13 @@ function ActionApprovalCard({
   const isPending = act.status === 'pending' || act.status === 'approved';
   const [open, setOpen] = useState(isPending);
   const isRunCmd = act.actionType === 'run_command';
+  const isSaveSkill = act.actionType === 'save_skill';
   const isBusy = busyActionId === act.id || act.status === 'approved';
-  const summaryTarget = isRunCmd ? act.payload.command : act.payload.skillUrl;
+  const summaryTarget = isRunCmd
+    ? act.payload.command
+    : isSaveSkill
+      ? act.payload.skillSlug
+      : act.payload.skillUrl;
 
   return (
     <div
@@ -263,9 +268,21 @@ function ActionApprovalCard({
               {`> ${act.payload.command}`}
             </pre>
           )}
-          {!isRunCmd && act.payload.skillUrl && (
+          {!isRunCmd && !isSaveSkill && act.payload.skillUrl && (
             <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
               {act.payload.skillUrl}
+            </div>
+          )}
+          {isSaveSkill && act.payload.skillMarkdown && (
+            <div className="mb-2.5 space-y-1.5">
+              {act.payload.skillSlug && (
+                <div className="font-mono text-[11px] text-emerald-300">
+                  skills/{act.payload.skillSlug}/SKILL.md
+                </div>
+              )}
+              <pre className="max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
+                {act.payload.skillMarkdown}
+              </pre>
             </div>
           )}
 
@@ -283,16 +300,22 @@ function ActionApprovalCard({
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : isRunCmd ? (
                   <Play className="h-3.5 w-3.5 fill-current" />
+                ) : isSaveSkill ? (
+                  <Sparkles className="h-3.5 w-3.5" />
                 ) : (
                   <Download className="h-3.5 w-3.5" />
                 )}
                 {isBusy
                   ? isRunCmd
                     ? 'Running…'
-                    : 'Installing…'
+                    : isSaveSkill
+                      ? 'Saving…'
+                      : 'Installing…'
                   : isRunCmd
                     ? 'Approve & Run'
-                    : 'Approve & Install'}
+                    : isSaveSkill
+                      ? 'Approve & Save Skill'
+                      : 'Approve & Install'}
               </button>
               <button
                 type="button"

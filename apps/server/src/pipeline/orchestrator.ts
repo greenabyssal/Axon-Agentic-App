@@ -36,6 +36,7 @@ import {
   extractDirectMemoryFromUserMessage,
   formatMemoriesForPrompt,
   resolveAiAssistantName,
+  selectRelevantMemories,
 } from './memory.js';
 
 export function sanitizeLeakedToolCallText(text: string): {
@@ -730,6 +731,7 @@ export class AnalysisOrchestrator {
 - search_github_skills: Search GitHub repositories for agent SKILL.md packs or useful CLI tools by keyword (read-only). Format: {"toolCall":{"name":"search_github_skills","query":"video editing ffmpeg"}}
 - browse_github_skills: Inspect SKILL.md files inside a specific GitHub repo/folder URL (read-only). Format: {"toolCall":{"name":"browse_github_skills","url":"https://github.com/owner/repo"}}
 - propose_install_skill: Propose installing a specific SKILL.md HTTPS raw URL with user approval button. Format: {"toolCall":{"name":"propose_install_skill","url":"https://raw.githubusercontent.com/...","slug":"skill-slug","reason":"why it fits"}}
+- propose_save_skill: Promote a proven workflow, recipe, or lesson into a permanent local SKILL.md with user approval button. Format: {"toolCall":{"name":"propose_save_skill","slug":"my-skill-slug","skillName":"Readable Skill Name","description":"When to trigger this skill","body":"## Steps\\n1. ...","reason":"Why saving this as a permanent skill helps"}}
 - propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}`
         : '';
 
@@ -749,12 +751,18 @@ After output returns, summarize cleanly for the user.`
       /VERDICT\s*:\s*BULLISH/i.test(profile.systemPrompt) ||
       /Always start your very first line/i.test(profile.systemPrompt);
 
-    const memories = this.db.listMemories(15);
-    const aiName = resolveAiAssistantName(memories);
-    const memBlock = formatMemoriesForPrompt(memories);
+    const allMemories = this.db.listMemories(60);
+    const aiName = resolveAiAssistantName(allMemories);
+    const relevantMemories = selectRelevantMemories({
+      memories: allMemories,
+      queryText: userMessage,
+      agentType: signal.agentType,
+      limit: 12,
+    });
+    const memBlock = formatMemoriesForPrompt(relevantMemories);
     const memoryLearnRule =
       signal.agentType === 'chat'
-        ? `\n\nADAPTIVE MEMORY RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. If the user assigns you a new name, tone, or recurring rule across sessions, append [[MEMORY:persona|AI assistant name is <Name>]] or [[MEMORY:preference|<concise rule>]] at the very end.`
+        ? `\n\nADAPTIVE SELF-LEARNING RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. When the user gives you a correction, praises a specific style/result, teaches a recurring rule, or confirms a winning workflow, append [[MEMORY:lesson|<concise actionable takeaway>]], [[MEMORY:workflow|<reusable workflow rule>]], [[MEMORY:preference|<preference>]], or [[MEMORY:persona|AI assistant name is <Name>]] at the very end. If a reusable multi-step playbook emerges and the user wants to keep it permanently, call propose_save_skill to create/update a SKILL.md.`
         : '';
 
     const chatPersonaPrompt = looksLikeCryptoTemplate
@@ -980,6 +988,59 @@ Reply conversationally in the user's language: greet casually on simple greeting
                 cap ?? undefined
               );
               observation = `Could not create skill install proposal:\n${errMsg}`;
+            }
+          } else if (toolCall.name === 'propose_save_skill') {
+            const rawSlug = (toolCall.params.slug || toolCall.params.skillName || toolCall.args[0] || '')
+              .toLowerCase()
+              .replace(/[^a-z0-9-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 64);
+            const skillName = (toolCall.params.skillName || rawSlug || 'Custom Skill').trim();
+            const description = (
+              toolCall.params.description ||
+              toolCall.params.reason ||
+              'Self-learned workflow skill saved from Axon chat'
+            ).trim();
+            const rawBodyOrMd = (
+              toolCall.params.markdown ||
+              toolCall.params.body ||
+              toolCall.args[1] ||
+              ''
+            ).trim();
+            const reason = (toolCall.params.reason || `Save "${skillName}" as a permanent SKILL.md`).trim();
+
+            if (!rawSlug || !rawBodyOrMd) {
+              observation =
+                'Cannot propose saving skill: provide a valid lowercase slug (e.g. "clip-subtitle-polish") and markdown/body content.';
+            } else {
+              const safeYamlName = skillName.replace(/[\r\n"]+/g, ' ').trim();
+              const safeYamlDesc = description.replace(/[\r\n"]+/g, ' ').trim();
+              const skillMarkdown = rawBodyOrMd.startsWith('---')
+                ? rawBodyOrMd
+                : `---\nname: "${safeYamlName}"\ndescription: "${safeYamlDesc}"\n---\n\n${rawBodyOrMd}\n`;
+
+              const action = this.db.createPendingAction({
+                signalId,
+                actionType: 'save_skill',
+                title: `Save Skill: ${skillName}`,
+                description: reason,
+                payload: {
+                  skillSlug: rawSlug,
+                  skillName,
+                  skillDescription: description,
+                  skillMarkdown,
+                },
+              });
+              this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
+              this.recordToolStep({
+                signalId,
+                stepName: 'github_skills',
+                status: 'success',
+                inputObj: { action: 'propose_save_skill', slug: rawSlug },
+                outputObj: { actionId: action.id, status: 'pending_approval' },
+                durationMs: Date.now() - startedAt,
+              });
+              observation = `Created an interactive Approval Card ("${action.title}") to save permanent skill \`${rawSlug}\`. Tell the user to review the SKILL.md preview and click "Approve & Save Skill" on the card below.`;
             }
           } else if (toolCall.name === 'propose_run_command') {
             const command = toolCall.params.command || toolCall.args[0] || '';
@@ -1219,6 +1280,34 @@ Reply conversationally in the user's language: greet casually on simple greeting
           status: 'success',
           inputObj: { url },
           outputObj: { slug: imported.slug, name: imported.name },
+          durationMs: Date.now() - started,
+        });
+      } else if (existing.actionType === 'save_skill') {
+        const slug = existing.payload.skillSlug ?? '';
+        const rawMarkdown = existing.payload.skillMarkdown ?? '';
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'github_skills',
+          status: 'running',
+          inputObj: { action: 'save_skill', slug },
+        });
+        const saved = this.skillsManager.saveSkill({
+          slug,
+          rawMarkdown,
+          source: 'ai_drafted',
+          enabled: true,
+        });
+        const resultText = `Saved permanent skill "${saved.name}" (${saved.slug}) and enabled it.`;
+        current = this.db.updatePendingAction(actionId, {
+          status: 'executed',
+          resultText,
+        })!;
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'github_skills',
+          status: 'success',
+          inputObj: { action: 'save_skill', slug },
+          outputObj: { slug: saved.slug, name: saved.name },
           durationMs: Date.now() - started,
         });
       } else {

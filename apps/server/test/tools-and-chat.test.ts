@@ -15,8 +15,10 @@ import {
   sanitizeLeakedToolCallText,
 } from '../src/pipeline/orchestrator.js';
 import {
+  computeMemoryOverlap,
   extractAndStripMemoryTags,
   extractDirectMemoryFromUserMessage,
+  selectRelevantMemories,
 } from '../src/pipeline/memory.js';
 import {
   parseGithubSkillsTarget,
@@ -488,4 +490,143 @@ test('parseToolCallDetails and sanitizeLeakedToolCallText handle MiniMax/XML too
   const normal = sanitizeLeakedToolCallText('Halo, ini saran tool buat video clip.');
   assert.equal(normal.hadTruncatedToolCall, false);
   assert.equal(normal.cleaned, 'Halo, ini saran tool buat video clip.');
+});
+
+test('self-learning memory extracts lessons, deduplicates near-duplicates, ranks by relevance, and promotes to SKILL.md', async () => {
+  const directLesson = extractDirectMemoryFromUserMessage(
+    'Lain kali jangan terlalu panjang kalau bikin ringkasan clip video'
+  );
+  assert.ok(directLesson);
+  assert.equal(directLesson.category, 'lesson');
+
+  const tagged = extractAndStripMemoryTags(
+    'Siap! [[MEMORY:lesson|Untuk clip podcast YouTube, pakai durasi 35 detik dengan subtitle bold.]]'
+  );
+  assert.equal(tagged.cleanText, 'Siap!');
+  assert.equal(tagged.extracted[0]?.category, 'lesson');
+  assert.ok(computeMemoryOverlap('clip video subtitle bold', 'clip video subtitle bold besar') >= 0.65);
+
+  const dir = makeTempDir();
+  const db = new AppDatabase(path.join(dir, 'test.db'));
+  db.migrate();
+  const vault = new SecretVault(dir);
+  const wsHub = new WsHub();
+  const skillsManager = new SkillsManager({
+    skillsDir: path.join(dir, 'skills'),
+    db,
+    vault,
+  });
+  skillsManager.seedDefaults();
+  const runner = new MediaRunner();
+
+  // Smart dedup in upsertMemory
+  db.upsertMemory({ category: 'persona', content: 'AI assistant name is Nova', source: 'auto' });
+  db.upsertMemory({ category: 'lesson', content: 'clip video podcast subtitle bold tengah', source: 'auto' });
+  db.upsertMemory({ category: 'lesson', content: 'clip video podcast subtitle bold tengah rapi', source: 'auto' });
+  const memsAfterDedup = db.listMemories(20);
+  assert.equal(memsAfterDedup.filter((m) => m.category === 'lesson').length, 1);
+
+  // Relevance ranking keeps persona pinned & boosts matching topic
+  const distinctTopics = [
+    'gardening tomatoes in backyard',
+    'brewing espresso arabica beans',
+    'hiking mountain trails in java',
+    'baking sourdough bread crust',
+    'fixing bicycle chain lubricant',
+    'playing acoustic guitar chords',
+    'reading sci-fi astronomy novels',
+    'learning japanese kanji strokes',
+    'painting watercolor landscapes',
+    'running marathon pacing strategy',
+  ];
+  for (const topic of distinctTopics) {
+    db.upsertMemory({ category: 'fact', content: `User enjoys ${topic}`, source: 'manual' });
+  }
+  const ranked = selectRelevantMemories({
+    memories: db.listMemories(50),
+    queryText: 'bantu rapihin subtitle clip video podcast',
+    agentType: 'video_clip',
+    limit: 5,
+  });
+  assert.equal(ranked.length, 5);
+  assert.ok(ranked.some((m) => m.category === 'persona'));
+  assert.ok(ranked.some((m) => m.category === 'lesson' && m.content.includes('subtitle')));
+
+  // End-to-end propose_save_skill -> Approve & Save Skill
+  let llmCalls = 0;
+  const fakeFetch: typeof fetch = async () => {
+    llmCalls++;
+    const content =
+      llmCalls === 1
+        ? '```json\n{"toolCall":{"name":"propose_save_skill","slug":"podcast-clip-polish","skillName":"Podcast Clip Polish","description":"Apply user preferred 35s podcast clip & bold subtitle rules","body":"## Steps\\n1. Pick 35s hook\\n2. Burn bold centered subtitles","reason":"Promote winning clip recipe to permanent skill"}}\n```'
+        : 'Sudah aku siapkan kartu Approve & Save Skill untuk `podcast-clip-polish`!';
+    const body = `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`;
+    return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  };
+
+  const orchestrator = new AnalysisOrchestrator({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    runner,
+    fetchImpl: fakeFetch,
+  });
+  const app = await buildApp({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    orchestrator,
+    telegramService: {
+      getStatus: () => ({ state: 'disconnected', phoneMasked: null, watchedCount: 0, error: null }),
+    } as never,
+    mediaDir: path.join(dir, 'media'),
+    mediaRunner: runner,
+    webDistDir: path.join(dir, 'no-web'),
+  });
+
+  try {
+    const prof = db.createProfile({
+      name: 'OpenAI',
+      providerType: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      systemPrompt: 'Helpful assistant',
+      temperature: 0.2,
+      maxTokens: 800,
+      isActive: true,
+    });
+    vault.setLlmKey(prof.id, 'sk-test');
+
+    const chatRes = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { message: 'Simpan resep clip podcast tadi jadi skill permanen dong' },
+    });
+    assert.equal(chatRes.statusCode, 201);
+    const signalId = chatRes.json().signal.id as string;
+
+    const detail = await app.inject({ method: 'GET', url: `/api/signals/${signalId}` });
+    const actions = detail.json().pendingActions;
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].actionType, 'save_skill');
+    assert.equal(actions[0].payload.skillSlug, 'podcast-clip-polish');
+
+    assert.equal(skillsManager.listSkills().some((s) => s.slug === 'podcast-clip-polish'), false);
+    const approveRes = await app.inject({
+      method: 'POST',
+      url: `/api/actions/${actions[0].id}/approve`,
+    });
+    assert.equal(approveRes.statusCode, 200);
+    assert.equal(approveRes.json().status, 'executed');
+    const savedSkill = skillsManager.listSkills().find((s) => s.slug === 'podcast-clip-polish');
+    assert.ok(savedSkill);
+    assert.equal(savedSkill.enabled, true);
+    assert.equal(savedSkill.source, 'ai_drafted');
+  } finally {
+    await app.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
