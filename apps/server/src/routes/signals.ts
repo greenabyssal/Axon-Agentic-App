@@ -112,4 +112,18 @@ export async function registerSignalsRoutes(
       return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
     }
   });
+
+  app.delete<{ Params: { id: string } }>('/api/signals/:id', async (req, reply) => {
+    orchestrator.abortSignal(req.params.id);
+    videoOrchestrator?.abortJob(req.params.id);
+    const removed = db.deleteSignal(req.params.id);
+    if (!removed) return reply.code(404).send({ error: 'Session not found' });
+    return { ok: true };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/actions/:id', async (req, reply) => {
+    const removed = db.deletePendingAction(req.params.id);
+    if (!removed) return reply.code(404).send({ error: 'Action not found' });
+    return { ok: true };
+  });
 }

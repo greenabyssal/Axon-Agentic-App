@@ -237,4 +237,8 @@ export const api = {
     request<PendingActionRecord>(`/api/actions/${id}/approve`, { method: 'POST', body: '{}' }),
   rejectAction: (id: string) =>
     request<PendingActionRecord>(`/api/actions/${id}/reject`, { method: 'POST', body: '{}' }),
+  deleteAction: (id: string) =>
+    request<{ ok: boolean }>(`/api/actions/${id}`, { method: 'DELETE' }),
+  deleteSignal: (id: string) =>
+    request<{ ok: boolean }>(`/api/signals/${id}`, { method: 'DELETE' }),
 };

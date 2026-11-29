@@ -401,6 +401,23 @@ test('General Chat supports browse_github_skills, propose_install_skill, and app
     assert.equal(approveCmd.statusCode, 200);
     assert.equal(approveCmd.json().status, 'executed');
     assert.ok(approveCmd.json().resultText.includes('TERMINAL_OK'));
+
+    // 3. Dismiss action card & delete chat session cleanly
+    const delActionRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/actions/${cmdAction.id}`,
+    });
+    assert.equal(delActionRes.statusCode, 200);
+    const detail3 = await app.inject({ method: 'GET', url: `/api/signals/${signalId}` });
+    assert.equal(detail3.json().pendingActions.length, 1);
+
+    const delSessionRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/signals/${signalId}`,
+    });
+    assert.equal(delSessionRes.statusCode, 200);
+    const detail4 = await app.inject({ method: 'GET', url: `/api/signals/${signalId}` });
+    assert.equal(detail4.statusCode, 404);
   } finally {
     await app.close();
     db.close();

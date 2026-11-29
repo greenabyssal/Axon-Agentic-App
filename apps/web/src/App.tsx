@@ -360,6 +360,33 @@ export function App() {
     }
   };
 
+  const handleDismissAction = async (actionId: string) => {
+    setActionError(null);
+    try {
+      await api.deleteAction(actionId);
+      setPendingActions((prev) => prev.filter((a) => a.id !== actionId));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to dismiss action');
+    }
+  };
+
+  const handleDeleteSignal = async (signalId: string) => {
+    setActionError(null);
+    try {
+      await api.deleteSignal(signalId);
+      setSignals((prev) => prev.filter((s) => s.id !== signalId));
+      if (selectedId === signalId) {
+        setSelectedId(null);
+        setToolRuns([]);
+        setChatMessages([]);
+        setPendingActions([]);
+        setStreamingMessageId(null);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to delete session');
+    }
+  };
+
   const handleStartGeneralChat = async (message: string) => {
     setActionError(null);
     const res = await api.startGeneralChat(message);
@@ -450,6 +477,7 @@ export function App() {
                 setFeedDrawerOpen(false);
               }}
               onNewChat={handleNewChat}
+              onDelete={handleDeleteSignal}
             />
           </div>
 
@@ -466,6 +494,8 @@ export function App() {
               onStartGeneralChat={handleStartGeneralChat}
               onApproveAction={handleApproveAction}
               onRejectAction={handleRejectAction}
+              onDismissAction={handleDismissAction}
+              onDeleteSession={handleDeleteSignal}
             />
           </div>
 

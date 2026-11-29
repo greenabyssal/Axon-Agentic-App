@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Coins, Film, Layers, MessageSquare, Plus, Search } from 'lucide-react';
+import { Coins, Film, Layers, MessageSquare, Plus, Search, Trash2 } from 'lucide-react';
 import type { SignalRecord, SignalVerdict } from '@agentapp/shared';
 import { formatDurationSec, formatRelativeTime, formatUsd, shortAddress } from '../lib/format';
 
@@ -8,6 +8,7 @@ interface SignalFeedProps {
   selectedId: string | null;
   onSelect: (id: string) => void;
   onNewChat: () => void;
+  onDelete: (id: string) => Promise<void>;
 }
 
 type FilterChip = 'all' | 'chat' | 'crypto' | 'video_clip' | 'pending' | 'filtered_out';
@@ -19,7 +20,7 @@ const VERDICT_BADGE: Record<SignalVerdict, string> = {
   UNKNOWN: 'bg-zinc-800 text-zinc-400 border-zinc-700',
 };
 
-export function SignalFeed({ signals, selectedId, onSelect, onNewChat }: SignalFeedProps) {
+export function SignalFeed({ signals, selectedId, onSelect, onNewChat, onDelete }: SignalFeedProps) {
   const [query, setQuery] = useState('');
   const [chip, setChip] = useState<FilterChip>('all');
 
@@ -120,11 +121,11 @@ export function SignalFeed({ signals, selectedId, onSelect, onNewChat }: SignalF
               const clipCount = sig.videoJob?.clips.length ?? 0;
 
               return (
-                <li key={sig.id}>
+                <li key={sig.id} className="group relative">
                   <button
                     type="button"
                     onClick={() => onSelect(sig.id)}
-                    className={`w-full rounded-lg border p-2.5 text-left transition ${
+                    className={`w-full rounded-lg border p-2.5 pr-8 text-left transition ${
                       active
                         ? 'border-emerald-500/50 bg-zinc-900/90 shadow-sm'
                         : 'border-zinc-800/80 bg-zinc-900/45 hover:border-zinc-700 hover:bg-zinc-900/80'
@@ -209,6 +210,22 @@ export function SignalFeed({ signals, selectedId, onSelect, onNewChat }: SignalF
                         )}
                       </div>
                     )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onDelete(sig.id);
+                    }}
+                    aria-label="Delete session"
+                    title="Close / delete session"
+                    className={`absolute right-1.5 bottom-2 rounded p-1 text-zinc-500 transition hover:bg-rose-950/70 hover:text-rose-300 ${
+                      active
+                        ? 'opacity-80 hover:opacity-100'
+                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 </li>
               );

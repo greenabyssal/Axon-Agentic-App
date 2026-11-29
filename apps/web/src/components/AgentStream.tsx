@@ -17,6 +17,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -38,6 +39,8 @@ interface AgentStreamProps {
   onStartGeneralChat: (message: string) => Promise<void>;
   onApproveAction: (actionId: string) => Promise<void>;
   onRejectAction: (actionId: string) => Promise<void>;
+  onDismissAction: (actionId: string) => Promise<void>;
+  onDeleteSession: (signalId: string) => Promise<void>;
 }
 
 const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
@@ -169,6 +172,166 @@ function CopyCodeBlock({ code }: { code: string }) {
   );
 }
 
+function ActionApprovalCard({
+  act,
+  busyActionId,
+  sending,
+  isStreaming,
+  onApproveAction,
+  onRejectAction,
+  onDismissAction,
+  onSendResult,
+}: {
+  act: PendingActionRecord;
+  busyActionId: string | null;
+  sending: boolean;
+  isStreaming: boolean;
+  onApproveAction: (actionId: string) => Promise<void>;
+  onRejectAction: (actionId: string) => Promise<void>;
+  onDismissAction: (actionId: string) => Promise<void>;
+  onSendResult: (msg: string) => Promise<void>;
+}) {
+  const isPending = act.status === 'pending' || act.status === 'approved';
+  const [open, setOpen] = useState(isPending);
+  const isRunCmd = act.actionType === 'run_command';
+  const isBusy = busyActionId === act.id || act.status === 'approved';
+  const summaryTarget = isRunCmd ? act.payload.command : act.payload.skillUrl;
+
+  return (
+    <div
+      className={`rounded-xl border text-xs transition ${
+        isPending
+          ? 'border-amber-500/35 bg-zinc-900/90 shadow-lg'
+          : 'border-zinc-800/90 bg-zinc-900/70'
+      }`}
+    >
+      <div className="flex items-center gap-2 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          )}
+          {isRunCmd ? (
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+          ) : (
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          )}
+          <span className="shrink-0 font-semibold text-zinc-100">{act.title}</span>
+          {!open && summaryTarget && (
+            <span className="truncate font-mono text-[11px] text-zinc-400">{summaryTarget}</span>
+          )}
+        </button>
+
+        <span
+          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+            act.status === 'executed'
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : act.status === 'failed'
+                ? 'bg-rose-500/20 text-rose-300'
+                : act.status === 'rejected'
+                  ? 'bg-zinc-800 text-zinc-400'
+                  : 'bg-amber-500/20 text-amber-300'
+          }`}
+        >
+          {act.status}
+        </span>
+
+        {!isPending && (
+          <button
+            type="button"
+            onClick={() => void onDismissAction(act.id)}
+            aria-label={`Dismiss ${act.title}`}
+            title="Close / remove card"
+            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+
+      {open && (
+        <div className="border-t border-zinc-800/80 px-3 pt-2.5 pb-3">
+          <p className="mb-2 text-zinc-400">{act.description}</p>
+
+          {isRunCmd && act.payload.command && (
+            <pre className="mb-2.5 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-[11px] text-emerald-300">
+              {`> ${act.payload.command}`}
+            </pre>
+          )}
+          {!isRunCmd && act.payload.skillUrl && (
+            <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
+              {act.payload.skillUrl}
+            </div>
+          )}
+
+          {isPending ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={async () => {
+                  await onApproveAction(act.id);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {isBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : isRunCmd ? (
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {isBusy
+                  ? isRunCmd
+                    ? 'Running…'
+                    : 'Installing…'
+                  : isRunCmd
+                    ? 'Approve & Run'
+                    : 'Approve & Install'}
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void onRejectAction(act.id)}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50"
+              >
+                <X className="h-3.5 w-3.5" />
+                Reject
+              </button>
+            </div>
+          ) : act.resultText ? (
+            <div className="space-y-2">
+              <pre className="max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
+                {act.resultText}
+              </pre>
+              {(act.status === 'executed' || act.status === 'failed') && (
+                <button
+                  type="button"
+                  disabled={sending || isStreaming}
+                  onClick={() =>
+                    void onSendResult(
+                      `Hasil eksekusi "${act.title}" (${act.status}):\n${act.resultText}\n\nTolong review dan lanjutkan.`
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  <Send className="h-3 w-3" />
+                  Send Result to Chat
+                </button>
+              )}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AgentStream({
   signal,
   toolRuns,
@@ -181,6 +344,8 @@ export function AgentStream({
   onStartGeneralChat,
   onApproveAction,
   onRejectAction,
+  onDismissAction,
+  onDeleteSession,
 }: AgentStreamProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -366,6 +531,16 @@ export function AgentStream({
                 Re-Analyze
               </button>
             ) : null}
+
+            <button
+              type="button"
+              onClick={() => void onDeleteSession(signal.id)}
+              aria-label="Delete session"
+              title="Close / delete this session"
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-400 hover:border-rose-500/40 hover:bg-rose-950/50 hover:text-rose-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
 
@@ -453,117 +628,27 @@ export function AgentStream({
         </section>
 
         {pendingActions.length > 0 && (
-          <section aria-label="Approval actions" className="space-y-2.5">
-            {pendingActions.map((act) => {
-              const isRunCmd = act.actionType === 'run_command';
-              const isBusy = busyActionId === act.id || act.status === 'approved';
-              return (
-                <div
-                  key={act.id}
-                  className="rounded-xl border border-amber-500/35 bg-zinc-900/90 p-3.5 text-xs shadow-lg"
-                >
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-semibold text-zinc-100">
-                      {isRunCmd ? (
-                        <ShieldAlert className="h-4 w-4 text-amber-400" />
-                      ) : (
-                        <Sparkles className="h-4 w-4 text-emerald-400" />
-                      )}
-                      <span>{act.title}</span>
-                    </div>
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                        act.status === 'executed'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : act.status === 'failed'
-                            ? 'bg-rose-500/20 text-rose-300'
-                            : act.status === 'rejected'
-                              ? 'bg-zinc-800 text-zinc-400'
-                              : 'bg-amber-500/20 text-amber-300'
-                      }`}
-                    >
-                      {act.status}
-                    </span>
-                  </div>
-
-                  <p className="mb-2 text-zinc-400">{act.description}</p>
-
-                  {isRunCmd && act.payload.command && (
-                    <pre className="mb-2.5 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-[11px] text-emerald-300">
-                      {`> ${act.payload.command}`}
-                    </pre>
-                  )}
-                  {!isRunCmd && act.payload.skillUrl && (
-                    <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
-                      {act.payload.skillUrl}
-                    </div>
-                  )}
-
-                  {act.status === 'pending' || act.status === 'approved' ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={async () => {
-                          setBusyActionId(act.id);
-                          try {
-                            await onApproveAction(act.id);
-                          } finally {
-                            setBusyActionId(null);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
-                      >
-                        {isBusy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : isRunCmd ? (
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                        ) : (
-                          <Download className="h-3.5 w-3.5" />
-                        )}
-                        {isBusy
-                          ? isRunCmd
-                            ? 'Running…'
-                            : 'Installing…'
-                          : isRunCmd
-                            ? 'Approve & Run'
-                            : 'Approve & Install'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void onRejectAction(act.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        Reject
-                      </button>
-                    </div>
-                  ) : act.resultText ? (
-                    <div className="space-y-2">
-                      <pre className="max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
-                        {act.resultText}
-                      </pre>
-                      {(act.status === 'executed' || act.status === 'failed') && (
-                        <button
-                          type="button"
-                          disabled={sending || isStreaming}
-                          onClick={() =>
-                            void submitChat(
-                              `Hasil eksekusi "${act.title}" (${act.status}):\n${act.resultText}\n\nTolong review dan lanjutkan.`
-                            )
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
-                        >
-                          <Send className="h-3 w-3" />
-                          Send Result to Chat
-                        </button>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
+          <section aria-label="Approval actions" className="space-y-2">
+            {pendingActions.map((act) => (
+              <ActionApprovalCard
+                key={act.id}
+                act={act}
+                busyActionId={busyActionId}
+                sending={sending}
+                isStreaming={isStreaming}
+                onApproveAction={async (id) => {
+                  setBusyActionId(id);
+                  try {
+                    await onApproveAction(id);
+                  } finally {
+                    setBusyActionId(null);
+                  }
+                }}
+                onRejectAction={onRejectAction}
+                onDismissAction={onDismissAction}
+                onSendResult={(msg) => submitChat(msg)}
+              />
+            ))}
           </section>
         )}
 

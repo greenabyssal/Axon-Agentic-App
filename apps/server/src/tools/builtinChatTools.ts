@@ -198,8 +198,10 @@ export async function runApprovedShellCommand(opts: {
   const started = Date.now();
   const isWin = process.platform === 'win32';
   const shellBin = isWin ? 'powershell.exe' : 'sh';
+  // On Windows, refresh Machine/User PATH so newly installed binaries (e.g. winget yt-dlp) resolve immediately
+  const psWrapped = `$env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User'); ${command}`;
   const shellArgs = isWin
-    ? ['-NoProfile', '-NonInteractive', '-Command', command]
+    ? ['-NoProfile', '-NonInteractive', '-Command', psWrapped]
     : ['-c', command];
 
   try {

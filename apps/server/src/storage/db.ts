@@ -967,6 +967,16 @@ export class AppDatabase {
     return res.changes > 0;
   }
 
+  deleteSignal(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM signals WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  deletePendingAction(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM pending_actions WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
   // --- Pending Approval Actions ---
 
   private rowToAction(row: Record<string, unknown>): PendingActionRecord {
