@@ -18,6 +18,8 @@ import { registerSignalsRoutes } from './routes/signals.js';
 import { registerTelegramRoutes } from './routes/telegram.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerToolsRoutes } from './routes/tools.js';
+import { registerMcpRoutes } from './routes/mcp.js';
+import type { McpManager } from './mcp/manager.js';
 import { registerLocalSecurity, type LocalSecurityOptions } from './security.js';
 
 export interface AppDependencies {
@@ -32,6 +34,7 @@ export interface AppDependencies {
   mediaDir?: string;
   webDistDir?: string;
   fetchImpl?: typeof fetch;
+  mcpManager?: McpManager;
   /**
    * Host/Origin/session-token guard. Pass `false` only in tests that drive the app
    * through `app.inject` and are not exercising the guard itself.
@@ -84,6 +87,14 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     mediaRunner: deps.mediaRunner,
     telegramService: deps.telegramService,
   });
+
+  if (deps.mcpManager) {
+    const manager = deps.mcpManager;
+    await registerMcpRoutes(app, { db: deps.db, vault: deps.vault, manager });
+    app.addHook('onClose', async () => {
+      await manager.closeAll();
+    });
+  }
 
   if (deps.videoOrchestrator && deps.mediaRunner && deps.mediaDir) {
     await registerMediaRoutes(app, {

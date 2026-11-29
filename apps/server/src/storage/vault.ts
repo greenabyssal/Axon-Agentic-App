@@ -8,6 +8,8 @@ export interface VaultPayload {
   telegramSession?: string;
   sttApiKey?: string;
   geminiAudioKey?: string;
+  /** Environment variables (often API tokens) for each MCP server, keyed by server id. */
+  mcpEnv?: Record<string, Record<string, string>>;
 }
 
 interface EncryptedEnvelope {
@@ -161,12 +163,37 @@ export class SecretVault {
     this.persist();
   }
 
+  getMcpEnv(serverId: string): Record<string, string> {
+    return { ...(this.cache.mcpEnv?.[serverId] ?? {}) };
+  }
+
+  setMcpEnv(serverId: string, env: Record<string, string>): void {
+    this.cache.mcpEnv = this.cache.mcpEnv ?? {};
+    if (Object.keys(env).length === 0) {
+      delete this.cache.mcpEnv[serverId];
+    } else {
+      this.cache.mcpEnv[serverId] = { ...env };
+    }
+    this.persist();
+  }
+
+  deleteMcpEnv(serverId: string): void {
+    if (this.cache.mcpEnv?.[serverId]) {
+      delete this.cache.mcpEnv[serverId];
+      this.persist();
+    }
+  }
+
   getAllKnownSecrets(): string[] {
     const secrets = Object.values(this.cache.llmKeys);
     if (this.cache.telegramApiHash) secrets.push(this.cache.telegramApiHash);
     if (this.cache.telegramSession) secrets.push(this.cache.telegramSession);
     if (this.cache.sttApiKey) secrets.push(this.cache.sttApiKey);
     if (this.cache.geminiAudioKey) secrets.push(this.cache.geminiAudioKey);
+    for (const env of Object.values(this.cache.mcpEnv ?? {})) {
+      // Short values (ports, flags like "1") are not secrets and would over-redact output.
+      for (const v of Object.values(env)) if (v.length >= 8) secrets.push(v);
+    }
     return secrets;
   }
 }

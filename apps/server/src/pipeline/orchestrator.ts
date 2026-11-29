@@ -35,6 +35,8 @@ import {
   type ToolOutcome,
 } from '../tools/registry.js';
 import type { ParsedToolCall } from '../llm/toolTypes.js';
+import type { McpManager } from '../mcp/manager.js';
+import { buildMcpToolHandlers, wrapMcpOutput } from '../mcp/tools.js';
 import {
   adviseOnError,
   buildCapabilityGuidance,
@@ -283,6 +285,7 @@ export class AnalysisOrchestrator {
   private readonly skillsManager: SkillsManager;
   private readonly runner?: MediaRunner;
   private readonly fetchImpl?: typeof fetch;
+  private readonly mcpManager?: McpManager;
   private readonly activeAborts = new Map<string, AbortController>();
 
   constructor(deps: {
@@ -292,6 +295,7 @@ export class AnalysisOrchestrator {
     skillsManager: SkillsManager;
     runner?: MediaRunner;
     fetchImpl?: typeof fetch;
+    mcpManager?: McpManager;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
@@ -299,6 +303,7 @@ export class AnalysisOrchestrator {
     this.skillsManager = deps.skillsManager;
     this.runner = deps.runner;
     this.fetchImpl = deps.fetchImpl;
+    this.mcpManager = deps.mcpManager;
   }
 
   private recordToolStep(input: {
@@ -698,7 +703,14 @@ export class AnalysisOrchestrator {
     return { signal: updated, message };
   }
 
-  async sendFollowUpChat(signalId: string, userMessage: string): Promise<ChatMessageRecord> {
+  async sendFollowUpChat(
+    signalId: string,
+    userMessage: string,
+    opts: {
+      /** Continue the conversation with this model-only context instead of a new user message. */
+      internalContext?: string;
+    } = {}
+  ): Promise<ChatMessageRecord> {
     const signal = this.db.getSignal(signalId);
     if (!signal) throw new Error('Signal not found');
     if (this.activeAborts.has(signalId)) {
@@ -711,11 +723,12 @@ export class AnalysisOrchestrator {
     }
 
     const trimmedInput = userMessage.trim();
-    if (/^\/compact\b/i.test(trimmedInput)) {
+    const internal = opts.internalContext !== undefined;
+    if (!internal && /^\/compact\b/i.test(trimmedInput)) {
       const res = await this.compactSession(signalId);
       return res.message;
     }
-    if (/^\/handoff\b/i.test(trimmedInput)) {
+    if (!internal && /^\/handoff\b/i.test(trimmedInput)) {
       const spawnNewChat = /\bnew\b/i.test(trimmedInput);
       const res = await this.handoffSession(signalId, { spawnNewChat });
       return (
@@ -729,18 +742,20 @@ export class AnalysisOrchestrator {
       );
     }
 
-    const userMsg = this.db.createChatMessage({
-      signalId,
-      role: 'user',
-      content: trimmedInput,
-      modelUsed: null,
-    });
-    this.wsHub.broadcast({ type: 'chat:start', payload: { message: userMsg } });
+    if (!internal) {
+      const userMsg = this.db.createChatMessage({
+        signalId,
+        role: 'user',
+        content: trimmedInput,
+        modelUsed: null,
+      });
+      this.wsHub.broadcast({ type: 'chat:start', payload: { message: userMsg } });
 
-    // Learn explicit nicknames or persistent preferences immediately so this turn already uses them
-    const directMem = extractDirectMemoryFromUserMessage(userMessage);
-    if (directMem) {
-      this.db.upsertMemory(directMem);
+      // Learn explicit nicknames or persistent preferences immediately so this turn already uses them
+      const directMem = extractDirectMemoryFromUserMessage(userMessage);
+      if (directMem) {
+        this.db.upsertMemory(directMem);
+      }
     }
 
     const history = this.db
@@ -775,6 +790,15 @@ export class AnalysisOrchestrator {
         llmMessages.push({ ...msg });
       }
     }
+    if (internal) {
+      // Result of an approved action, shown to the model but not stored as a user bubble.
+      const prev = llmMessages.at(-1);
+      if (prev && prev.role === 'user') {
+        prev.content = `${prev.content}\n\n${opts.internalContext}`;
+      } else {
+        llmMessages.push({ role: 'user', content: opts.internalContext ?? '' });
+      }
+    }
 
     const assistantMsg = this.db.createChatMessage({
       signalId,
@@ -796,6 +820,9 @@ export class AnalysisOrchestrator {
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
       ...enabledTools.map(registeredToolHandler),
+      ...(this.mcpManager
+        ? buildMcpToolHandlers({ db: this.db, manager: this.mcpManager, mode: signal.agentType })
+        : []),
     ];
     const handlerMap = new Map(toolHandlers.map((h) => [h.spec.name, h]));
     const toolRules =
@@ -1174,6 +1201,39 @@ Reply to simple greetings with one short friendly line in the user's language.${
           outputObj: { slug: imported.slug, name: imported.name },
           durationMs: Date.now() - started,
         });
+      } else if (existing.actionType === 'mcp_tool_call') {
+        if (!this.mcpManager) throw new Error('MCP is not available in this Axon build');
+        const serverId = existing.payload.mcpServerId ?? '';
+        const serverName = existing.payload.mcpServerName ?? serverId;
+        const toolName = existing.payload.mcpTool ?? '';
+        const args = existing.payload.mcpArguments ?? {};
+        const inputObj = { server: serverName, tool: toolName, arguments: args };
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'mcp_tool',
+          status: 'running',
+          inputObj,
+        });
+        const res = await this.mcpManager.callTool(serverId, toolName, args);
+        current = this.db.updatePendingAction(actionId, {
+          status: res.isError ? 'failed' : 'executed',
+          resultText: res.text,
+        })!;
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'mcp_tool',
+          status: res.isError ? 'error' : 'success',
+          inputObj,
+          outputObj: { preview: res.text.slice(0, 1000) },
+          errorMessage: res.isError ? res.text.slice(0, 500) : null,
+          durationMs: Date.now() - started,
+        });
+        this.wsHub.broadcast({ type: 'action:updated', payload: { action: current } });
+        this.resumeAfterAction(
+          existing.signalId,
+          `${res.isError ? 'The approved MCP tool call failed.' : 'The user approved the MCP tool call and it ran.'}\n${wrapMcpOutput(serverName, toolName, res.text)}\nUse this result to finish answering the user's last request directly.`
+        );
+        return current;
       } else if (existing.actionType === 'save_memory') {
         const content = (existing.payload.memoryContent ?? '').trim();
         if (!content) throw new Error('Memory content is empty');
@@ -1261,13 +1321,32 @@ Reply to simple greetings with one short friendly line in the user's language.${
       })!;
       this.recordToolStep({
         signalId: existing.signalId,
-        stepName: existing.actionType === 'install_skill' ? 'github_skills' : 'terminal_cmd',
+        stepName:
+          existing.actionType === 'install_skill'
+            ? 'github_skills'
+            : existing.actionType === 'mcp_tool_call'
+              ? 'mcp_tool'
+              : 'terminal_cmd',
         status: 'error',
         errorMessage: advised,
         durationMs: Date.now() - started,
       });
       this.wsHub.broadcast({ type: 'action:updated', payload: { action: current } });
       return current;
+    }
+  }
+
+  /** Lets the assistant answer with an approved action's result, without blocking the approve request. */
+  private resumeAfterAction(signalId: string, internalContext: string): void {
+    if (this.activeAborts.has(signalId)) return; // a turn is already running; the card shows the result
+    void this.sendFollowUpChat(signalId, '', { internalContext }).catch(() => {});
+  }
+
+  /** Resolves once no turn is running for this signal (used by tests and the resume flow). */
+  async waitForIdle(signalId: string, timeoutMs = 10_000): Promise<void> {
+    const started = Date.now();
+    while (this.activeAborts.has(signalId) && Date.now() - started < timeoutMs) {
+      await new Promise((r) => setTimeout(r, 20));
     }
   }
 

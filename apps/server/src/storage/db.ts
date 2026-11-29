@@ -33,6 +33,9 @@ import {
   type ToolStepStatus,
   type VideoJobSnapshot,
   type LlmToolMode,
+  type McpServerInput,
+  type McpServerRecord,
+  type McpToolInfo,
 } from '@agentapp/shared';
 
 export interface LlmProfileRow {
@@ -182,6 +185,22 @@ export class AppDatabase {
         default_args_json TEXT NOT NULL DEFAULT '[]',
         timeout_ms INTEGER NOT NULL DEFAULT 30000,
         enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        command TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        cwd TEXT NOT NULL DEFAULT '',
+        env_keys_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        modes_json TEXT NOT NULL DEFAULT '["chat"]',
+        auto_run_tools_json TEXT NOT NULL DEFAULT '[]',
+        pinned_tools_json TEXT NOT NULL DEFAULT '[]',
+        tools_cache_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -941,6 +960,127 @@ export class AppDatabase {
   deleteTool(id: string): boolean {
     const res = this.db.prepare('DELETE FROM registered_tools WHERE id = ?').run(id);
     return res.changes > 0;
+  }
+
+  // --- MCP servers ---
+
+  listMcpServers(): McpServerRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM mcp_servers ORDER BY created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMcpServer(r));
+  }
+
+  getMcpServer(id: string): McpServerRecord | null {
+    const row = this.db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapMcpServer(row) : null;
+  }
+
+  getMcpServerByName(name: string): McpServerRecord | null {
+    const row = this.db.prepare('SELECT * FROM mcp_servers WHERE name = ?').get(name) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapMcpServer(row) : null;
+  }
+
+  createMcpServer(input: Omit<McpServerInput, 'env'> & { envKeys: string[] }): McpServerRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO mcp_servers (id, name, command, args_json, cwd, env_keys_json, enabled, modes_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.command,
+        JSON.stringify(input.args),
+        input.cwd,
+        JSON.stringify(input.envKeys),
+        input.enabled ? 1 : 0,
+        JSON.stringify(input.modes),
+        now,
+        now
+      );
+    return this.getMcpServer(id)!;
+  }
+
+  updateMcpServer(
+    id: string,
+    patch: Partial<Omit<McpServerInput, 'env'>> & {
+      envKeys?: string[];
+      autoRunTools?: string[];
+      pinnedTools?: string[];
+      toolsCache?: McpToolInfo[];
+    }
+  ): McpServerRecord | null {
+    const existing = this.getMcpServer(id);
+    if (!existing) return null;
+    const next = { ...existing, ...patch };
+    this.db
+      .prepare(
+        `UPDATE mcp_servers SET name = ?, command = ?, args_json = ?, cwd = ?, env_keys_json = ?, enabled = ?,
+           modes_json = ?, auto_run_tools_json = ?, pinned_tools_json = ?, tools_cache_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        next.name,
+        next.command,
+        JSON.stringify(next.args),
+        next.cwd,
+        JSON.stringify(next.envKeys),
+        next.enabled ? 1 : 0,
+        JSON.stringify(next.modes),
+        JSON.stringify(next.autoRunTools),
+        JSON.stringify(next.pinnedTools),
+        JSON.stringify(next.toolsCache),
+        new Date().toISOString(),
+        id
+      );
+    return this.getMcpServer(id);
+  }
+
+  deleteMcpServer(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  private mapMcpServer(r: Record<string, unknown>): McpServerRecord {
+    const arr = (raw: unknown): string[] => {
+      try {
+        const v = JSON.parse(String(raw ?? '[]'));
+        return Array.isArray(v) ? v.map((x) => String(x)) : [];
+      } catch {
+        return [];
+      }
+    };
+    let toolsCache: McpToolInfo[] = [];
+    try {
+      const v = JSON.parse(String(r.tools_cache_json ?? '[]'));
+      toolsCache = Array.isArray(v) ? (v as McpToolInfo[]) : [];
+    } catch {
+      toolsCache = [];
+    }
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      command: String(r.command),
+      args: arr(r.args_json),
+      cwd: String(r.cwd ?? ''),
+      envKeys: arr(r.env_keys_json),
+      enabled: Number(r.enabled) === 1,
+      modes: arr(r.modes_json).filter((m): m is AgentType =>
+        m === 'chat' || m === 'video_clip' || m === 'crypto'
+      ),
+      autoRunTools: arr(r.auto_run_tools_json),
+      pinnedTools: arr(r.pinned_tools_json),
+      toolsCache,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 
   // --- Persistent User Memories ---

@@ -10,6 +10,7 @@ import { TelegramService } from './telegram/service.js';
 import { MediaRunner } from './media/runner.js';
 import { VideoClipOrchestrator } from './media/clipOrchestrator.js';
 import { buildApp } from './app.js';
+import { McpManager } from './mcp/manager.js';
 import { createApiToken, parseAllowedHostnamesEnv } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,12 +39,18 @@ async function main(): Promise<void> {
   skillsManager.seedDefaults();
   const mediaDir = path.join(dataDir, 'media');
   const mediaRunner = new MediaRunner();
+  const mcpManager = new McpManager({
+    db,
+    vault,
+    onStatus: (status) => wsHub.broadcast({ type: 'mcp:status', payload: { status } }),
+  });
   const orchestrator = new AnalysisOrchestrator({
     db,
     vault,
     wsHub,
     skillsManager,
     runner: mediaRunner,
+    mcpManager,
   });
   const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
   const videoOrchestrator = new VideoClipOrchestrator({
@@ -66,6 +73,7 @@ async function main(): Promise<void> {
     mediaRunner,
     mediaDir,
     webDistDir,
+    mcpManager,
     security: {
       apiToken: createApiToken(),
       extraAllowedHostnames: parseAllowedHostnamesEnv(process.env.AXON_ALLOWED_HOSTS),
