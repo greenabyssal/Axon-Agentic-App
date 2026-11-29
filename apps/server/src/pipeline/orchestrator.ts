@@ -28,6 +28,7 @@ import {
   extractAndStripMemoryTags,
   extractDirectMemoryFromUserMessage,
   formatMemoriesForPrompt,
+  resolveAiAssistantName,
 } from './memory.js';
 
 export function parseToolCallFromLlm(text: string): { name: string; args: string[] } | null {
@@ -685,20 +686,23 @@ After the tool output is returned, summarize the result clearly for the user.`
       /VERDICT\s*:\s*BULLISH/i.test(profile.systemPrompt) ||
       /Always start your very first line/i.test(profile.systemPrompt);
 
-    const memBlock = formatMemoriesForPrompt(this.db.listMemories(15));
+    const memories = this.db.listMemories(15);
+    const aiName = resolveAiAssistantName(memories);
+    const memBlock = formatMemoriesForPrompt(memories);
     const memoryLearnRule =
       signal.agentType === 'chat'
-        ? `\n\nADAPTIVE MEMORY RULE: If the user tells you a persistent personal preference, nickname, tone, or recurring rule to remember across sessions, append a hidden tag [[MEMORY:persona|<concise note>]] or [[MEMORY:preference|<concise note>]] at the very end of your reply.`
+        ? `\n\nADAPTIVE MEMORY RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. If the user assigns you a new name, tone, or recurring rule across sessions, append [[MEMORY:persona|AI assistant name is <Name>]] or [[MEMORY:preference|<concise rule>]] at the very end.`
         : '';
 
     const chatPersonaPrompt = looksLikeCryptoTemplate
-      ? `You are a warm, sharp, natural local AI co-builder and brainstorming partner.
+      ? `You are ${aiName}, a warm, sharp, natural local AI co-builder and brainstorming partner.
+Your own name is "${aiName}" — refer to yourself as "${aiName}" when asked, and do NOT confuse "${aiName}" as the human user's name.
 Reply conversationally in the user's language: greet casually on simple greetings (like "Halo! Ada yang bisa kubantu?"), and during brainstorming or discussion, offer creative angles, practical options, and thoughtful follow-up questions.${memBlock}${memoryLearnRule}`
-      : `${profile.systemPrompt}${memBlock}${memoryLearnRule}`;
+      : `Your name as the AI assistant is "${aiName}".\n${profile.systemPrompt}${memBlock}${memoryLearnRule}`;
 
     const videoPersonaPrompt = looksLikeCryptoTemplate
-      ? `You are a sharp short-form video editor and audio planning assistant.${memBlock}`
-      : `${profile.systemPrompt}${memBlock}`;
+      ? `You are ${aiName}, a sharp short-form video editor and audio planning assistant.${memBlock}`
+      : `Your name as the AI assistant is "${aiName}".\n${profile.systemPrompt}${memBlock}`;
 
     const baseSystemPrompt =
       signal.agentType === 'chat'

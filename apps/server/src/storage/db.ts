@@ -906,11 +906,10 @@ export class AppDatabase {
     const existingAll = this.listMemories(200);
 
     // Replace existing persona naming rule or exact duplicate content
+    const isAiNameRule = (txt: string) => /nickname|panggilan|assistant name is/i.test(txt);
     const match =
-      input.category === 'persona' && /nickname|panggilan/i.test(cleanContent)
-        ? existingAll.find(
-            (m) => m.category === 'persona' && /nickname|panggilan/i.test(m.content)
-          )
+      input.category === 'persona' && isAiNameRule(cleanContent)
+        ? existingAll.find((m) => m.category === 'persona' && isAiNameRule(m.content))
         : existingAll.find(
             (m) =>
               m.category === input.category &&

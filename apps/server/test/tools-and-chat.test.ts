@@ -30,6 +30,16 @@ test('parseToolCallFromLlm extracts valid toolCall payloads and ignores normal t
   assert.equal(nickMem?.category, 'persona');
   assert.ok(nickMem?.content.includes('Asta'));
 
+  const kamuMem = extractDirectMemoryFromUserMessage('Oke, sekarang nama panggilan kamu Nova');
+  assert.equal(kamuMem?.category, 'persona');
+  assert.ok(kamuMem?.content.includes('Nova'));
+
+  assert.equal(extractDirectMemoryFromUserMessage('Nama kamu siapa?'), null);
+
+  const userMem = extractDirectMemoryFromUserMessage('Panggil aku Budi');
+  assert.equal(userMem?.category, 'fact');
+  assert.ok(userMem?.content.includes('Budi'));
+
   const tagParsed = extractAndStripMemoryTags(
     'Oke siap! [[MEMORY:preference|Gunakan bahasa santai]]'
   );

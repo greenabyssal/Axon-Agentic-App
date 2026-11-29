@@ -1,26 +1,44 @@
 import type { MemoryCategory, UserMemoryInput, UserMemoryRecord } from '@agentapp/shared';
 
 const VALID_CATEGORIES = new Set<MemoryCategory>(['persona', 'preference', 'workflow', 'fact']);
+const STOP_WORDS = new Set(['siapa', 'apa', 'what', 'who', 'bukan', 'mana', 'gimana', 'kenapa']);
 
 export function extractDirectMemoryFromUserMessage(rawText: string): UserMemoryInput | null {
   const text = rawText.trim();
   if (!text || text.length > 260) return null;
 
-  const idNameMatch =
-    /(?:nama panggilan\s*mu|panggilan\s*mu|panggil dirimu|namamu)\s+(?:sekarang\s+)?(?:jadi\s+|adalah\s+)?["'“”]?([A-Za-z0-9][A-Za-z0-9_-]{1,31})["'“”]?/i.exec(
+  const aiNameMatch =
+    /(?:nama panggilan(?:\s*mu|\s+kamu)|panggilan(?:\s*mu|\s+kamu)|panggil dirimu|panggil kamu|nama(?:\s*mu|\s+kamu))\s+(?:sekarang\s+)?(?:jadi\s+|adalah\s+)?["'“”]?([A-Za-z0-9][A-Za-z0-9_-]{1,31})["'“”]?/i.exec(
       text
     ) ??
-    /(?:your name is|your nickname is|call yourself)\s+(?:now\s+)?["'“”]?([A-Za-z0-9][A-Za-z0-9_-]{1,31})["'“”]?/i.exec(
+    /(?:your name is|your nickname is|call yourself|i(?:'| wi)?ll call you)\s+(?:now\s+)?["'“”]?([A-Za-z0-9][A-Za-z0-9_-]{1,31})["'“”]?/i.exec(
       text
     );
 
-  if (idNameMatch) {
-    const nickname = idNameMatch[1].trim();
-    return {
-      category: 'persona',
-      content: `My nickname is ${nickname} (use "${nickname}" instead of Axon when referring to myself).`,
-      source: 'auto',
-    };
+  if (aiNameMatch) {
+    const nickname = aiNameMatch[1].trim();
+    if (!STOP_WORDS.has(nickname.toLowerCase())) {
+      return {
+        category: 'persona',
+        content: `AI assistant name is ${nickname} (MY own name is "${nickname}", NOT the user's name).`,
+        source: 'auto',
+      };
+    }
+  }
+
+  const userNameMatch =
+    /(?:panggil aku|nama aku|namaku|my name is|call me)\s+(?:sekarang\s+)?["'“”]?([A-Za-z0-9][A-Za-z0-9_-]{1,31})["'“”]?/i.exec(
+      text
+    );
+  if (userNameMatch) {
+    const userName = userNameMatch[1].trim();
+    if (!STOP_WORDS.has(userName.toLowerCase())) {
+      return {
+        category: 'fact',
+        content: `The human user prefers to be called "${userName}".`,
+        source: 'auto',
+      };
+    }
   }
 
   const prefMatch =
@@ -36,6 +54,17 @@ export function extractDirectMemoryFromUserMessage(rawText: string): UserMemoryI
   }
 
   return null;
+}
+
+export function resolveAiAssistantName(memories: UserMemoryRecord[]): string {
+  for (const m of memories) {
+    if (m.category !== 'persona') continue;
+    const match =
+      /AI assistant name is ([A-Za-z0-9_-]{2,32})/i.exec(m.content) ??
+      /My nickname is ([A-Za-z0-9_-]{2,32})/i.exec(m.content);
+    if (match) return match[1];
+  }
+  return 'Axon';
 }
 
 export function extractAndStripMemoryTags(rawText: string): {
