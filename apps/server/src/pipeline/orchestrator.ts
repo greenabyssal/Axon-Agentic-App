@@ -26,6 +26,7 @@ import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import { buildClipperTools } from '../tools/clipperTools.js';
 import { buildVideoJobBridgeTools } from '../tools/videoJobBridge.js';
+import { buildSkillTools, parseSlashSkill, renderSkillForModel } from '../tools/skillTools.js';
 import { buildChatStateBlock, buildClipperStateBlock } from './groundTruth.js';
 import { runApprovedShellCommand } from '../tools/builtinChatTools.js';
 import {
@@ -755,6 +756,35 @@ export class AnalysisOrchestrator {
       }
     }
 
+    const slash = internal ? null : parseSlashSkill(this.skillsManager, trimmedInput);
+    if (slash && slash.kind !== 'skill') {
+      const enabled = this.skillsManager
+        .listSkills()
+        .filter((s) => s.enabled)
+        .map((s) => `\`/${s.slug}\``)
+        .join(', ');
+      const content =
+        slash.kind === 'disabled'
+          ? `Skill \`/${slash.slug}\` sedang nonaktif. Aktifkan di **Settings → Skills**, lalu kirim ulang.`
+          : `Skill \`/${slash.slug}\` tidak ada. Skill aktif: ${enabled || 'belum ada'}.`;
+      const reply = this.db.createChatMessage({ signalId, role: 'assistant', content, modelUsed: null });
+      this.wsHub.broadcast({ type: 'chat:start', payload: { message: reply } });
+      this.wsHub.broadcast({ type: 'chat:done', payload: { signalId, messageId: reply.id, content } });
+      return reply;
+    }
+    let invokedSkillBlock = '';
+    if (slash?.kind === 'skill') {
+      invokedSkillBlock = `\n\n## Skill run by the user: /${slash.skill.slug}\nThe user typed /${slash.skill.slug} to run this skill now. Follow its instructions for this turn${slash.args ? '' : ', applied to the current conversation'}.\n${renderSkillForModel(this.skillsManager, slash.skill)}`;
+      this.recordToolStep({
+        signalId,
+        stepName: 'skill_use',
+        status: 'success',
+        inputObj: { slug: slash.skill.slug, via: 'slash' },
+        outputObj: { name: slash.skill.name },
+        durationMs: 0,
+      });
+    }
+
     const history = this.db
       .listChatMessages(signalId)
       .filter(
@@ -816,6 +846,7 @@ export class AnalysisOrchestrator {
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
+      ...(signal.agentType === 'chat' ? buildSkillTools(this.skillsManager) : []),
       ...(signal.agentType === 'chat' && this.videoOrchestrator
         ? buildVideoJobBridgeTools(this.videoOrchestrator)
         : []),
@@ -899,7 +930,9 @@ Reply to simple greetings with one short friendly line in the user's language.${
       ? `You are ${aiName}, a sharp short-form video editor and audio planning assistant.${languageLockRule}${memBlock}`
       : `Your name as the AI assistant is "${aiName}".${languageLockRule}\n${profile.systemPrompt}${memBlock}`;
 
-    const composeSystemPrompt = (toolCallingProtocol: string): string => {
+    const composeSystemPrompt = (toolCallingProtocol: string): string =>
+      `${composeBasePrompt(toolCallingProtocol)}${invokedSkillBlock}`;
+    const composeBasePrompt = (toolCallingProtocol: string): string => {
       const baseSystemPrompt =
         signal.agentType === 'chat'
           ? `${chatPersonaPrompt}${capGuidance}${stateGuidance}${toolCallingProtocol}`

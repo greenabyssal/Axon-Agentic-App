@@ -340,6 +340,7 @@ export const ToolStepNameSchema = z.enum([
   'terminal_cmd',
   'mcp_tool',
   'video_job',
+  'skill_use',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 

@@ -29,6 +29,7 @@ import type {
   ChatMessageRecord,
   PendingActionRecord,
   SignalRecord,
+  SkillRecord,
   ToolRunRecord,
 } from '@agentapp/shared';
 
@@ -52,6 +53,8 @@ interface AgentStreamProps {
   /** Clipper jobs this chat started via start_video_clip_job. */
   linkedJobs?: SignalRecord[];
   onOpenSignal?: (signalId: string) => void;
+  /** Installed skills, offered as /slug commands in the chat input. */
+  skills?: SkillRecord[];
 }
 
 const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
@@ -72,6 +75,7 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   terminal_cmd: 'Run Approved Terminal Command',
   mcp_tool: 'Call MCP Tool',
   video_job: 'Start Clipper Job',
+  skill_use: 'Load Skill',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -202,6 +206,67 @@ function LinkedJobCard({ job, onOpen }: { job: SignalRecord; onOpen?: (id: strin
         </button>
       )}
     </div>
+  );
+}
+
+interface SlashItem {
+  command: string;
+  description: string;
+}
+
+/** Suggestions while the user is still typing the command word ("/", "/cli", ...). */
+function slashItemsFor(input: string, skills: SkillRecord[], withSessionCommands: boolean): SlashItem[] {
+  const m = /^\/([a-z0-9-]*)$/i.exec(input);
+  if (!m) return [];
+  const q = m[1].toLowerCase();
+  const items: SlashItem[] = [
+    ...(withSessionCommands
+      ? [
+          { command: 'compact', description: 'Summarize this session to free up context' },
+          { command: 'handoff', description: 'Write a handoff summary (add "new" to continue in a new chat)' },
+        ]
+      : []),
+    ...skills.filter((s) => s.enabled).map((s) => ({ command: s.slug, description: s.description })),
+  ];
+  return items
+    .filter((i) => i.command.includes(q))
+    .sort((a, b) => Number(!a.command.startsWith(q)) - Number(!b.command.startsWith(q)))
+    .slice(0, 8);
+}
+
+function SlashMenu({
+  items,
+  activeIndex,
+  onPick,
+}: {
+  items: SlashItem[];
+  activeIndex: number;
+  onPick: (item: SlashItem) => void;
+}) {
+  return (
+    <ul
+      role="listbox"
+      aria-label="Slash commands"
+      className="mb-2 max-h-60 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900/95 py-1 text-xs shadow-xl"
+    >
+      {items.map((item, idx) => (
+        <li key={item.command} role="option" aria-selected={idx === activeIndex}>
+          <button
+            type="button"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              onPick(item);
+            }}
+            className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${
+              idx === activeIndex ? 'bg-emerald-500/15 text-emerald-200' : 'text-zinc-300 hover:bg-zinc-800'
+            }`}
+          >
+            <span className="shrink-0 font-mono text-emerald-300">/{item.command}</span>
+            <span className="truncate text-zinc-500">{item.description}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -453,6 +518,7 @@ export function AgentStream({
   onHandoffSession,
   linkedJobs = [],
   onOpenSignal,
+  skills = [],
 }: AgentStreamProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -475,6 +541,14 @@ export function AgentStream({
   const isChat = signal?.agentType === 'chat';
   const isVideo = signal?.agentType === 'video_clip';
   const isStreaming = Boolean(streamingMessageId) || signal?.status === 'analyzing';
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const slashItems = slashDismissed ? [] : slashItemsFor(chatInput, skills, Boolean(signal));
+  useEffect(() => {
+    setSlashIndex(0);
+    setSlashDismissed(false);
+  }, [chatInput]);
+  const pickSlash = (item: SlashItem) => setChatInput(`/${item.command} `);
 
   const submitChat = async (overrideMsg?: string) => {
     const msg = (overrideMsg ?? chatInput).trim();
@@ -502,6 +576,24 @@ export function AgentStream({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashItems.length > 0) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        setSlashIndex((i) => (i + step + slashItems.length) % slashItems.length);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        pickSlash(slashItems[Math.min(slashIndex, slashItems.length - 1)]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void submitChat();
@@ -553,13 +645,16 @@ export function AgentStream({
               {chatError}
             </p>
           )}
+          {slashItems.length > 0 && (
+            <SlashMenu items={slashItems} activeIndex={slashIndex} onPick={pickSlash} />
+          )}
           <div className="flex items-end gap-2">
             <textarea
               rows={2}
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Ask Axon anything or trigger a registered external tool... (Enter to send)"
+              placeholder="Ask Axon anything, or type / to run a skill... (Enter to send)"
               aria-label="Start new chat input"
               className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
             />
@@ -929,6 +1024,9 @@ export function AgentStream({
             {chatError}
           </p>
         )}
+          {slashItems.length > 0 && (
+            <SlashMenu items={slashItems} activeIndex={slashIndex} onPick={pickSlash} />
+          )}
         <div className="flex items-end gap-2">
           <textarea
             rows={2}
@@ -937,7 +1035,7 @@ export function AgentStream({
             onKeyDown={handleKeyDown}
             placeholder={
               isChat
-                ? 'Continue chatting, or type /compact or /handoff... (Enter to send)'
+                ? 'Continue chatting, or type / for skills, /compact, /handoff... (Enter to send)'
                 : isVideo
                   ? 'Ask follow-up questions about this video or request alternate clip timestamps / BGM...'
                   : 'Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)'

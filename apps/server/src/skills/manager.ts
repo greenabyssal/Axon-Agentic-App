@@ -179,6 +179,52 @@ export class SkillsManager {
     return this.skillsDir;
   }
 
+  getSkill(slug: string): SkillRecord | null {
+    return this.listSkills().find((s) => s.slug === slug) ?? null;
+  }
+
+  /** Extra files shipped next to SKILL.md (references, scripts), as relative paths. */
+  listSkillFiles(slug: string): string[] {
+    const root = path.dirname(this.resolveSkillFile(slug));
+    const out: string[] = [];
+    const walk = (dir: string, depth: number) => {
+      if (depth > 3 || out.length >= 50) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (out.length >= 50) return;
+        if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, depth + 1);
+        else if (entry.isFile()) {
+          const rel = path.relative(root, full).replace(/\\/g, '/');
+          if (rel !== 'SKILL.md') out.push(rel);
+        }
+      }
+    };
+    if (fs.existsSync(root)) walk(root, 0);
+    return out.sort();
+  }
+
+  /** Reads one text file inside a skill folder; refuses paths that leave the folder. */
+  readSkillFile(slug: string, relPath: string): string {
+    const root = path.dirname(this.resolveSkillFile(slug));
+    const target = path.resolve(root, relPath);
+    const relative = path.relative(root, target);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error('File path must stay inside the skill folder');
+    }
+    const real = fs.realpathSync(target);
+    const realRel = path.relative(fs.realpathSync(root), real);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new Error('File path must stay inside the skill folder');
+    }
+    const stat = fs.statSync(real);
+    if (!stat.isFile()) throw new Error('Not a file');
+    if (stat.size > 64 * 1024) throw new Error('File is larger than 64 KB');
+    const text = fs.readFileSync(real, 'utf8');
+    if (text.includes('\u0000')) throw new Error('Binary file; only text files can be loaded');
+    return text;
+  }
+
   private resolveSkillFile(slug: string): string {
     if (!SLUG_RE.test(slug)) {
       throw new Error('Invalid skill slug');
@@ -451,7 +497,7 @@ Never include shell scripts, code execution commands, or markdown code fences wr
       const list = active
         .map((s) => `- **${s.name}** (\`${s.slug}\`): ${s.description}`)
         .join('\n');
-      return `${basePrompt.trim()}\n\n## Available Active Skills (apply when relevant)\n${list}`;
+      return `${basePrompt.trim()}\n\n## Available Skills\nOnly names and descriptions are listed. Before doing a task that one of these matches, call use_skill with its slug to load the full instructions, then follow them. The user can also run one directly by typing /<slug>.\n${list}`;
     }
 
     const sections = active.map(

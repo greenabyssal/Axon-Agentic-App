@@ -551,6 +551,7 @@ export function App() {
                   : []
               }
               onOpenSignal={(id) => setSelectedId(id)}
+              skills={skills}
             />
           </div>
 
