@@ -28,9 +28,10 @@ test('SkillsManager seeds starter skills, rejects traversal slugs, and builds ac
     manager.seedDefaults();
 
     const initial = manager.listSkills();
-    assert.equal(initial.length, 2);
+    assert.equal(initial.length, 3);
     assert.ok(initial.some((s) => s.slug === 'memecoin-momentum'));
     assert.ok(initial.some((s) => s.slug === 'rug-risk-checklist'));
+    assert.ok(initial.some((s) => s.slug === 'youtube-viral-clipper'));
 
     assert.throws(() =>
       manager.saveSkill({
@@ -135,7 +136,7 @@ test('Skills REST routes support CRUD, toggle, URL import, and AI draft preview'
 
     // Draft is NOT auto-saved until POST /api/skills
     const listBefore = await app.inject({ method: 'GET', url: '/api/skills' });
-    assert.equal(listBefore.json().length, 2);
+    assert.equal(listBefore.json().length, 3);
 
     const saveRes = await app.inject({
       method: 'POST',

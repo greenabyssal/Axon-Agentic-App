@@ -6,6 +6,7 @@ export interface VaultPayload {
   llmKeys: Record<string, string>;
   telegramApiHash?: string;
   telegramSession?: string;
+  sttApiKey?: string;
 }
 
 interface EncryptedEnvelope {
@@ -78,6 +79,7 @@ export class SecretVault {
       llmKeys: parsed.llmKeys ?? {},
       telegramApiHash: parsed.telegramApiHash,
       telegramSession: parsed.telegramSession,
+      sttApiKey: parsed.sttApiKey,
     };
   }
 
@@ -129,10 +131,25 @@ export class SecretVault {
     this.persist();
   }
 
+  getSttKey(): string | undefined {
+    return this.cache.sttApiKey;
+  }
+
+  setSttKey(apiKey: string): void {
+    this.cache.sttApiKey = apiKey;
+    this.persist();
+  }
+
+  deleteSttKey(): void {
+    delete this.cache.sttApiKey;
+    this.persist();
+  }
+
   getAllKnownSecrets(): string[] {
     const secrets = Object.values(this.cache.llmKeys);
     if (this.cache.telegramApiHash) secrets.push(this.cache.telegramApiHash);
     if (this.cache.telegramSession) secrets.push(this.cache.telegramSession);
+    if (this.cache.sttApiKey) secrets.push(this.cache.sttApiKey);
     return secrets;
   }
 }

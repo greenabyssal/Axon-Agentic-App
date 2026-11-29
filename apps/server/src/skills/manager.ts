@@ -40,6 +40,22 @@ Apply these defensive checks to every signal:
 4. **Fresh Pair Caution:** If pair age is under 1 hour, remind the user to verify contract ownership/LP lock externally before any manual action.
 `,
   },
+  {
+    slug: 'youtube-viral-clipper',
+    rawMarkdown: `---
+name: YouTube Viral Clipper
+description: Select high-retention Shorts/Reels/TikTok hook segments with clean start/end boundaries from video transcripts.
+---
+
+# YouTube Viral Clipper Playbook
+
+When selecting short-form video clips from a timestamped transcript:
+1. **Strong 3-Second Hook:** Start each clip at a bold claim, surprising question, emotional peak, or clear topic pivot—never mid-sentence or with long silence/filler.
+2. **Self-Contained Arc:** Ensure the clip delivers a complete thought, insight, or punchline within the requested min/max duration window.
+3. **Clean Boundaries:** Pad start/end by 0.5–1s if needed so speech does not get cut off abruptly.
+4. **Hook Titles:** Write punchy, curiosity-driven titles (under 65 chars) suited for YouTube Shorts / Reels / TikTok.
+`,
+  },
 ];
 
 export function sanitizeSlug(raw: string): string {

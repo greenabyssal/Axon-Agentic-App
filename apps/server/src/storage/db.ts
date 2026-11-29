@@ -4,11 +4,14 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   FilterSettingsSchema,
+  MediaSettingsSchema,
+  type AgentType,
   type ChatMessageRecord,
   type ChatRole,
   type DexscreenerSnapshot,
   type FilterSettings,
   type LlmProviderType,
+  type MediaSettings,
   type SignalRecord,
   type SignalSourceType,
   type SignalStatus,
@@ -17,6 +20,7 @@ import {
   type ToolRunRecord,
   type ToolStepName,
   type ToolStepStatus,
+  type VideoJobSnapshot,
 } from '@agentapp/shared';
 
 export interface LlmProfileRow {
@@ -91,6 +95,8 @@ export class AppDatabase {
 
       CREATE TABLE IF NOT EXISTS signals (
         id TEXT PRIMARY KEY,
+        agent_type TEXT NOT NULL DEFAULT 'crypto',
+        title TEXT,
         source_type TEXT NOT NULL,
         source_channel_id TEXT,
         source_channel_name TEXT,
@@ -101,9 +107,19 @@ export class AppDatabase {
         status TEXT NOT NULL,
         verdict TEXT NOT NULL DEFAULT 'UNKNOWN',
         dexscreener_json TEXT,
+        video_job_json TEXT,
         filter_reason TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS media_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        stt_base_url TEXT NOT NULL DEFAULT 'https://api.openai.com/v1',
+        stt_model TEXT NOT NULL DEFAULT 'whisper-1',
+        ffmpeg_path TEXT NOT NULL DEFAULT 'ffmpeg',
+        ffprobe_path TEXT NOT NULL DEFAULT 'ffprobe',
+        yt_dlp_path TEXT NOT NULL DEFAULT 'yt-dlp'
       );
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_tg_unique
@@ -143,6 +159,21 @@ export class AppDatabase {
       );
     `);
 
+    const signalCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+    );
+    if (!signalCols.has('agent_type')) {
+      this.db.exec(`ALTER TABLE signals ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'crypto'`);
+    }
+    if (!signalCols.has('title')) {
+      this.db.exec(`ALTER TABLE signals ADD COLUMN title TEXT`);
+    }
+    if (!signalCols.has('video_job_json')) {
+      this.db.exec(`ALTER TABLE signals ADD COLUMN video_job_json TEXT`);
+    }
+
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -154,6 +185,12 @@ export class AppDatabase {
       .prepare(
         `INSERT OR IGNORE INTO filter_settings (id, auto_analyze, dedupe_minutes, min_liquidity_usd, min_volume_24h_usd, max_pair_age_hours)
          VALUES (1, 1, 15, 0, 0, 0)`
+      )
+      .run();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO media_settings (id, stt_base_url, stt_model, ffmpeg_path, ffprobe_path, yt_dlp_path)
+         VALUES (1, 'https://api.openai.com/v1', 'whisper-1', 'ffmpeg', 'ffprobe', 'yt-dlp')`
       )
       .run();
   }
@@ -374,9 +411,47 @@ export class AppDatabase {
     return this.getTelegramConfig();
   }
 
+  // --- Media Settings ---
+
+  getMediaSettings(): Omit<MediaSettings, 'sttApiKey'> {
+    const r = this.db
+      .prepare(
+        `SELECT stt_base_url, stt_model, ffmpeg_path, ffprobe_path, yt_dlp_path
+         FROM media_settings WHERE id = 1`
+      )
+      .get() as Record<string, unknown>;
+    return {
+      sttBaseUrl: String(r.stt_base_url),
+      sttModel: String(r.stt_model),
+      ffmpegPath: String(r.ffmpeg_path),
+      ffprobePath: String(r.ffprobe_path),
+      ytDlpPath: String(r.yt_dlp_path),
+    };
+  }
+
+  updateMediaSettings(settings: Omit<MediaSettings, 'sttApiKey'>): Omit<MediaSettings, 'sttApiKey'> {
+    const parsed = MediaSettingsSchema.parse(settings);
+    this.db
+      .prepare(
+        `UPDATE media_settings
+         SET stt_base_url = ?, stt_model = ?, ffmpeg_path = ?, ffprobe_path = ?, yt_dlp_path = ?
+         WHERE id = 1`
+      )
+      .run(
+        parsed.sttBaseUrl,
+        parsed.sttModel,
+        parsed.ffmpegPath,
+        parsed.ffprobePath,
+        parsed.ytDlpPath
+      );
+    return this.getMediaSettings();
+  }
+
   // --- Signals ---
 
   createSignal(input: {
+    agentType?: AgentType;
+    title?: string | null;
     sourceType: SignalSourceType;
     sourceChannelId: string | null;
     sourceChannelName: string | null;
@@ -387,6 +462,7 @@ export class AppDatabase {
     status: SignalStatus;
     verdict?: SignalVerdict;
     dexscreener?: DexscreenerSnapshot | null;
+    videoJob?: VideoJobSnapshot | null;
     filterReason?: string | null;
   }): SignalRecord {
     const id = crypto.randomUUID();
@@ -394,13 +470,15 @@ export class AppDatabase {
     this.db
       .prepare(
         `INSERT INTO signals (
-          id, source_type, source_channel_id, source_channel_name, source_message_id,
+          id, agent_type, title, source_type, source_channel_id, source_channel_name, source_message_id,
           raw_text, extracted_address, chain_hint, status, verdict, dexscreener_json,
-          filter_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          video_job_json, filter_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
+        input.agentType ?? 'crypto',
+        input.title ?? null,
         input.sourceType,
         input.sourceChannelId,
         input.sourceChannelName,
@@ -411,6 +489,7 @@ export class AppDatabase {
         input.status,
         input.verdict ?? 'UNKNOWN',
         input.dexscreener ? JSON.stringify(input.dexscreener) : null,
+        input.videoJob ? JSON.stringify(input.videoJob) : null,
         input.filterReason ?? null,
         now,
         now
@@ -421,9 +500,11 @@ export class AppDatabase {
   updateSignal(
     id: string,
     patch: {
+      title?: string | null;
       status?: SignalStatus;
       verdict?: SignalVerdict;
       dexscreener?: DexscreenerSnapshot | null;
+      videoJob?: VideoJobSnapshot | null;
       filterReason?: string | null;
       chainHint?: string | null;
     }
@@ -434,10 +515,11 @@ export class AppDatabase {
     this.db
       .prepare(
         `UPDATE signals
-         SET status = ?, verdict = ?, dexscreener_json = ?, filter_reason = ?, chain_hint = ?, updated_at = ?
+         SET title = ?, status = ?, verdict = ?, dexscreener_json = ?, video_job_json = ?, filter_reason = ?, chain_hint = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
+        patch.title !== undefined ? patch.title : cur.title,
         patch.status ?? cur.status,
         patch.verdict ?? cur.verdict,
         patch.dexscreener !== undefined
@@ -446,6 +528,13 @@ export class AppDatabase {
             : null
           : cur.dexscreener
             ? JSON.stringify(cur.dexscreener)
+            : null,
+        patch.videoJob !== undefined
+          ? patch.videoJob
+            ? JSON.stringify(patch.videoJob)
+            : null
+          : cur.videoJob
+            ? JSON.stringify(cur.videoJob)
             : null,
         patch.filterReason !== undefined ? patch.filterReason : cur.filterReason,
         patch.chainHint !== undefined ? patch.chainHint : cur.chainHint,
@@ -483,6 +572,8 @@ export class AppDatabase {
   private mapSignal(r: Record<string, unknown>): SignalRecord {
     return {
       id: String(r.id),
+      agentType: (r.agent_type as AgentType) || 'crypto',
+      title: r.title === null || r.title === undefined ? null : String(r.title),
       sourceType: r.source_type as SignalSourceType,
       sourceChannelId: r.source_channel_id === null ? null : String(r.source_channel_id),
       sourceChannelName: r.source_channel_name === null ? null : String(r.source_channel_name),
@@ -494,6 +585,9 @@ export class AppDatabase {
       verdict: r.verdict as SignalVerdict,
       dexscreener: r.dexscreener_json
         ? (JSON.parse(String(r.dexscreener_json)) as DexscreenerSnapshot)
+        : null,
+      videoJob: r.video_job_json
+        ? (JSON.parse(String(r.video_job_json)) as VideoJobSnapshot)
         : null,
       filterReason: r.filter_reason === null ? null : String(r.filter_reason),
       createdAt: String(r.created_at),
