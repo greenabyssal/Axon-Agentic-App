@@ -21,16 +21,47 @@ import type {
   VideoJobInput,
 } from '@agentapp/shared';
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+let sessionTokenPromise: Promise<string> | null = null;
+
+/**
+ * Per-launch token the local server requires on state-changing requests and on /ws.
+ * Cached; reset when the server rejects it (e.g. after a server restart).
+ */
+export function getSessionToken(forceRefresh = false): Promise<string> {
+  if (forceRefresh || !sessionTokenPromise) {
+    sessionTokenPromise = fetch('/api/session-token', { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Could not get session token (${res.status})`);
+        const data = (await res.json()) as { token?: string };
+        if (!data.token) throw new Error('Session token missing in server response');
+        return data.token;
+      })
+      .catch((err) => {
+        sessionTokenPromise = null;
+        throw err;
+      });
+  }
+  return sessionTokenPromise;
+}
+
+async function request<T>(url: string, init?: RequestInit, retried = false): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const needsToken = !SAFE_METHODS.has(method);
+  const token = needsToken ? await getSessionToken(retried) : null;
   const res = await fetch(url, {
     ...init,
     headers: {
       ...(init?.body !== undefined && !(init.body instanceof FormData)
         ? { 'Content-Type': 'application/json' }
         : {}),
+      ...(token ? { 'X-Axon-Token': token } : {}),
       ...init?.headers,
     },
   });
+  if (res.status === 401 && needsToken && !retried) {
+    return request<T>(url, init, true);
+  }
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {

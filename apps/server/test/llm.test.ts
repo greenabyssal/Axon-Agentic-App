@@ -211,6 +211,7 @@ test('POST /api/llm-profiles/:id/test uses stored vault key without leaking it',
   const vault = new SecretVault(dir);
   const wsHub = new WsHub();
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,

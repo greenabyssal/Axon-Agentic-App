@@ -15,6 +15,19 @@ export interface AdapterRequestSpec {
   headers: Record<string, string>;
   body: string;
   parseSseData: (jsonText: string) => string;
+  /** Provider stop reason from a stream event, if this event carries one. */
+  parseFinishReason: (jsonText: string) => string | null;
+}
+
+/** Stop reasons meaning the model ran out of output tokens mid-answer. */
+export const TRUNCATION_FINISH_REASONS = new Set(['length', 'max_tokens', 'MAX_TOKENS']);
+
+function safeJson(jsonText: string): any {
+  try {
+    return JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
 }
 
 export function buildAdapterRequest(params: {
@@ -64,6 +77,10 @@ export function buildAdapterRequest(params: {
         }
         return '';
       },
+      parseFinishReason: (jsonText) => {
+        const parsed = safeJson(jsonText);
+        return parsed?.delta?.stop_reason ?? parsed?.stop_reason ?? null;
+      },
     };
   }
 
@@ -96,6 +113,7 @@ export function buildAdapterRequest(params: {
         const parts = parsed.candidates?.[0]?.content?.parts ?? [];
         return parts.map((p) => p.text ?? '').join('');
       },
+      parseFinishReason: (jsonText) => safeJson(jsonText)?.candidates?.[0]?.finishReason ?? null,
     };
   }
 
@@ -127,6 +145,7 @@ export function buildAdapterRequest(params: {
         parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? ''
       );
     },
+    parseFinishReason: (jsonText) => safeJson(jsonText)?.choices?.[0]?.finish_reason ?? null,
   };
 }
 

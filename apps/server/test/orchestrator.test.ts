@@ -93,6 +93,7 @@ test('Orchestrator handles Auto-Analyze OFF -> pending, liquidity filter -> filt
   });
 
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,

@@ -112,7 +112,7 @@ test('Skills REST routes support CRUD, toggle, URL import, and AI draft preview'
   });
   skillsManager.seedDefaults();
 
-  const app = await buildApp({ db, vault, wsHub, skillsManager });
+  const app = await buildApp({ security: false, db, vault, wsHub, skillsManager });
   try {
     const p = db.createProfile({
       name: 'Active',

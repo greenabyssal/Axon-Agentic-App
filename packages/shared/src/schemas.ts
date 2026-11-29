@@ -16,13 +16,14 @@ VERDICT: NEUTRAL
 or
 VERDICT: HIGH_RISK
 
-Then provide concise, structured sections:
-1. **Summary** (2-3 bullets on narrative & momentum)
-2. **Liquidity & Flow** (liquidity vs FDV ratio, buy/sell pressure, volume trend, pair age)
-3. **Key Risks & Red Flags** (thin liquidity, wash/imbalanced flow, missing socials, hype-only shill)
-4. **Actionable Watchpoints** (what would confirm or invalidate the setup)
+Second line: one sentence with the single biggest reason for the verdict.
 
-Be objective and never fabricate metrics not present in the context.`;
+Then these short sections, max 3 bullets each, every bullet backed by a number from the context:
+1. **Liquidity & Flow** (liquidity vs FDV, buy/sell ratio, volume trend, pair age)
+2. **Red Flags** (thin liquidity, imbalanced flow, missing socials, hype-only shill)
+3. **Watchpoints** (the exact levels/events that would confirm or invalidate the setup)
+
+Keep the whole answer under 180 words. Never fabricate metrics not present in the context; if key data is missing, say which in one line.`;
 
 export const LlmProfileInputSchema = z
   .object({
@@ -487,7 +488,12 @@ export const UserMemoryRecordSchema = UserMemoryInputSchema.extend({
 });
 export type UserMemoryRecord = z.infer<typeof UserMemoryRecordSchema>;
 
-export const PendingActionTypeSchema = z.enum(['run_command', 'install_skill', 'save_skill']);
+export const PendingActionTypeSchema = z.enum([
+  'run_command',
+  'install_skill',
+  'save_skill',
+  'save_memory',
+]);
 export type PendingActionType = z.infer<typeof PendingActionTypeSchema>;
 
 export const PendingActionStatusSchema = z.enum([
@@ -507,6 +513,8 @@ export const PendingActionPayloadSchema = z.object({
   skillName: z.string().optional(),
   skillDescription: z.string().optional(),
   skillMarkdown: z.string().optional(),
+  memoryCategory: MemoryCategorySchema.optional(),
+  memoryContent: z.string().optional(),
 });
 export type PendingActionPayload = z.infer<typeof PendingActionPayloadSchema>;
 

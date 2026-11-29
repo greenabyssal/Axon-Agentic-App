@@ -3,8 +3,25 @@ import { redactSecrets } from '../storage/vault.js';
 import {
   buildAdapterRequest,
   consumeSseStream,
+  TRUNCATION_FINISH_REASONS,
   type LlmChatMessage,
 } from './adapters.js';
+
+export interface StreamCompletionResult {
+  fullText: string;
+  /** Last stop reason the provider reported (null if it never sent one). */
+  finishReason: string | null;
+  /** True when the provider stopped because it hit the output-token limit. */
+  truncated: boolean;
+}
+
+function toResult(fullText: string, finishReason: string | null): StreamCompletionResult {
+  return {
+    fullText,
+    finishReason,
+    truncated: finishReason !== null && TRUNCATION_FINISH_REASONS.has(finishReason),
+  };
+}
 
 export interface StreamCompletionParams {
   profile: LlmProfileRow;
@@ -34,7 +51,7 @@ function extractReasoningFallback(payload: string): string {
 
 export async function streamCompletion(
   params: StreamCompletionParams
-): Promise<{ fullText: string }> {
+): Promise<StreamCompletionResult> {
   const fetchFn = params.fetchImpl ?? fetch;
   const spec = buildAdapterRequest({
     providerType: params.profile.providerType,
@@ -105,6 +122,7 @@ export async function streamCompletion(
 
   let fullText = '';
   let reasoningFallback = '';
+  let finishReason: string | null = null;
   try {
     const contentType = response.headers.get('content-type') || '';
     if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
@@ -114,13 +132,15 @@ export async function streamCompletion(
         fullText = text;
         params.onChunk(text);
       }
-      return { fullText };
+      return toResult(fullText, spec.parseFinishReason(rawJson));
     }
 
     await consumeSseStream(
       response.body,
       (dataPayload) => {
         resetTimer();
+        const reason = spec.parseFinishReason(dataPayload);
+        if (reason) finishReason = reason;
         let delta = '';
         try {
           delta = spec.parseSseData(dataPayload);
@@ -148,7 +168,7 @@ export async function streamCompletion(
       params.onChunk(fullText);
     }
 
-    return { fullText };
+    return toResult(fullText, finishReason);
   } catch (err) {
     if (timedOut) {
       throw new Error(`LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without output.`);

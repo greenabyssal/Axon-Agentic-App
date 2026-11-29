@@ -78,6 +78,7 @@ test('TelegramService transitions OTP -> 2FA -> connected, persists session, fil
   });
 
   const app = await buildApp({
+    security: false,
     db,
     vault,
     wsHub,
