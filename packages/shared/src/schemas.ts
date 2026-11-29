@@ -1,0 +1,261 @@
+import { z } from 'zod';
+
+export const LlmProviderTypeSchema = z.enum([
+  'openai-compatible',
+  'anthropic',
+  'google-gemini',
+]);
+export type LlmProviderType = z.infer<typeof LlmProviderTypeSchema>;
+
+export const DEFAULT_ANALYSIS_SYSTEM_PROMPT = `You are AgentApp, a sharp crypto token & memecoin analyst.
+Analyze the provided Telegram signal context and live Dexscreener market metrics.
+Always start your very first line with exactly one verdict tag:
+VERDICT: BULLISH
+or
+VERDICT: NEUTRAL
+or
+VERDICT: HIGH_RISK
+
+Then provide concise, structured sections:
+1. **Summary** (2-3 bullets on narrative & momentum)
+2. **Liquidity & Flow** (liquidity vs FDV ratio, buy/sell pressure, volume trend, pair age)
+3. **Key Risks & Red Flags** (thin liquidity, wash/imbalanced flow, missing socials, hype-only shill)
+4. **Actionable Watchpoints** (what would confirm or invalidate the setup)
+
+Be objective and never fabricate metrics not present in the context.`;
+
+export const LlmProfileInputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    providerType: LlmProviderTypeSchema,
+    baseUrl: z.string().trim().default(''),
+    model: z.string().trim().min(1).max(120),
+    apiKey: z.string().trim().optional(),
+    systemPrompt: z.string().default(DEFAULT_ANALYSIS_SYSTEM_PROMPT),
+    temperature: z.number().min(0).max(2).default(0.2),
+    maxTokens: z.number().int().min(128).max(32768).default(1500),
+    isActive: z.boolean().default(false),
+  })
+  .superRefine((val, ctx) => {
+    if (val.providerType === 'openai-compatible' && !val.baseUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['baseUrl'],
+        message: 'baseUrl is required for openai-compatible providers',
+      });
+      return;
+    }
+    if (val.baseUrl) {
+      const parsed = z.string().url().safeParse(val.baseUrl);
+      if (!parsed.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['baseUrl'],
+          message: 'baseUrl must be a valid URL',
+        });
+      }
+    }
+  });
+export type LlmProfileInput = z.infer<typeof LlmProfileInputSchema>;
+
+export const LlmProfilePublicSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  providerType: LlmProviderTypeSchema,
+  baseUrl: z.string(),
+  model: z.string(),
+  systemPrompt: z.string(),
+  temperature: z.number(),
+  maxTokens: z.number(),
+  isActive: z.boolean(),
+  hasApiKey: z.boolean(),
+  apiKeyPreview: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type LlmProfilePublic = z.infer<typeof LlmProfilePublicSchema>;
+
+export const FilterSettingsSchema = z.object({
+  autoAnalyze: z.boolean().default(true),
+  dedupeMinutes: z.number().int().min(0).max(1440).default(15),
+  minLiquidityUsd: z.number().min(0).default(0),
+  minVolume24hUsd: z.number().min(0).default(0),
+  maxPairAgeHours: z.number().min(0).default(0),
+});
+export type FilterSettings = z.infer<typeof FilterSettingsSchema>;
+
+export const TxnCountsSchema = z.object({
+  buys: z.number(),
+  sells: z.number(),
+});
+
+export const DexscreenerSnapshotSchema = z.object({
+  chainId: z.string(),
+  dexId: z.string(),
+  pairAddress: z.string(),
+  baseToken: z.object({
+    name: z.string(),
+    symbol: z.string(),
+    address: z.string(),
+  }),
+  quoteToken: z.object({
+    name: z.string(),
+    symbol: z.string(),
+    address: z.string(),
+  }),
+  priceUsd: z.string().nullable(),
+  priceChange: z.object({
+    m5: z.number().nullable(),
+    h1: z.number().nullable(),
+    h6: z.number().nullable(),
+    h24: z.number().nullable(),
+  }),
+  liquidityUsd: z.number().nullable(),
+  fdv: z.number().nullable(),
+  marketCap: z.number().nullable(),
+  volume: z.object({
+    m5: z.number().nullable(),
+    h1: z.number().nullable(),
+    h24: z.number().nullable(),
+  }),
+  txns: z.object({
+    m5: TxnCountsSchema.nullable(),
+    h1: TxnCountsSchema.nullable(),
+    h24: TxnCountsSchema.nullable(),
+  }),
+  pairCreatedAt: z.number().nullable(),
+  url: z.string(),
+  websites: z.array(z.string()),
+  socials: z.array(z.object({ type: z.string(), url: z.string() })),
+  pairCount: z.number().int().min(1),
+  fetchedAt: z.string(),
+});
+export type DexscreenerSnapshot = z.infer<typeof DexscreenerSnapshotSchema>;
+
+export const SignalSourceTypeSchema = z.enum(['telegram', 'manual']);
+export type SignalSourceType = z.infer<typeof SignalSourceTypeSchema>;
+
+export const SignalStatusSchema = z.enum([
+  'pending',
+  'analyzing',
+  'completed',
+  'filtered_out',
+  'error',
+]);
+export type SignalStatus = z.infer<typeof SignalStatusSchema>;
+
+export const SignalVerdictSchema = z.enum([
+  'BULLISH',
+  'NEUTRAL',
+  'HIGH_RISK',
+  'UNKNOWN',
+]);
+export type SignalVerdict = z.infer<typeof SignalVerdictSchema>;
+
+export const SignalRecordSchema = z.object({
+  id: z.string(),
+  sourceType: SignalSourceTypeSchema,
+  sourceChannelId: z.string().nullable(),
+  sourceChannelName: z.string().nullable(),
+  sourceMessageId: z.string().nullable(),
+  rawText: z.string(),
+  extractedAddress: z.string(),
+  chainHint: z.string().nullable(),
+  status: SignalStatusSchema,
+  verdict: SignalVerdictSchema,
+  dexscreener: DexscreenerSnapshotSchema.nullable(),
+  filterReason: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SignalRecord = z.infer<typeof SignalRecordSchema>;
+
+export const ToolStepNameSchema = z.enum([
+  'telegram_parse',
+  'manual_input',
+  'dexscreener_fetch',
+  'prefilter_check',
+  'llm_analyze',
+]);
+export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
+
+export const ToolStepStatusSchema = z.enum([
+  'running',
+  'success',
+  'error',
+  'skipped',
+]);
+export type ToolStepStatus = z.infer<typeof ToolStepStatusSchema>;
+
+export const ToolRunRecordSchema = z.object({
+  id: z.string(),
+  signalId: z.string(),
+  stepName: ToolStepNameSchema,
+  status: ToolStepStatusSchema,
+  inputJson: z.string().nullable(),
+  outputJson: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  durationMs: z.number().nullable(),
+  createdAt: z.string(),
+});
+export type ToolRunRecord = z.infer<typeof ToolRunRecordSchema>;
+
+export const ChatRoleSchema = z.enum(['user', 'assistant', 'system']);
+export type ChatRole = z.infer<typeof ChatRoleSchema>;
+
+export const ChatMessageRecordSchema = z.object({
+  id: z.string(),
+  signalId: z.string(),
+  role: ChatRoleSchema,
+  content: z.string(),
+  modelUsed: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type ChatMessageRecord = z.infer<typeof ChatMessageRecordSchema>;
+
+export const SkillSourceSchema = z.enum([
+  'builtin',
+  'local',
+  'imported',
+  'ai_drafted',
+]);
+export type SkillSource = z.infer<typeof SkillSourceSchema>;
+
+export const SkillRecordSchema = z.object({
+  slug: z.string(),
+  name: z.string(),
+  description: z.string(),
+  body: z.string(),
+  rawMarkdown: z.string(),
+  enabled: z.boolean(),
+  source: SkillSourceSchema,
+  updatedAt: z.string(),
+});
+export type SkillRecord = z.infer<typeof SkillRecordSchema>;
+
+export const TelegramAuthStateSchema = z.enum([
+  'disconnected',
+  'connecting',
+  'awaiting_code',
+  'awaiting_password',
+  'connected',
+  'error',
+]);
+export type TelegramAuthState = z.infer<typeof TelegramAuthStateSchema>;
+
+export const TelegramStatusSchema = z.object({
+  state: TelegramAuthStateSchema,
+  phoneMasked: z.string().nullable(),
+  watchedCount: z.number().int().min(0),
+  error: z.string().nullable(),
+});
+export type TelegramStatus = z.infer<typeof TelegramStatusSchema>;
+
+export const TelegramDialogSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  username: z.string().nullable(),
+  type: z.enum(['channel', 'supergroup', 'group', 'user']),
+  isWatched: z.boolean(),
+});
+export type TelegramDialog = z.infer<typeof TelegramDialogSchema>;

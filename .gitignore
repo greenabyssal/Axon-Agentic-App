@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+data/
+.superpowers/
+*.tsbuildinfo
+.DS_Store
