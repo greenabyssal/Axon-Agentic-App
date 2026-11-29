@@ -6,6 +6,7 @@ import {
   TRUNCATION_FINISH_REASONS,
   type LlmChatMessage,
 } from './adapters.js';
+import { ToolCallAccumulator, type ParsedToolCall, type ToolSpec } from './toolTypes.js';
 
 export interface StreamCompletionResult {
   fullText: string;
@@ -13,14 +14,31 @@ export interface StreamCompletionResult {
   finishReason: string | null;
   /** True when the provider stopped because it hit the output-token limit. */
   truncated: boolean;
+  /** Native tool calls the model requested (empty in text mode). */
+  toolCalls: ParsedToolCall[];
 }
 
-function toResult(fullText: string, finishReason: string | null): StreamCompletionResult {
+function toResult(
+  fullText: string,
+  finishReason: string | null,
+  toolCalls: ParsedToolCall[] = []
+): StreamCompletionResult {
   return {
     fullText,
     finishReason,
     truncated: finishReason !== null && TRUNCATION_FINISH_REASONS.has(finishReason),
+    toolCalls,
   };
+}
+
+/**
+ * True when an LLM error looks like the provider (or router) refusing the native `tools`
+ * parameter, so the caller can retry with the text tool protocol.
+ */
+export function isToolsUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (!/LLM HTTP (400|404|422|501)/.test(msg)) return false;
+  return /tool|function/i.test(msg);
 }
 
 export interface StreamCompletionParams {
@@ -32,6 +50,8 @@ export interface StreamCompletionParams {
   onChunk: (chunk: string) => void;
   fetchImpl?: typeof fetch;
   inactivityTimeoutMs?: number;
+  /** Offer these tools through the provider's native function calling. */
+  tools?: ToolSpec[];
 }
 
 function extractReasoningFallback(payload: string): string {
@@ -62,6 +82,7 @@ export async function streamCompletion(
     messages: params.messages,
     temperature: params.profile.temperature,
     maxTokens: params.profile.maxTokens,
+    tools: params.tools,
   });
 
   const secrets = [params.apiKey];
@@ -123,6 +144,11 @@ export async function streamCompletion(
   let fullText = '';
   let reasoningFallback = '';
   let finishReason: string | null = null;
+  const toolAcc = new ToolCallAccumulator();
+  const collectToolDeltas = (payload: string) => {
+    if (!params.tools?.length) return;
+    for (const d of spec.parseToolCallDeltas(payload)) toolAcc.add(d);
+  };
   try {
     const contentType = response.headers.get('content-type') || '';
     if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
@@ -132,7 +158,8 @@ export async function streamCompletion(
         fullText = text;
         params.onChunk(text);
       }
-      return toResult(fullText, spec.parseFinishReason(rawJson));
+      collectToolDeltas(rawJson);
+      return toResult(fullText, spec.parseFinishReason(rawJson), toolAcc.finish());
     }
 
     await consumeSseStream(
@@ -141,6 +168,7 @@ export async function streamCompletion(
         resetTimer();
         const reason = spec.parseFinishReason(dataPayload);
         if (reason) finishReason = reason;
+        collectToolDeltas(dataPayload);
         let delta = '';
         try {
           delta = spec.parseSseData(dataPayload);
@@ -163,12 +191,13 @@ export async function streamCompletion(
       resetTimer
     );
 
-    if (!fullText && reasoningFallback.trim()) {
+    const toolCalls = toolAcc.finish();
+    if (!fullText && toolCalls.length === 0 && reasoningFallback.trim()) {
       fullText = reasoningFallback.trim();
       params.onChunk(fullText);
     }
 
-    return toResult(fullText, finishReason);
+    return toResult(fullText, finishReason, toolCalls);
   } catch (err) {
     if (timedOut) {
       throw new Error(`LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without output.`);

@@ -7,6 +7,10 @@ export const LlmProviderTypeSchema = z.enum([
 ]);
 export type LlmProviderType = z.infer<typeof LlmProviderTypeSchema>;
 
+/** How the model is asked to call tools: provider-native function calling or the JSON-in-text protocol. */
+export const LlmToolModeSchema = z.enum(['auto', 'native', 'text']);
+export type LlmToolMode = z.infer<typeof LlmToolModeSchema>;
+
 export const DEFAULT_ANALYSIS_SYSTEM_PROMPT = `You are Axon, a sharp local AI agent studio assistant.
 Analyze the provided Telegram signal context and live Dexscreener market metrics.
 Always start your very first line with exactly one verdict tag:
@@ -35,6 +39,7 @@ export const LlmProfileInputSchema = z
     systemPrompt: z.string().default(DEFAULT_ANALYSIS_SYSTEM_PROMPT),
     temperature: z.number().min(0).max(2).default(0.2),
     maxTokens: z.number().int().min(128).max(32768).default(1500),
+    toolMode: LlmToolModeSchema.default('auto'),
     isActive: z.boolean().default(false),
   })
   .superRefine((val, ctx) => {
@@ -68,6 +73,7 @@ export const LlmProfilePublicSchema = z.object({
   systemPrompt: z.string(),
   temperature: z.number(),
   maxTokens: z.number(),
+  toolMode: LlmToolModeSchema,
   isActive: z.boolean(),
   hasApiKey: z.boolean(),
   apiKeyPreview: z.string().nullable(),

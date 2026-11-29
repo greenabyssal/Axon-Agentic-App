@@ -19,6 +19,7 @@ export function toPublicProfile(row: LlmProfileRow, vault: SecretVault): LlmProf
     systemPrompt: row.systemPrompt,
     temperature: row.temperature,
     maxTokens: row.maxTokens,
+    toolMode: row.toolMode,
     isActive: row.isActive,
     hasApiKey: Boolean(key),
     apiKeyPreview: maskSecret(key),

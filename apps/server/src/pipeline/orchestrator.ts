@@ -16,16 +16,25 @@ import type { WsHub } from '../ws/hub.js';
 import type { SkillsManager } from '../skills/manager.js';
 import { extractPrimaryTokenTarget } from '../crypto/extractor.js';
 import { fetchDexscreenerSnapshot } from '../crypto/dexscreener.js';
-import { streamCompletion } from '../llm/client.js';
+import {
+  isToolsUnsupportedError,
+  streamCompletion,
+  type StreamCompletionResult,
+} from '../llm/client.js';
+import type { LlmChatMessage } from '../llm/adapters.js';
 import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm } from '../media/clipOrchestrator.js';
-import { executeRegisteredTool } from '../tools/executor.js';
+import { runApprovedShellCommand } from '../tools/builtinChatTools.js';
 import {
-  browseGithubSkills,
-  parseGithubSkillsTarget,
-  runApprovedShellCommand,
-  searchGithubSkills,
-} from '../tools/builtinChatTools.js';
+  BUILTIN_CHAT_TOOLS,
+  registeredToolHandler,
+  renderTextToolProtocol,
+  runToolCall,
+  type ToolContext,
+  type ToolHandler,
+  type ToolOutcome,
+} from '../tools/registry.js';
+import type { ParsedToolCall } from '../llm/toolTypes.js';
 import {
   adviseOnError,
   buildCapabilityGuidance,
@@ -73,11 +82,7 @@ export function extractFallbackTerminalCommand(text: string): string | null {
   return cmd.slice(0, 4000);
 }
 
-export function parseToolCallDetails(text: string): {
-  name: string;
-  args: string[];
-  params: Record<string, string>;
-} | null {
+function extractToolCallObject(text: string): Record<string, unknown> | null {
   let candidate: string | null = null;
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
   if (fenced) {
@@ -95,13 +100,23 @@ export function parseToolCallDetails(text: string): {
     }
   }
   if (!candidate) return null;
-
   try {
-    const parsed = JSON.parse(candidate) as {
-      toolCall?: Record<string, unknown>;
-    };
+    const parsed = JSON.parse(candidate) as { toolCall?: unknown };
     const tc = parsed?.toolCall;
-    if (!tc || typeof tc !== 'object') return null;
+    return tc && typeof tc === 'object' && !Array.isArray(tc) ? (tc as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseToolCallDetails(text: string): {
+  name: string;
+  args: string[];
+  params: Record<string, string>;
+} | null {
+  const tc = extractToolCallObject(text);
+  if (!tc) return null;
+  {
     const name = tc.name;
     if (typeof name !== 'string' || !name.trim()) return null;
     const rawArgs = tc.args;
@@ -113,9 +128,30 @@ export function parseToolCallDetails(text: string): {
       }
     }
     return { name: name.trim(), args, params };
-  } catch {
-    return null;
   }
+}
+
+/**
+ * Text-protocol tool call -> ParsedToolCall. Accepts the new `"arguments": {...}` shape as well as
+ * the legacy flat shape (`{"toolCall":{"name":"x","query":"..."}}`) and `"args": [...]`.
+ */
+export function parseTextToolCall(text: string): ParsedToolCall | null {
+  const details = parseToolCallDetails(text);
+  if (!details) return null;
+  const raw = extractToolCallObject(text);
+  let args: Record<string, unknown> = {};
+  if (raw && raw.arguments && typeof raw.arguments === 'object' && !Array.isArray(raw.arguments)) {
+    args = { ...(raw.arguments as Record<string, unknown>) };
+  } else if (raw) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (k !== 'name' && v !== undefined && v !== null) args[k] = v;
+    }
+  }
+  return {
+    id: `text_${crypto.randomUUID().slice(0, 8)}`,
+    name: details.name,
+    arguments: args,
+  };
 }
 
 export function parseToolCallFromLlm(text: string): { name: string; args: string[] } | null {
@@ -730,7 +766,7 @@ export class AnalysisOrchestrator {
             })),
           ];
 
-    const llmMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    const llmMessages: LlmChatMessage[] = [];
     for (const msg of rawMessages) {
       const prev = llmMessages.at(-1);
       if (prev && prev.role === msg.role) {
@@ -757,30 +793,22 @@ export class AnalysisOrchestrator {
     }).catch(() => null);
     const capGuidance = cap ? `\n\n${buildCapabilityGuidance(cap)}` : '';
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
-    const builtinChatToolsDoc =
+    const toolHandlers: ToolHandler[] = [
+      ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
+      ...enabledTools.map(registeredToolHandler),
+    ];
+    const handlerMap = new Map(toolHandlers.map((h) => [h.spec.name, h]));
+    const toolRules =
       signal.agentType === 'chat'
-        ? `\n\nBUILT-IN CHAT TOOLS (call ONLY via plain \`\`\`json\\n{"toolCall": ...}\\n\`\`\` with NO XML/model tags):
-- search_github_skills: Search GitHub repositories for agent SKILL.md packs or useful CLI tools by keyword (read-only). Format: {"toolCall":{"name":"search_github_skills","query":"video editing ffmpeg"}}
-- browse_github_skills: Inspect SKILL.md files inside a specific GitHub repo/folder URL (read-only). Format: {"toolCall":{"name":"browse_github_skills","url":"https://github.com/owner/repo"}}
-- propose_install_skill: Propose installing a specific SKILL.md HTTPS raw URL with user approval button. Format: {"toolCall":{"name":"propose_install_skill","url":"https://raw.githubusercontent.com/...","slug":"skill-slug","reason":"why it fits"}}
-- propose_save_skill: Promote a proven workflow, recipe, or lesson into a permanent local SKILL.md with user approval button. Format: {"toolCall":{"name":"propose_save_skill","slug":"my-skill-slug","skillName":"Readable Skill Name","description":"When to trigger this skill","body":"## Steps\\n1. ...","reason":"Why saving this as a permanent skill helps"}}
-- propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}
-STRICT RULES:
-1. NEVER tell the user a Terminal Approval Card or Skill Approval Card was created (or tell them to click "Approve & Run") unless you FIRST emitted the JSON {"toolCall": ...} block and received a tool observation confirming the card exists.
+        ? `\n\nTOOL RULES:
+1. NEVER tell the user an approval card was created (or tell them to click "Approve & Run") unless you actually called the tool and its result confirmed the card exists.
 2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. If the user pastes a YouTube URL in General Chat wanting clips or video analysis, point them to Axon's built-in **Clipper** tab in the top bar (1-click auto-clipping with yt-dlp + captions + ffmpeg) instead of repeatedly running manual CLI checks—only propose a terminal command when a CLI install/check is genuinely necessary.`
         : '';
-
-    const registeredToolsDoc =
-      enabledTools.length > 0
-        ? `\n\nREGISTERED EXTERNAL TOOLS PROTOCOL:
-To run one of the registered external tools above, respond ONLY with a fenced \`\`\`json\`\`\` block:
-\`\`\`json
-{ "toolCall": { "name": "<registered_tool_name>", "args": ["arg1", "arg2"] } }
-\`\`\`
-After output returns, summarize cleanly for the user.`
-        : '';
-
-    const toolCallingProtocol = `${builtinChatToolsDoc}${registeredToolsDoc}`;
+    let useNativeTools = toolHandlers.length > 0 && profile.toolMode !== 'text';
+    const toolProtocolFor = (native: boolean) =>
+      toolHandlers.length === 0
+        ? ''
+        : `${native ? '' : renderTextToolProtocol(toolHandlers)}${toolRules}`;
 
     const looksLikeCryptoTemplate =
       /VERDICT\s*:\s*BULLISH/i.test(profile.systemPrompt) ||
@@ -811,403 +839,191 @@ Reply to simple greetings with one short friendly line in the user's language.${
       ? `You are ${aiName}, a sharp short-form video editor and audio planning assistant.${languageLockRule}${memBlock}`
       : `Your name as the AI assistant is "${aiName}".${languageLockRule}\n${profile.systemPrompt}${memBlock}`;
 
-    const baseSystemPrompt =
-      signal.agentType === 'chat'
-        ? `${chatPersonaPrompt}${capGuidance}${toolCallingProtocol}`
-        : signal.agentType === 'video_clip'
-          ? `${videoPersonaPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
-          : `${profile.systemPrompt}${languageLockRule}${memBlock}${capGuidance}${toolCallingProtocol}`;
+    const composeSystemPrompt = (toolCallingProtocol: string): string => {
+      const baseSystemPrompt =
+        signal.agentType === 'chat'
+          ? `${chatPersonaPrompt}${capGuidance}${toolCallingProtocol}`
+          : signal.agentType === 'video_clip'
+            ? `${videoPersonaPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
+            : `${profile.systemPrompt}${languageLockRule}${memBlock}${capGuidance}${toolCallingProtocol}`;
 
-    const systemPrompt =
-      signal.agentType === 'chat'
-        ? this.skillsManager.buildSystemPrompt(baseSystemPrompt, { summaryOnly: true })
-        : signal.agentType === 'video_clip'
-          ? this.skillsManager.buildSystemPrompt(baseSystemPrompt, {
-              excludeSlugs: new Set(['memecoin-momentum', 'rug-risk-checklist']),
-            })
-          : this.skillsManager.buildSystemPrompt(baseSystemPrompt, {
-              excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
-            });
+      return (
+        signal.agentType === 'chat'
+          ? this.skillsManager.buildSystemPrompt(baseSystemPrompt, { summaryOnly: true })
+          : signal.agentType === 'video_clip'
+            ? this.skillsManager.buildSystemPrompt(baseSystemPrompt, {
+                excludeSlugs: new Set(['memecoin-momentum', 'rug-risk-checklist']),
+              })
+            : this.skillsManager.buildSystemPrompt(baseSystemPrompt, {
+                excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
+              })
+      );
+    };
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
     let streamedText = '';
 
     try {
-      const MAX_TOOL_STEPS = 4;
+      const MAX_TOOL_STEPS = 6;
+      const MAX_CALLS_PER_STEP = 4;
       let createdActionThisTurn = false;
-      const toolHistory: Array<{
-        tool: string;
-        args: string[];
-        status: 'success' | 'error';
-        durationMs: number;
-      }> = [];
       let finalFullText = '';
+      let lastFailedCallKey: string | null = null;
+      let repeatedFailure = false;
+      let toolStepsUsed = 0;
+      let systemPrompt = composeSystemPrompt(toolProtocolFor(useNativeTools));
+      const toolCtx: ToolContext = {
+        signalId,
+        abortSignal: controller.signal,
+        db: this.db,
+        vault: this.vault,
+        wsHub: this.wsHub,
+        fetchImpl: this.fetchImpl,
+        capability: cap ?? undefined,
+        recordToolStep: (input) => this.recordToolStep(input),
+      };
 
       for (let step = 0; step <= MAX_TOOL_STEPS; step++) {
-        const canCallTool =
-          (enabledTools.length > 0 || signal.agentType === 'chat') && step < MAX_TOOL_STEPS;
+        const canCallTool = toolHandlers.length > 0 && step < MAX_TOOL_STEPS && !repeatedFailure;
+        // Native tool specs stay attached once offered: providers reject tool_use history without them.
+        const offerNative = useNativeTools && toolHandlers.length > 0;
         let turnBuffer = '';
         let flushed = !canCallTool;
 
-        const { fullText } = await streamCompletion({
-          profile,
-          apiKey,
-          systemPrompt,
-          messages: llmMessages,
-          signal: controller.signal,
-          onChunk: (chunk) => {
-            turnBuffer += chunk;
-            if (!flushed) {
-              const trimmedStart = turnBuffer.trimStart();
-              if (!trimmedStart) return;
-              const looksLikeToolStart =
-                trimmedStart.startsWith('{') ||
-                trimmedStart.startsWith('```') ||
-                trimmedStart.startsWith(']<>]') ||
-                trimmedStart.startsWith('<tool_call') ||
-                trimmedStart.startsWith('<|tool') ||
-                /^\[\s*<tool_call/i.test(trimmedStart);
-              if (!looksLikeToolStart || (trimmedStart.length >= 120 && !/toolCall|tool_call|minimax/i.test(trimmedStart))) {
-                flushed = true;
-                streamedText += turnBuffer;
-                this.wsHub.broadcast({
-                  type: 'chat:chunk',
-                  payload: { signalId, messageId: assistantMsg.id, chunk: turnBuffer },
-                });
-                turnBuffer = '';
+        let completion: StreamCompletionResult;
+        try {
+          completion = await streamCompletion({
+            profile,
+            apiKey,
+            systemPrompt,
+            messages: llmMessages,
+            signal: controller.signal,
+            tools: offerNative ? toolHandlers.map((h) => h.spec) : undefined,
+            onChunk: (chunk) => {
+              turnBuffer += chunk;
+              if (!flushed) {
+                const trimmedStart = turnBuffer.trimStart();
+                if (!trimmedStart) return;
+                const looksLikeToolStart =
+                  trimmedStart.startsWith('{') ||
+                  trimmedStart.startsWith('```') ||
+                  trimmedStart.startsWith(']<>]') ||
+                  trimmedStart.startsWith('<tool_call') ||
+                  trimmedStart.startsWith('<|tool') ||
+                  /^\[\s*<tool_call/i.test(trimmedStart);
+                if (!looksLikeToolStart || (trimmedStart.length >= 120 && !/toolCall|tool_call|minimax/i.test(trimmedStart))) {
+                  flushed = true;
+                  streamedText += turnBuffer;
+                  this.wsHub.broadcast({
+                    type: 'chat:chunk',
+                    payload: { signalId, messageId: assistantMsg.id, chunk: turnBuffer },
+                  });
+                  turnBuffer = '';
+                }
+                return;
               }
-              return;
-            }
-            streamedText += chunk;
-            this.wsHub.broadcast({
-              type: 'chat:chunk',
-              payload: { signalId, messageId: assistantMsg.id, chunk },
-            });
-          },
-          fetchImpl: this.fetchImpl,
-        });
+              streamedText += chunk;
+              this.wsHub.broadcast({
+                type: 'chat:chunk',
+                payload: { signalId, messageId: assistantMsg.id, chunk },
+              });
+            },
+            fetchImpl: this.fetchImpl,
+          });
+        } catch (err) {
+          const nothingStreamed = turnBuffer === '' && toolStepsUsed === 0;
+          if (
+            offerNative &&
+            profile.toolMode === 'auto' &&
+            nothingStreamed &&
+            isToolsUnsupportedError(err)
+          ) {
+            // Provider/router refuses the `tools` parameter: remember it and retry in text mode.
+            useNativeTools = false;
+            this.db.setProfileToolMode(profile.id, 'text');
+            systemPrompt = composeSystemPrompt(toolProtocolFor(false));
+            step--;
+            continue;
+          }
+          throw err;
+        }
 
-        const toolCall = canCallTool ? parseToolCallDetails(fullText) : null;
-        if (toolCall && !controller.signal.aborted) {
-          const startedAt = Date.now();
-          let observation = '';
-
-          if (toolCall.name === 'search_github_skills') {
-            const query = toolCall.params.query || toolCall.args[0] || '';
-            this.recordToolStep({
-              signalId,
-              stepName: 'github_skills',
-              status: 'running',
-              inputObj: { action: 'search_github_skills', query },
-            });
-            try {
-              const found = await searchGithubSkills({
-                query,
-                fetchImpl: this.fetchImpl,
-                signal: controller.signal,
-              });
-              this.recordToolStep({
-                signalId,
-                stepName: 'github_skills',
-                status: 'success',
-                inputObj: { action: 'search_github_skills', query },
-                outputObj: {
-                  count: found.repos.length,
-                  repos: found.repos.map((r) => r.fullName),
-                },
-                durationMs: Date.now() - startedAt,
-              });
-              observation =
-                found.repos.length === 0
-                  ? `Searched GitHub for "${found.query}" — no matching repositories found.`
-                  : `Found ${found.repos.length} GitHub repositories for "${found.query}":\n` +
-                    found.repos
-                      .map(
-                        (r, idx) =>
-                          `${idx + 1}. **${r.fullName}** (★ ${r.stars}${r.language ? `, ${r.language}` : ''})\n   - URL: ${r.url}\n   - Description: ${r.description || '(no description)'}${r.topics.length ? `\n   - Topics: ${r.topics.join(', ')}` : ''}`
-                      )
-                      .join('\n') +
-                    `\n\nIf a repo likely contains SKILL.md files, you may call browse_github_skills on its URL to inspect them, or recommend the best options clearly to the user.`;
-            } catch (ghErr) {
-              const errMsg = adviseOnError(
-                ghErr instanceof Error ? ghErr.message : String(ghErr),
-                cap ?? undefined
-              );
-              this.recordToolStep({
-                signalId,
-                stepName: 'github_skills',
-                status: 'error',
-                inputObj: { action: 'search_github_skills', query },
-                errorMessage: errMsg,
-                durationMs: Date.now() - startedAt,
-              });
-              observation = `Failed to search GitHub skills for "${query}":\n${errMsg}`;
-            }
-          } else if (toolCall.name === 'browse_github_skills') {
-            const url = toolCall.params.url || toolCall.args[0] || '';
-            this.recordToolStep({
-              signalId,
-              stepName: 'github_skills',
-              status: 'running',
-              inputObj: { url },
-            });
-            try {
-              const found = await browseGithubSkills({
-                url,
-                fetchImpl: this.fetchImpl,
-                signal: controller.signal,
-              });
-              this.recordToolStep({
-                signalId,
-                stepName: 'github_skills',
-                status: 'success',
-                inputObj: { url },
-                outputObj: {
-                  repo: found.repoLabel,
-                  count: found.skills.length,
-                  names: found.skills.map((s) => s.name),
-                },
-                durationMs: Date.now() - startedAt,
-              });
-              observation =
-                found.skills.length === 0
-                  ? `Inspected ${found.repoLabel} — no SKILL.md files found.`
-                  : `Found ${found.skills.length} skill(s) in ${found.repoLabel}:\n` +
-                    found.skills
-                      .map(
-                        (s, idx) =>
-                          `${idx + 1}. **${s.name}** (${s.path})\n   - Description: ${s.description}\n   - Raw URL: ${s.rawUrl}\n   - Excerpt: ${s.preview.replace(/\s+/g, ' ').slice(0, 180)}`
-                      )
-                      .join('\n') +
-                    `\n\nRecommend which skill(s) fit best. If the user wants to install one (or asked you to prepare one), you may call propose_install_skill with its rawUrl or wait for their pick.`;
-            } catch (ghErr) {
-              const errMsg = adviseOnError(
-                ghErr instanceof Error ? ghErr.message : String(ghErr),
-                cap ?? undefined
-              );
-              this.recordToolStep({
-                signalId,
-                stepName: 'github_skills',
-                status: 'error',
-                inputObj: { url },
-                errorMessage: errMsg,
-                durationMs: Date.now() - startedAt,
-              });
-              observation = `Failed to inspect GitHub skills at "${url}":\n${errMsg}`;
-            }
-          } else if (toolCall.name === 'propose_install_skill') {
-            const rawUrl = toolCall.params.url || toolCall.args[0] || '';
-            const slug = toolCall.params.slug || toolCall.args[1] || '';
-            const reason = toolCall.params.reason || 'Install skill from GitHub/HTTPS URL';
-            try {
-              const target = parseGithubSkillsTarget(rawUrl);
-              const installUrl = target.kind === 'raw' ? target.rawUrl : rawUrl.trim();
-              const action = this.db.createPendingAction({
-                signalId,
-                actionType: 'install_skill',
-                title: `Install Skill${slug ? `: ${slug}` : ''}`,
-                description: reason,
-                payload: { skillUrl: installUrl, skillSlug: slug || undefined },
-              });
-              this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
-              this.recordToolStep({
-                signalId,
-                stepName: 'github_skills',
-                status: 'success',
-                inputObj: { action: 'propose_install_skill', skillUrl: installUrl },
-                outputObj: { actionId: action.id, status: 'pending_approval' },
-                durationMs: Date.now() - startedAt,
-              });
-              observation = `Created an interactive Approval Card ("${action.title}") for URL ${installUrl}. Tell the user clearly to review and click "Approve & Install" on the card below.`;
-            } catch (propErr) {
-              const errMsg = adviseOnError(
-                propErr instanceof Error ? propErr.message : String(propErr),
-                cap ?? undefined
-              );
-              observation = `Could not create skill install proposal:\n${errMsg}`;
-            }
-          } else if (toolCall.name === 'propose_save_skill') {
-            const rawSlug = (toolCall.params.slug || toolCall.params.skillName || toolCall.args[0] || '')
-              .toLowerCase()
-              .replace(/[^a-z0-9-]+/g, '-')
-              .replace(/^-+|-+$/g, '')
-              .slice(0, 64);
-            const skillName = (toolCall.params.skillName || rawSlug || 'Custom Skill').trim();
-            const description = (
-              toolCall.params.description ||
-              toolCall.params.reason ||
-              'Self-learned workflow skill saved from Axon chat'
-            ).trim();
-            const rawBodyOrMd = (
-              toolCall.params.markdown ||
-              toolCall.params.body ||
-              toolCall.args[1] ||
-              ''
-            ).trim();
-            const reason = (toolCall.params.reason || `Save "${skillName}" as a permanent SKILL.md`).trim();
-
-            if (!rawSlug || !rawBodyOrMd) {
-              observation =
-                'Cannot propose saving skill: provide a valid lowercase slug (e.g. "clip-subtitle-polish") and markdown/body content.';
-            } else {
-              const safeYamlName = skillName.replace(/[\r\n"]+/g, ' ').trim();
-              const safeYamlDesc = description.replace(/[\r\n"]+/g, ' ').trim();
-              const skillMarkdown = rawBodyOrMd.startsWith('---')
-                ? rawBodyOrMd
-                : `---\nname: "${safeYamlName}"\ndescription: "${safeYamlDesc}"\n---\n\n${rawBodyOrMd}\n`;
-
-              const action = this.db.createPendingAction({
-                signalId,
-                actionType: 'save_skill',
-                title: `Save Skill: ${skillName}`,
-                description: reason,
-                payload: {
-                  skillSlug: rawSlug,
-                  skillName,
-                  skillDescription: description,
-                  skillMarkdown,
-                },
-              });
-              this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
-              this.recordToolStep({
-                signalId,
-                stepName: 'github_skills',
-                status: 'success',
-                inputObj: { action: 'propose_save_skill', slug: rawSlug },
-                outputObj: { actionId: action.id, status: 'pending_approval' },
-                durationMs: Date.now() - startedAt,
-              });
-              observation = `Created an interactive Approval Card ("${action.title}") to save permanent skill \`${rawSlug}\`. Tell the user to review the SKILL.md preview and click "Approve & Save Skill" on the card below.`;
-            }
-          } else if (toolCall.name === 'propose_run_command') {
-            const command = toolCall.params.command || toolCall.args[0] || '';
-            const workingDir = toolCall.params.workingDir || toolCall.args[1] || '';
-            const reason = toolCall.params.reason || 'Run terminal command in local PowerShell';
-            if (!command.trim()) {
-              observation = 'Cannot propose an empty terminal command.';
-            } else {
-              const action = this.db.createPendingAction({
-                signalId,
-                actionType: 'run_command',
-                title: `Run Terminal Command`,
-                description: reason,
-                payload: {
-                  command: command.trim(),
-                  workingDir: workingDir.trim() || undefined,
-                },
-              });
-              this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
-              createdActionThisTurn = true;
-              this.recordToolStep({
-                signalId,
-                stepName: 'terminal_cmd',
-                status: 'success',
-                inputObj: { command: command.trim(), workingDir: workingDir.trim() || undefined },
-                outputObj: { actionId: action.id, status: 'pending_approval' },
-                durationMs: Date.now() - startedAt,
-              });
-              observation = `Created a Terminal Approval Card for command: \`${command.trim()}\`. Tell the user to review the command and click "Approve & Run" on the card below before execution.`;
-            }
+        const { fullText } = completion;
+        let calls: ParsedToolCall[] = [];
+        let viaNative = false;
+        if (canCallTool) {
+          if (completion.toolCalls.length > 0) {
+            calls = completion.toolCalls.slice(0, MAX_CALLS_PER_STEP);
+            viaNative = true;
           } else {
-            this.recordToolStep({
-              signalId,
-              stepName: 'chat_tool',
-              status: 'running',
-              inputObj: { tool: toolCall.name, args: toolCall.args },
-            });
+            const textCall = parseTextToolCall(fullText);
+            if (textCall) calls = [textCall];
+          }
+        }
 
-            const registered = this.db.getToolByName(toolCall.name);
-            if (!registered || !registered.enabled) {
-              const errMsg = adviseOnError(
-                registered
-                  ? `Registered tool "${toolCall.name}" is disabled.`
-                  : `Tool "${toolCall.name}" is not registered in Axon.`,
-                cap ?? undefined
-              );
-              toolHistory.push({
-                tool: toolCall.name,
-                args: toolCall.args,
-                status: 'error',
-                durationMs: Date.now() - startedAt,
-              });
-              this.recordToolStep({
-                signalId,
-                stepName: 'chat_tool',
-                status: 'error',
-                inputObj: { tool: toolCall.name, args: toolCall.args },
-                outputObj: { history: toolHistory },
-                errorMessage: errMsg,
-                durationMs: Date.now() - startedAt,
-              });
-              observation = `Tool "${toolCall.name}" could not run:\n${errMsg}`;
-            } else {
-              try {
-                const execRes = await executeRegisteredTool({
-                  tool: registered,
-                  callArgs: toolCall.args,
-                  knownSecrets: this.vault.getAllKnownSecrets(),
-                  signal: controller.signal,
-                });
-                toolHistory.push({
-                  tool: toolCall.name,
-                  args: toolCall.args,
-                  status: 'success',
-                  durationMs: execRes.durationMs,
-                });
-                this.recordToolStep({
-                  signalId,
-                  stepName: 'chat_tool',
-                  status: 'success',
-                  inputObj: { tool: toolCall.name, args: execRes.args },
-                  outputObj: {
-                    stdout: execRes.stdout.slice(0, 1500),
-                    stderr: execRes.stderr.slice(0, 500),
-                    history: toolHistory,
-                  },
-                  durationMs: execRes.durationMs,
-                });
-                observation = `Tool "${toolCall.name}" executed successfully (${execRes.durationMs}ms):\nSTDOUT:\n${execRes.stdout || '(empty)'}${execRes.stderr ? `\nSTDERR:\n${execRes.stderr}` : ''}`;
-              } catch (toolErr) {
-                const rawErr = redactSecrets(
-                  toolErr instanceof Error ? toolErr.message : String(toolErr),
-                  this.vault.getAllKnownSecrets()
-                );
-                const advisedToolErr = adviseOnError(rawErr, cap ?? undefined);
-                toolHistory.push({
-                  tool: toolCall.name,
-                  args: toolCall.args,
-                  status: 'error',
-                  durationMs: Date.now() - startedAt,
-                });
-                this.recordToolStep({
-                  signalId,
-                  stepName: 'chat_tool',
-                  status: 'error',
-                  inputObj: { tool: toolCall.name, args: toolCall.args },
-                  outputObj: { history: toolHistory },
-                  errorMessage: advisedToolErr,
-                  durationMs: Date.now() - startedAt,
-                });
-                observation = `Tool "${toolCall.name}" failed:\n${advisedToolErr}`;
-              }
-            }
+        if (calls.length > 0 && !controller.signal.aborted) {
+          toolStepsUsed++;
+          const results: Array<{ call: ParsedToolCall; outcome: ToolOutcome }> = [];
+          for (const call of calls) {
+            const outcome = await runToolCall(call, handlerMap, toolCtx);
+            if (outcome.createdApprovalCard) createdActionThisTurn = true;
+            results.push({ call, outcome });
           }
 
-          llmMessages.push({ role: 'assistant', content: fullText });
-          llmMessages.push({
-            role: 'user',
-            content: `${observation}\n\nProvide a clear, practical response in the user's conversation language (NOT English if the user spoke Indonesian).`,
-          });
+          const languageReminder =
+            "Provide a clear, practical response in the user's conversation language (NOT English if the user spoke Indonesian).";
+          if (viaNative) {
+            llmMessages.push({ role: 'assistant', content: fullText, toolCalls: calls });
+            results.forEach((r, idx) => {
+              llmMessages.push({
+                role: 'tool',
+                toolCallId: r.call.id,
+                toolName: r.call.name,
+                content:
+                  idx === results.length - 1
+                    ? `${r.outcome.observation}\n\n${languageReminder}`
+                    : r.outcome.observation,
+              });
+            });
+          } else {
+            llmMessages.push({ role: 'assistant', content: fullText });
+            llmMessages.push({
+              role: 'user',
+              content: `${results[0].outcome.observation}\n\n${languageReminder}`,
+            });
+          }
+
+          // Stop offering tools when the model repeats the exact call that just failed.
+          for (const r of results) {
+            if (r.outcome.isError) {
+              const key = `${r.call.name}:${JSON.stringify(r.call.arguments)}`;
+              if (key === lastFailedCallKey) repeatedFailure = true;
+              lastFailedCallKey = key;
+            } else {
+              lastFailedCallKey = null;
+            }
+          }
           continue;
         }
 
         const sanitized = sanitizeLeakedToolCallText(fullText);
-        const safeText = sanitized.hadTruncatedToolCall
+        let safeText = sanitized.hadTruncatedToolCall
           ? sanitized.cleaned ||
             `Model \`${profile.model}\` memotong respons tool-call sebelum selesai (output terpotong di tengah JSON).\n\n**Solusi:**\n- Kirim ulang pertanyaanmu sekali lagi, atau\n- Ganti ke model spesifik (non-\`auto\`) yang stabil untuk tool-calling di **Settings → LLM Providers**.`
           : fullText;
+        if (!safeText.trim() && completion.toolCalls.length > 0) {
+          safeText = repeatedFailure
+            ? 'Tool yang sama gagal dua kali dengan argumen yang sama, jadi aku berhenti mencoba. Cek detail error di panel Tools, lalu kirim ulang permintaanmu dengan info yang lebih spesifik.'
+            : `Batas ${MAX_TOOL_STEPS} langkah tool untuk satu pesan sudah tercapai. Kirim "lanjut" kalau mau aku teruskan.`;
+        }
 
         if (!flushed && safeText) {
+          streamedText += safeText;
+          this.wsHub.broadcast({
+            type: 'chat:chunk',
+            payload: { signalId, messageId: assistantMsg.id, chunk: safeText },
+          });
+        } else if (flushed && safeText && !fullText.trim()) {
           streamedText += safeText;
           this.wsHub.broadcast({
             type: 'chat:chunk',
