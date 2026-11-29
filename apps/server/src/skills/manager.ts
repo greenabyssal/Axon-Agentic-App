@@ -1,0 +1,336 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SkillRecord, SkillSource } from '@agentapp/shared';
+import type { AppDatabase } from '../storage/db.js';
+import type { SecretVault } from '../storage/vault.js';
+import { streamCompletion } from '../llm/client.js';
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_IMPORT_BYTES = 100 * 1024;
+
+const STARTER_SKILLS: Array<{ slug: string; rawMarkdown: string }> = [
+  {
+    slug: 'memecoin-momentum',
+    rawMarkdown: `---
+name: Memecoin Momentum
+description: Evaluate short-term volume acceleration, buy/sell flow, and narrative strength for newly trending tokens.
+---
+
+# Memecoin Momentum Playbook
+
+When analyzing a token, explicitly check:
+1. **Volume-to-Liquidity Ratio:** Compare 24h and 1h volume against USD liquidity. High turnover (>2x liquidity in 1h) signals active momentum, while tiny volume (<0.1x) suggests fading interest.
+2. **Order Flow Imbalance:** Look at 5m and 1h buys vs sells. Healthy organic runs usually show sustained buy count outpacing sells without sudden one-sided exhaustion.
+3. **Narrative Fit:** Check the Telegram call context and token symbol/socials for clear meme/catalyst relevance rather than recycled copy-paste shills.
+`,
+  },
+  {
+    slug: 'rug-risk-checklist',
+    rawMarkdown: `---
+name: Rug Risk Checklist
+description: Flag thin liquidity, extreme FDV-to-liquidity imbalance, missing socials, and suspicious launch patterns.
+---
+
+# Rug Risk Checklist
+
+Apply these defensive checks to every signal:
+1. **Liquidity Depth:** Flag pairs below \$15,000 USD liquidity as high slippage / rug risk.
+2. **FDV vs Liquidity:** If FDV is >30x USD liquidity, warn about severe exit-liquidity risk.
+3. **Social & Identity Presence:** Note whether website and X/Twitter links exist in Dexscreener metadata; missing socials on an older pair is a yellow/red flag.
+4. **Fresh Pair Caution:** If pair age is under 1 hour, remind the user to verify contract ownership/LP lock externally before any manual action.
+`,
+  },
+];
+
+export function sanitizeSlug(raw: string): string {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!SLUG_RE.test(normalized)) {
+    throw new Error('Invalid skill slug: use lowercase letters, numbers, and hyphens only');
+  }
+  return normalized;
+}
+
+export function parseSkillMarkdown(
+  rawMarkdown: string,
+  fallbackSlug: string
+): { name: string; description: string; body: string } {
+  const trimmed = rawMarkdown.trim();
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(trimmed);
+  if (!match) {
+    return {
+      name: fallbackSlug,
+      description: 'Custom analysis instruction skill',
+      body: trimmed,
+    };
+  }
+  const frontmatter = match[1];
+  const body = match[2].trim();
+  let name = fallbackSlug;
+  let description = 'Custom analysis instruction skill';
+  for (const line of frontmatter.split(/\r?\n/)) {
+    const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(line.trim());
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    const val = kv[2].replace(/^['"]|['"]$/g, '').trim();
+    if (key === 'name' && val) name = val;
+    if (key === 'description' && val) description = val;
+  }
+  return { name, description, body };
+}
+
+export class SkillsManager {
+  private readonly skillsDir: string;
+  private readonly db: AppDatabase;
+  private readonly vault: SecretVault;
+  private readonly fetchImpl?: typeof fetch;
+
+  constructor(deps: {
+    skillsDir: string;
+    db: AppDatabase;
+    vault: SecretVault;
+    fetchImpl?: typeof fetch;
+  }) {
+    this.skillsDir = path.resolve(deps.skillsDir);
+    this.db = deps.db;
+    this.vault = deps.vault;
+    this.fetchImpl = deps.fetchImpl;
+    fs.mkdirSync(this.skillsDir, { recursive: true });
+  }
+
+  private resolveSkillFile(slug: string): string {
+    if (!SLUG_RE.test(slug)) {
+      throw new Error('Invalid skill slug');
+    }
+    const targetDir = path.resolve(this.skillsDir, slug);
+    const relative = path.relative(this.skillsDir, targetDir);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error('Invalid skill path');
+    }
+    return path.join(targetDir, 'SKILL.md');
+  }
+
+  seedDefaults(): void {
+    const entries = fs.readdirSync(this.skillsDir, { withFileTypes: true });
+    const hasSkillDirs = entries.some(
+      (e) => e.isDirectory() && fs.existsSync(path.join(this.skillsDir, e.name, 'SKILL.md'))
+    );
+    if (hasSkillDirs) return;
+
+    for (const starter of STARTER_SKILLS) {
+      this.saveSkill({
+        slug: starter.slug,
+        rawMarkdown: starter.rawMarkdown,
+        source: 'builtin',
+        enabled: true,
+      });
+    }
+  }
+
+  listSkills(): SkillRecord[] {
+    const stateMap = new Map(this.db.listSkillStates().map((s) => [s.slug, s]));
+    const entries = fs.readdirSync(this.skillsDir, { withFileTypes: true });
+    const skills: SkillRecord[] = [];
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !SLUG_RE.test(entry.name)) continue;
+      const filePath = path.join(this.skillsDir, entry.name, 'SKILL.md');
+      if (!fs.existsSync(filePath)) continue;
+
+      const rawMarkdown = fs.readFileSync(filePath, 'utf8');
+      const parsed = parseSkillMarkdown(rawMarkdown, entry.name);
+      const state = stateMap.get(entry.name);
+      const stat = fs.statSync(filePath);
+      skills.push({
+        slug: entry.name,
+        name: parsed.name,
+        description: parsed.description,
+        body: parsed.body,
+        rawMarkdown,
+        enabled: state ? state.enabled : true,
+        source: state ? state.source : 'local',
+        updatedAt: state ? state.updatedAt : stat.mtime.toISOString(),
+      });
+    }
+
+    return skills.sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  saveSkill(input: {
+    slug: string;
+    rawMarkdown: string;
+    source?: SkillSource;
+    enabled?: boolean;
+  }): SkillRecord {
+    if (!SLUG_RE.test(input.slug)) {
+      throw new Error('Invalid skill slug: use lowercase letters, numbers, and hyphens only');
+    }
+    const trimmed = input.rawMarkdown.trim();
+    if (!trimmed) {
+      throw new Error('Skill markdown cannot be empty');
+    }
+    if (Buffer.byteLength(trimmed, 'utf8') > MAX_IMPORT_BYTES) {
+      throw new Error('Skill markdown exceeds 100KB limit');
+    }
+
+    const filePath = this.resolveSkillFile(input.slug);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, `${trimmed}\n`, 'utf8');
+
+    const existingState = this.db.listSkillStates().find((s) => s.slug === input.slug);
+    const state = this.db.upsertSkillState(
+      input.slug,
+      input.enabled ?? existingState?.enabled ?? true,
+      input.source ?? existingState?.source ?? 'local'
+    );
+
+    const parsed = parseSkillMarkdown(trimmed, input.slug);
+    return {
+      slug: input.slug,
+      name: parsed.name,
+      description: parsed.description,
+      body: parsed.body,
+      rawMarkdown: `${trimmed}\n`,
+      enabled: state.enabled,
+      source: state.source,
+      updatedAt: state.updatedAt,
+    };
+  }
+
+  setEnabled(slug: string, enabled: boolean): SkillRecord | null {
+    const existing = this.listSkills().find((s) => s.slug === slug);
+    if (!existing) return null;
+    const state = this.db.upsertSkillState(slug, enabled, existing.source);
+    return { ...existing, enabled: state.enabled, updatedAt: state.updatedAt };
+  }
+
+  deleteSkill(slug: string): boolean {
+    const filePath = this.resolveSkillFile(slug);
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) return false;
+    fs.rmSync(dir, { recursive: true, force: true });
+    this.db.deleteSkillState(slug);
+    return true;
+  }
+
+  async importFromUrl(rawUrl: string, fetchOverride?: typeof fetch): Promise<SkillRecord> {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl.trim());
+    } catch {
+      throw new Error('Invalid URL');
+    }
+    if (parsedUrl.protocol !== 'https:') {
+      throw new Error('Only HTTPS URLs are allowed for skill imports');
+    }
+
+    const fetchFn = fetchOverride ?? this.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let text: string;
+    try {
+      const res = await fetchFn(parsedUrl.toString(), {
+        headers: { Accept: 'text/markdown, text/plain, */*' },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch skill URL (HTTP ${res.status})`);
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (
+        contentType &&
+        !contentType.includes('text/') &&
+        !contentType.includes('markdown') &&
+        !contentType.includes('octet-stream')
+      ) {
+        throw new Error(`Unsupported content-type for SKILL.md: ${contentType}`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > MAX_IMPORT_BYTES) {
+        throw new Error('Imported skill exceeds 100KB size limit');
+      }
+      text = buf.toString('utf8').trim();
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!text) {
+      throw new Error('Imported skill file is empty');
+    }
+
+    const parsedMeta = parseSkillMarkdown(text, 'imported-skill');
+    const pathParts = parsedUrl.pathname.split('/').filter(Boolean);
+    const parentOrFile =
+      pathParts.at(-1)?.toLowerCase() === 'skill.md' && pathParts.length >= 2
+        ? pathParts.at(-2)!
+        : pathParts.at(-1)?.replace(/\.md$/i, '') || parsedMeta.name;
+    const slug = sanitizeSlug(parsedMeta.name !== 'imported-skill' ? parsedMeta.name : parentOrFile);
+
+    return this.saveSkill({ slug, rawMarkdown: text, source: 'imported', enabled: true });
+  }
+
+  async draftSkillWithAi(prompt: string): Promise<{
+    suggestedSlug: string;
+    name: string;
+    description: string;
+    rawMarkdown: string;
+  }> {
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error('Configure and activate an LLM profile in Settings first');
+    }
+    const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+    const { fullText } = await streamCompletion({
+      profile: { ...profile, temperature: 0.3, maxTokens: 1200 },
+      apiKey,
+      systemPrompt: `You author concise, instruction-only SKILL.md files for a crypto signal analyzer agent.
+Output ONLY a valid SKILL.md starting with YAML frontmatter:
+---
+name: <short-skill-name>
+description: <one-sentence summary>
+---
+
+<clear markdown checklist/rubric>
+Never include shell scripts, code execution commands, or markdown code fences wrapping the whole document.`,
+      messages: [{ role: 'user', content: prompt.trim() }],
+      onChunk: () => {},
+      fetchImpl: this.fetchImpl,
+    });
+
+    const cleaned = fullText
+      .trim()
+      .replace(/^```(?:markdown|md)?\r?\n/i, '')
+      .replace(/\r?\n```$/, '')
+      .trim();
+
+    const parsed = parseSkillMarkdown(cleaned, 'custom-skill');
+    let suggestedSlug = 'custom-skill';
+    try {
+      suggestedSlug = sanitizeSlug(parsed.name);
+    } catch {
+      suggestedSlug = 'custom-skill';
+    }
+
+    return {
+      suggestedSlug,
+      name: parsed.name,
+      description: parsed.description,
+      rawMarkdown: cleaned,
+    };
+  }
+
+  buildSystemPrompt(basePrompt: string): string {
+    const active = this.listSkills().filter((s) => s.enabled);
+    if (active.length === 0) return basePrompt;
+
+    const sections = active.map(
+      (s) => `### Skill: ${s.name}\n${s.description ? `_${s.description}_\n\n` : ''}${s.body}`
+    );
+    return `${basePrompt.trim()}\n\n## Active Skills\nApply the following active instruction skills:\n\n${sections.join(
+      '\n\n---\n\n'
+    )}`;
+  }
+}

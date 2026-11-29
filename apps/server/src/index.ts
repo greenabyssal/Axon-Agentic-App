@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { AppDatabase } from './storage/db.js';
 import { SecretVault } from './storage/vault.js';
 import { WsHub } from './ws/hub.js';
+import { SkillsManager } from './skills/manager.js';
 import { buildApp } from './app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,8 +25,14 @@ async function main(): Promise<void> {
   db.migrate();
   const vault = new SecretVault(dataDir);
   const wsHub = new WsHub();
+  const skillsManager = new SkillsManager({
+    skillsDir: path.join(dataDir, 'skills'),
+    db,
+    vault,
+  });
+  skillsManager.seedDefaults();
 
-  const app = await buildApp({ db, vault, wsHub, webDistDir });
+  const app = await buildApp({ db, vault, wsHub, skillsManager, webDistDir });
 
   const shutdown = async () => {
     await app.close();

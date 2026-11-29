@@ -7,12 +7,15 @@ import fastifyStatic from '@fastify/static';
 import type { AppDatabase } from './storage/db.js';
 import type { SecretVault } from './storage/vault.js';
 import type { WsHub } from './ws/hub.js';
+import type { SkillsManager } from './skills/manager.js';
 import { registerSettingsRoutes } from './routes/settings.js';
+import { registerSkillsRoutes } from './routes/skills.js';
 
 export interface AppDependencies {
   db: AppDatabase;
   vault: SecretVault;
   wsHub: WsHub;
+  skillsManager?: SkillsManager;
   webDistDir?: string;
   fetchImpl?: typeof fetch;
 }
@@ -34,6 +37,10 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     vault: deps.vault,
     fetchImpl: deps.fetchImpl,
   });
+
+  if (deps.skillsManager) {
+    await registerSkillsRoutes(app, deps.skillsManager);
+  }
 
   if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {
     await app.register(fastifyStatic, {
