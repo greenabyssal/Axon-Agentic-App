@@ -94,7 +94,9 @@ function describeAction(a: PendingActionRecord): string {
         ? ` (${p.skillSlug})`
         : p.mcpTool
           ? ` (${p.mcpServerName ?? ''} ${p.mcpTool})`
-          : '';
+          : p.mcpNewServer
+            ? ` (MCP server "${p.mcpNewServer.name}")`
+            : '';
   return `  - [${a.status}] ${oneLine(a.title, 80)}${detail} (id ${a.id})`;
 }
 

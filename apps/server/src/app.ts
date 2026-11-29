@@ -19,6 +19,7 @@ import { registerTelegramRoutes } from './routes/telegram.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerToolsRoutes } from './routes/tools.js';
 import { registerMcpRoutes } from './routes/mcp.js';
+import type { DiscoveryEnv } from './mcp/discovery.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import type { AttachmentStore } from './storage/attachments.js';
 import type { McpManager } from './mcp/manager.js';
@@ -37,6 +38,8 @@ export interface AppDependencies {
   webDistDir?: string;
   fetchImpl?: typeof fetch;
   mcpManager?: McpManager;
+  /** Overrides where MCP config discovery looks (tests). */
+  mcpDiscoveryEnv?: DiscoveryEnv;
   /** Chat image storage (upload / serve routes). */
   attachments?: AttachmentStore;
   /**
@@ -99,7 +102,7 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
 
   if (deps.mcpManager) {
     const manager = deps.mcpManager;
-    await registerMcpRoutes(app, { db: deps.db, vault: deps.vault, manager });
+    await registerMcpRoutes(app, { db: deps.db, vault: deps.vault, manager, discoveryEnv: deps.mcpDiscoveryEnv });
     app.addHook('onClose', async () => {
       await manager.closeAll();
     });

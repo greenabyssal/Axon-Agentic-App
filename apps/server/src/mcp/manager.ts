@@ -4,8 +4,15 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
-import type { McpServerRecord, McpServerStatus, McpToolInfo } from '@agentapp/shared';
+import {
+  mcpLaunchProblem,
+  type McpServerRecord,
+  type McpServerStatus,
+  type McpToolInfo,
+} from '@agentapp/shared';
 import type { AppDatabase } from '../storage/db.js';
 import { redactSecrets, type SecretVault } from '../storage/vault.js';
 
@@ -16,7 +23,7 @@ const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 
 interface Connection {
   client: Client;
-  transport: StdioClientTransport;
+  transport: Transport;
   tools: McpToolInfo[] | null;
   stderrTail: string;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -93,6 +100,8 @@ export class McpManager {
       vault: SecretVault;
       idleMs?: number;
       onStatus?: (status: McpServerStatus) => void;
+      /** For tests; http transport only. */
+      fetchImpl?: typeof fetch;
     }
   ) {
     this.idleMs = deps.idleMs ?? DEFAULT_IDLE_MS;
@@ -133,16 +142,11 @@ export class McpManager {
     if (pending) return pending;
 
     const server = this.requireServer(serverId);
-    const launch = resolveLaunchCommand(server.command, server.args);
+    const problem = mcpLaunchProblem(server);
+    if (problem) throw new Error(`MCP server "${server.name}": ${problem}`);
     const promise = (async () => {
       this.setStatus({ serverId, state: 'starting', error: null });
-      const transport = new StdioClientTransport({
-        command: launch.command,
-        args: launch.args,
-        cwd: server.cwd || undefined,
-        env: { ...getDefaultEnvironment(), ...this.deps.vault.getMcpEnv(serverId) },
-        stderr: 'pipe',
-      });
+      const transport = this.createTransport(server);
       const conn: Connection = {
         client: new Client({ name: 'axon', version: '1.0.0' }),
         transport,
@@ -151,7 +155,7 @@ export class McpManager {
         idleTimer: null,
         closingOnPurpose: false,
       };
-      transport.stderr?.on('data', (chunk: Buffer | string) => {
+      (transport as Partial<StdioClientTransport>).stderr?.on('data', (chunk: Buffer | string) => {
         conn.stderrTail = (conn.stderrTail + String(chunk)).slice(-2000);
       });
       conn.client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
@@ -167,7 +171,10 @@ export class McpManager {
           this.setStatus({
             serverId,
             state: 'error',
-            error: `Server process exited unexpectedly.${tail ? ` Last output: ${tail}` : ''}`,
+            error:
+              server.transport === 'http'
+                ? 'The remote MCP connection was closed.'
+                : `Server process exited unexpectedly.${tail ? ` Last output: ${tail}` : ''}`,
           });
         }
       };
@@ -194,6 +201,30 @@ export class McpManager {
     } finally {
       this.starting.delete(serverId);
     }
+  }
+
+  /**
+   * stdio: child process with the vault env. http: Streamable HTTP with the vault entries sent
+   * as request headers (e.g. Authorization: Bearer …). OAuth is not supported.
+   */
+  private createTransport(server: McpServerRecord): Transport {
+    const secrets = this.deps.vault.getMcpEnv(server.id);
+    if (server.transport === 'http') {
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(secrets)) if (v) headers[k] = v;
+      return new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers, redirect: 'error' },
+        fetch: this.deps.fetchImpl,
+      });
+    }
+    const launch = resolveLaunchCommand(server.command, server.args);
+    return new StdioClientTransport({
+      command: launch.command,
+      args: launch.args,
+      cwd: server.cwd || undefined,
+      env: { ...getDefaultEnvironment(), ...secrets },
+      stderr: 'pipe',
+    });
   }
 
   /** Starts the server if needed and returns its tools (also refreshing the DB cache). */

@@ -5,6 +5,7 @@ import type {
   FilterSettings,
   LlmProfileInput,
   LlmProfilePublic,
+  McpConfigCandidate,
   McpServerInput,
   McpServerRecord,
   McpServerStatus,
@@ -29,7 +30,12 @@ import type {
   WebSearchSettingsPublic,
 } from '@agentapp/shared';
 
-export type McpServerView = McpServerRecord & { status: McpServerStatus };
+export type McpServerView = McpServerRecord & { status: McpServerStatus; missingEnv: string[] };
+export type McpCandidateView = McpConfigCandidate & { alreadyAdded: boolean };
+export interface McpDiscoverResult {
+  candidates: McpCandidateView[];
+  scanned: Array<{ source: string; path: string; found: boolean; error?: string }>;
+}
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 let sessionTokenPromise: Promise<string> | null = null;
@@ -271,6 +277,10 @@ export const api = {
     }),
   disconnectMcpServer: (id: string) =>
     request<McpServerView>(`/api/mcp/servers/${id}/disconnect`, { method: 'POST', body: '{}' }),
+  discoverMcpConfigs: (folders: string[] = []) =>
+    request<McpDiscoverResult>('/api/mcp/discover', { method: 'POST', body: JSON.stringify({ folders }) }),
+  importMcpConfig: (input: { id: string; folders?: string[]; name?: string }) =>
+    request<McpServerView>('/api/mcp/import', { method: 'POST', body: JSON.stringify(input) }),
   setMcpToolSettings: (id: string, input: McpToolSettingsInput) =>
     request<McpServerView>(`/api/mcp/servers/${id}/tools`, {
       method: 'PUT',
