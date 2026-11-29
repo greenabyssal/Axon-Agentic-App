@@ -1,0 +1,645 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  FilterSettingsSchema,
+  type ChatMessageRecord,
+  type ChatRole,
+  type DexscreenerSnapshot,
+  type FilterSettings,
+  type LlmProviderType,
+  type SignalRecord,
+  type SignalSourceType,
+  type SignalStatus,
+  type SignalVerdict,
+  type SkillSource,
+  type ToolRunRecord,
+  type ToolStepName,
+  type ToolStepStatus,
+} from '@agentapp/shared';
+
+export interface LlmProfileRow {
+  id: string;
+  name: string;
+  providerType: LlmProviderType;
+  baseUrl: string;
+  model: string;
+  systemPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TelegramConfigRow {
+  apiId: number | null;
+  phoneMasked: string | null;
+  selectedDialogIds: string[];
+  updatedAt: string;
+}
+
+export interface SkillStateRow {
+  slug: string;
+  enabled: boolean;
+  source: SkillSource;
+  updatedAt: string;
+}
+
+export class AppDatabase {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  }
+
+  migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS llm_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        provider_type TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        model TEXT NOT NULL,
+        system_prompt TEXT NOT NULL,
+        temperature REAL NOT NULL,
+        max_tokens INTEGER NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS telegram_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        api_id INTEGER,
+        phone_masked TEXT,
+        selected_dialog_ids_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS filter_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        auto_analyze INTEGER NOT NULL DEFAULT 1,
+        dedupe_minutes INTEGER NOT NULL DEFAULT 15,
+        min_liquidity_usd REAL NOT NULL DEFAULT 0,
+        min_volume_24h_usd REAL NOT NULL DEFAULT 0,
+        max_pair_age_hours REAL NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS signals (
+        id TEXT PRIMARY KEY,
+        source_type TEXT NOT NULL,
+        source_channel_id TEXT,
+        source_channel_name TEXT,
+        source_message_id TEXT,
+        raw_text TEXT NOT NULL,
+        extracted_address TEXT NOT NULL,
+        chain_hint TEXT,
+        status TEXT NOT NULL,
+        verdict TEXT NOT NULL DEFAULT 'UNKNOWN',
+        dexscreener_json TEXT,
+        filter_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_tg_unique
+        ON signals(source_type, source_channel_id, source_message_id)
+        WHERE source_type = 'telegram' AND source_channel_id IS NOT NULL AND source_message_id IS NOT NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_signals_addr_created
+        ON signals(extracted_address, created_at);
+
+      CREATE TABLE IF NOT EXISTS tool_runs (
+        id TEXT PRIMARY KEY,
+        signal_id TEXT NOT NULL REFERENCES signals(id) ON DELETE CASCADE,
+        step_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        input_json TEXT,
+        output_json TEXT,
+        error_message TEXT,
+        duration_ms INTEGER,
+        created_at TEXT NOT NULL,
+        UNIQUE(signal_id, step_name)
+      );
+
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id TEXT PRIMARY KEY,
+        signal_id TEXT NOT NULL REFERENCES signals(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        model_used TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS skill_states (
+        slug TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        source TEXT NOT NULL DEFAULT 'local',
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO telegram_config (id, api_id, phone_masked, selected_dialog_ids_json, updated_at)
+         VALUES (1, NULL, NULL, '[]', ?)`
+      )
+      .run(now);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO filter_settings (id, auto_analyze, dedupe_minutes, min_liquidity_usd, min_volume_24h_usd, max_pair_age_hours)
+         VALUES (1, 1, 15, 0, 0, 0)`
+      )
+      .run();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // --- LLM Profiles ---
+
+  listProfiles(): LlmProfileRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at
+         FROM llm_profiles ORDER BY created_at ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProfile(r));
+  }
+
+  getProfile(id: string): LlmProfileRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at
+         FROM llm_profiles WHERE id = ?`
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapProfile(row) : null;
+  }
+
+  getActiveProfile(): LlmProfileRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at
+         FROM llm_profiles WHERE is_active = 1 LIMIT 1`
+      )
+      .get() as Record<string, unknown> | undefined;
+    return row ? this.mapProfile(row) : null;
+  }
+
+  createProfile(input: {
+    name: string;
+    providerType: LlmProviderType;
+    baseUrl: string;
+    model: string;
+    systemPrompt: string;
+    temperature: number;
+    maxTokens: number;
+    isActive: boolean;
+  }): LlmProfileRow {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    if (input.isActive) {
+      this.db.prepare('UPDATE llm_profiles SET is_active = 0').run();
+    }
+    this.db
+      .prepare(
+        `INSERT INTO llm_profiles (id, name, provider_type, base_url, model, system_prompt, temperature, max_tokens, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.providerType,
+        input.baseUrl,
+        input.model,
+        input.systemPrompt,
+        input.temperature,
+        input.maxTokens,
+        input.isActive ? 1 : 0,
+        now,
+        now
+      );
+    return this.getProfile(id)!;
+  }
+
+  updateProfile(
+    id: string,
+    input: {
+      name: string;
+      providerType: LlmProviderType;
+      baseUrl: string;
+      model: string;
+      systemPrompt: string;
+      temperature: number;
+      maxTokens: number;
+      isActive: boolean;
+    }
+  ): LlmProfileRow | null {
+    const existing = this.getProfile(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    if (input.isActive) {
+      this.db.prepare('UPDATE llm_profiles SET is_active = 0').run();
+    }
+    this.db
+      .prepare(
+        `UPDATE llm_profiles
+         SET name = ?, provider_type = ?, base_url = ?, model = ?, system_prompt = ?, temperature = ?, max_tokens = ?, is_active = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        input.name,
+        input.providerType,
+        input.baseUrl,
+        input.model,
+        input.systemPrompt,
+        input.temperature,
+        input.maxTokens,
+        input.isActive ? 1 : 0,
+        now,
+        id
+      );
+    return this.getProfile(id);
+  }
+
+  activateProfile(id: string): LlmProfileRow | null {
+    const existing = this.getProfile(id);
+    if (!existing) return null;
+    this.db.prepare('UPDATE llm_profiles SET is_active = 0').run();
+    this.db
+      .prepare('UPDATE llm_profiles SET is_active = 1, updated_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+    return this.getProfile(id);
+  }
+
+  deleteProfile(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM llm_profiles WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  private mapProfile(r: Record<string, unknown>): LlmProfileRow {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      providerType: r.provider_type as LlmProviderType,
+      baseUrl: String(r.base_url),
+      model: String(r.model),
+      systemPrompt: String(r.system_prompt),
+      temperature: Number(r.temperature),
+      maxTokens: Number(r.max_tokens),
+      isActive: Number(r.is_active) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  // --- Filter Settings ---
+
+  getFilterSettings(): FilterSettings {
+    const r = this.db
+      .prepare(
+        `SELECT auto_analyze, dedupe_minutes, min_liquidity_usd, min_volume_24h_usd, max_pair_age_hours
+         FROM filter_settings WHERE id = 1`
+      )
+      .get() as Record<string, unknown>;
+    return FilterSettingsSchema.parse({
+      autoAnalyze: Number(r.auto_analyze) === 1,
+      dedupeMinutes: Number(r.dedupe_minutes),
+      minLiquidityUsd: Number(r.min_liquidity_usd),
+      minVolume24hUsd: Number(r.min_volume_24h_usd),
+      maxPairAgeHours: Number(r.max_pair_age_hours),
+    });
+  }
+
+  updateFilterSettings(settings: FilterSettings): FilterSettings {
+    const parsed = FilterSettingsSchema.parse(settings);
+    this.db
+      .prepare(
+        `UPDATE filter_settings
+         SET auto_analyze = ?, dedupe_minutes = ?, min_liquidity_usd = ?, min_volume_24h_usd = ?, max_pair_age_hours = ?
+         WHERE id = 1`
+      )
+      .run(
+        parsed.autoAnalyze ? 1 : 0,
+        parsed.dedupeMinutes,
+        parsed.minLiquidityUsd,
+        parsed.minVolume24hUsd,
+        parsed.maxPairAgeHours
+      );
+    return this.getFilterSettings();
+  }
+
+  // --- Telegram Config ---
+
+  getTelegramConfig(): TelegramConfigRow {
+    const r = this.db
+      .prepare(
+        `SELECT api_id, phone_masked, selected_dialog_ids_json, updated_at
+         FROM telegram_config WHERE id = 1`
+      )
+      .get() as Record<string, unknown>;
+    return {
+      apiId: r.api_id === null ? null : Number(r.api_id),
+      phoneMasked: r.phone_masked === null ? null : String(r.phone_masked),
+      selectedDialogIds: JSON.parse(String(r.selected_dialog_ids_json)) as string[],
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  updateTelegramConfig(patch: {
+    apiId?: number | null;
+    phoneMasked?: string | null;
+    selectedDialogIds?: string[];
+  }): TelegramConfigRow {
+    const current = this.getTelegramConfig();
+    const apiId = patch.apiId !== undefined ? patch.apiId : current.apiId;
+    const phoneMasked = patch.phoneMasked !== undefined ? patch.phoneMasked : current.phoneMasked;
+    const selectedDialogIds =
+      patch.selectedDialogIds !== undefined ? patch.selectedDialogIds : current.selectedDialogIds;
+    this.db
+      .prepare(
+        `UPDATE telegram_config
+         SET api_id = ?, phone_masked = ?, selected_dialog_ids_json = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(apiId, phoneMasked, JSON.stringify(selectedDialogIds), new Date().toISOString());
+    return this.getTelegramConfig();
+  }
+
+  // --- Signals ---
+
+  createSignal(input: {
+    sourceType: SignalSourceType;
+    sourceChannelId: string | null;
+    sourceChannelName: string | null;
+    sourceMessageId: string | null;
+    rawText: string;
+    extractedAddress: string;
+    chainHint: string | null;
+    status: SignalStatus;
+    verdict?: SignalVerdict;
+    dexscreener?: DexscreenerSnapshot | null;
+    filterReason?: string | null;
+  }): SignalRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO signals (
+          id, source_type, source_channel_id, source_channel_name, source_message_id,
+          raw_text, extracted_address, chain_hint, status, verdict, dexscreener_json,
+          filter_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sourceType,
+        input.sourceChannelId,
+        input.sourceChannelName,
+        input.sourceMessageId,
+        input.rawText,
+        input.extractedAddress,
+        input.chainHint,
+        input.status,
+        input.verdict ?? 'UNKNOWN',
+        input.dexscreener ? JSON.stringify(input.dexscreener) : null,
+        input.filterReason ?? null,
+        now,
+        now
+      );
+    return this.getSignal(id)!;
+  }
+
+  updateSignal(
+    id: string,
+    patch: {
+      status?: SignalStatus;
+      verdict?: SignalVerdict;
+      dexscreener?: DexscreenerSnapshot | null;
+      filterReason?: string | null;
+      chainHint?: string | null;
+    }
+  ): SignalRecord | null {
+    const cur = this.getSignal(id);
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE signals
+         SET status = ?, verdict = ?, dexscreener_json = ?, filter_reason = ?, chain_hint = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.status ?? cur.status,
+        patch.verdict ?? cur.verdict,
+        patch.dexscreener !== undefined
+          ? patch.dexscreener
+            ? JSON.stringify(patch.dexscreener)
+            : null
+          : cur.dexscreener
+            ? JSON.stringify(cur.dexscreener)
+            : null,
+        patch.filterReason !== undefined ? patch.filterReason : cur.filterReason,
+        patch.chainHint !== undefined ? patch.chainHint : cur.chainHint,
+        now,
+        id
+      );
+    return this.getSignal(id);
+  }
+
+  getSignal(id: string): SignalRecord | null {
+    const row = this.db.prepare('SELECT * FROM signals WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSignal(row) : null;
+  }
+
+  listSignals(limit = 100): SignalRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM signals ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSignal(r));
+  }
+
+  hasRecentAddressSignal(address: string, sinceIso: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM signals
+         WHERE LOWER(extracted_address) = LOWER(?) AND created_at >= ?
+         LIMIT 1`
+      )
+      .get(address, sinceIso);
+    return Boolean(row);
+  }
+
+  private mapSignal(r: Record<string, unknown>): SignalRecord {
+    return {
+      id: String(r.id),
+      sourceType: r.source_type as SignalSourceType,
+      sourceChannelId: r.source_channel_id === null ? null : String(r.source_channel_id),
+      sourceChannelName: r.source_channel_name === null ? null : String(r.source_channel_name),
+      sourceMessageId: r.source_message_id === null ? null : String(r.source_message_id),
+      rawText: String(r.raw_text),
+      extractedAddress: String(r.extracted_address),
+      chainHint: r.chain_hint === null ? null : String(r.chain_hint),
+      status: r.status as SignalStatus,
+      verdict: r.verdict as SignalVerdict,
+      dexscreener: r.dexscreener_json
+        ? (JSON.parse(String(r.dexscreener_json)) as DexscreenerSnapshot)
+        : null,
+      filterReason: r.filter_reason === null ? null : String(r.filter_reason),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  // --- Tool Runs ---
+
+  upsertToolRun(input: {
+    signalId: string;
+    stepName: ToolStepName;
+    status: ToolStepStatus;
+    inputJson: string | null;
+    outputJson: string | null;
+    errorMessage: string | null;
+    durationMs: number | null;
+  }): ToolRunRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO tool_runs (id, signal_id, step_name, status, input_json, output_json, error_message, duration_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(signal_id, step_name) DO UPDATE SET
+           status = excluded.status,
+           input_json = excluded.input_json,
+           output_json = excluded.output_json,
+           error_message = excluded.error_message,
+           duration_ms = excluded.duration_ms`
+      )
+      .run(
+        id,
+        input.signalId,
+        input.stepName,
+        input.status,
+        input.inputJson,
+        input.outputJson,
+        input.errorMessage,
+        input.durationMs,
+        now
+      );
+    const row = this.db
+      .prepare('SELECT * FROM tool_runs WHERE signal_id = ? AND step_name = ?')
+      .get(input.signalId, input.stepName) as Record<string, unknown>;
+    return {
+      id: String(row.id),
+      signalId: String(row.signal_id),
+      stepName: row.step_name as ToolStepName,
+      status: row.status as ToolStepStatus,
+      inputJson: row.input_json === null ? null : String(row.input_json),
+      outputJson: row.output_json === null ? null : String(row.output_json),
+      errorMessage: row.error_message === null ? null : String(row.error_message),
+      durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listToolRuns(signalId: string): ToolRunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM tool_runs WHERE signal_id = ? ORDER BY created_at ASC')
+      .all(signalId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      signalId: String(row.signal_id),
+      stepName: row.step_name as ToolStepName,
+      status: row.status as ToolStepStatus,
+      inputJson: row.input_json === null ? null : String(row.input_json),
+      outputJson: row.output_json === null ? null : String(row.output_json),
+      errorMessage: row.error_message === null ? null : String(row.error_message),
+      durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  // --- Chat Messages ---
+
+  createChatMessage(input: {
+    signalId: string;
+    role: ChatRole;
+    content: string;
+    modelUsed: string | null;
+  }): ChatMessageRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO chat_messages (id, signal_id, role, content, model_used, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.signalId, input.role, input.content, input.modelUsed, now);
+    return {
+      id,
+      signalId: input.signalId,
+      role: input.role,
+      content: input.content,
+      modelUsed: input.modelUsed,
+      createdAt: now,
+    };
+  }
+
+  updateChatMessageContent(id: string, content: string): void {
+    this.db.prepare('UPDATE chat_messages SET content = ? WHERE id = ?').run(content, id);
+  }
+
+  listChatMessages(signalId: string): ChatMessageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM chat_messages WHERE signal_id = ? ORDER BY created_at ASC')
+      .all(signalId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      signalId: String(row.signal_id),
+      role: row.role as ChatRole,
+      content: String(row.content),
+      modelUsed: row.model_used === null ? null : String(row.model_used),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  // --- Skill States ---
+
+  listSkillStates(): SkillStateRow[] {
+    const rows = this.db.prepare('SELECT * FROM skill_states').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => ({
+      slug: String(r.slug),
+      enabled: Number(r.enabled) === 1,
+      source: r.source as SkillSource,
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  upsertSkillState(slug: string, enabled: boolean, source: SkillSource): SkillStateRow {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO skill_states (slug, enabled, source, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET enabled = excluded.enabled, source = excluded.source, updated_at = excluded.updated_at`
+      )
+      .run(slug, enabled ? 1 : 0, source, now);
+    return { slug, enabled, source, updatedAt: now };
+  }
+
+  deleteSkillState(slug: string): void {
+    this.db.prepare('DELETE FROM skill_states WHERE slug = ?').run(slug);
+  }
+}
