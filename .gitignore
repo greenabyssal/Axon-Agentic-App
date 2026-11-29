@@ -5,3 +5,5 @@ data/
 .superpowers/
 *.tsbuildinfo
 .DS_Store
+HANDOFF.md
+Axon-*.zip
