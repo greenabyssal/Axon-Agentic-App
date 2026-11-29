@@ -8,6 +8,7 @@ import { SecretVault } from '../src/storage/vault.js';
 import { WsHub } from '../src/ws/hub.js';
 import { SkillsManager } from '../src/skills/manager.js';
 import { AnalysisOrchestrator } from '../src/pipeline/orchestrator.js';
+import { resetLanguageMemory } from '../src/pipeline/replyLanguage.js';
 
 function sseOf(events: unknown[]): Response {
   const body = events.map((e) => `data: ${JSON.stringify(e)}`).join('\n\n') + '\n\ndata: [DONE]\n\n';
@@ -125,14 +126,16 @@ test('/slug runs the skill: its full instructions go into this turn', async () =
 test('unknown or disabled /commands answer directly without calling the model; paths are not commands', async () => {
   const s = setup([() => textReply('ffmpeg ada di PATH?')]);
   try {
+    // A bare /command has no words to detect; with no earlier language it answers in English.
+    resetLanguageMemory();
     const { signal } = await s.orch.startGeneralChat('/tidak-ada-skill');
     assert.equal(s.bodies.length, 0);
-    assert.match(s.db.listChatMessages(signal.id).at(-1)!.content, /Skill `\/tidak-ada-skill` tidak ada\. Skill aktif: .*`\/youtube-viral-clipper`/);
+    assert.match(s.db.listChatMessages(signal.id).at(-1)!.content, /There is no skill `\/tidak-ada-skill`\. Enabled skills: .*`\/youtube-viral-clipper`/);
 
     s.skillsManager.setEnabled('memecoin-momentum', false);
     await s.orch.sendFollowUpChat(signal.id, '/memecoin-momentum');
     assert.equal(s.bodies.length, 0);
-    assert.match(s.db.listChatMessages(signal.id).at(-1)!.content, /sedang nonaktif/);
+    assert.match(s.db.listChatMessages(signal.id).at(-1)!.content, /is disabled\. Enable it in \*\*Settings → Skills\*\*/);
 
     await s.orch.sendFollowUpChat(signal.id, '/usr/bin/ffmpeg kenapa error?');
     assert.equal(s.bodies.length, 1);

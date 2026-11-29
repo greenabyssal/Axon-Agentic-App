@@ -132,17 +132,22 @@ test('transcribeAudioWithStt calls verbose_json Whisper API and redacts STT key 
 });
 
 test('capabilityAdvisor provides solution-first advice and capability summary', () => {
-  const ytAdvice = adviseOnError('spawn yt-dlp ENOENT');
-  assert.ok(ytAdvice.includes('Solusi:'));
+  const ytAdvice = adviseOnError('spawn yt-dlp ENOENT', undefined, 'en');
+  assert.ok(ytAdvice.includes('Fix:'));
+  const ytAdviceId = adviseOnError('spawn yt-dlp ENOENT', undefined, 'id');
+  assert.ok(ytAdviceId.includes('Solusi:'));
+  assert.ok(ytAdviceId.includes('winget install yt-dlp'));
+  assert.equal(adviseOnError(ytAdviceId, undefined, 'en'), ytAdviceId, 'already advised text is not advised twice');
   assert.ok(ytAdvice.includes('winget install yt-dlp'));
 
-  const bgmAdvice = adviseOnError('Gemini API key is not configured for Lyria BGM');
+  const bgmAdvice = adviseOnError('Gemini API key is not configured for Lyria BGM', undefined, 'id');
   assert.ok(bgmAdvice.includes('Google AI Studio'));
   assert.ok(bgmAdvice.includes('SFX prosedural'));
 
-  const timeoutAdvice = adviseOnError('LLM stream stalled for 90s without output.');
+  const timeoutAdvice = adviseOnError('LLM stream stalled for 90s without output.', undefined, 'id');
   assert.ok(timeoutAdvice.includes('LLM Providers'));
   assert.ok(timeoutAdvice.includes('kirim ulang'));
+  assert.ok(adviseOnError('LLM stream stalled for 90s without output.').includes('send your message again'), 'English without a detected language');
 
   const guidance = buildCapabilityGuidance({
     activeProfile: { name: 'Local', providerType: 'openai-compatible', model: 'gpt-4o-mini' },

@@ -67,6 +67,16 @@ import {
   RESPONSE_STYLE_RULES,
   VERSATILE_ASSISTANT_ROLE,
 } from './responseStyle.js';
+import {
+  buildLanguageRule,
+  fenceRaw,
+  languageReminder as buildLanguageReminder,
+  resolveSignalLanguage,
+  summaryLanguage,
+  toUiLang,
+  uiText,
+  type DetectedLanguage,
+} from './replyLanguage.js';
 
 export function sanitizeLeakedToolCallText(text: string): {
   cleaned: string;
@@ -571,8 +581,12 @@ export class AnalysisOrchestrator {
 
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
     const memPrompt = formatMemoriesForPrompt(this.db.listMemories(15));
+    const analysisLang = resolveSignalLanguage(this.db, signalId);
+    const langLine = analysisLang
+      ? `\n\nWrite the analysis in ${analysisLang.name} (the user's language), whatever language the Telegram post is in.`
+      : '';
     const systemPrompt = this.skillsManager.buildSystemPrompt(
-      `${profile.systemPrompt}\n\n${RESPONSE_STYLE_RULES}\n\n${buildDateContext(new Date()).replace(/ When the user mentions[\s\S]*$/, '')}${memPrompt}`,
+      `${profile.systemPrompt}\n\n${RESPONSE_STYLE_RULES}\n\n${buildDateContext(new Date()).replace(/ When the user mentions[\s\S]*$/, '')}${langLine}${memPrompt}`,
       {
         excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
       }
@@ -806,6 +820,11 @@ export class AnalysisOrchestrator {
       }
     }
 
+    // Only what the user typed decides the reply language: resume context is not stored and
+    // "Send Result to Chat" messages are skipped, so English tool output cannot flip it.
+    const userLang: DetectedLanguage | null = resolveSignalLanguage(this.db, signalId);
+    const ui = toUiLang(userLang);
+
     const slash = internal ? null : parseSlashSkill(this.skillsManager, trimmedInput);
     if (slash && slash.kind !== 'skill') {
       const enabled = this.skillsManager
@@ -815,8 +834,8 @@ export class AnalysisOrchestrator {
         .join(', ');
       const content =
         slash.kind === 'disabled'
-          ? `Skill \`/${slash.slug}\` sedang nonaktif. Aktifkan di **Settings → Skills**, lalu kirim ulang.`
-          : `Skill \`/${slash.slug}\` tidak ada. Skill aktif: ${enabled || 'belum ada'}.`;
+          ? uiText('skillDisabled', ui, { slug: slash.slug })
+          : uiText('skillMissing', ui, { slug: slash.slug, enabled });
       const reply = this.db.createChatMessage({ signalId, role: 'assistant', content, modelUsed: null });
       this.wsHub.broadcast({ type: 'chat:start', payload: { message: reply } });
       this.wsHub.broadcast({ type: 'chat:done', payload: { signalId, messageId: reply.id, content } });
@@ -885,11 +904,12 @@ export class AnalysisOrchestrator {
     }
     if (internal) {
       // Result of an approved action, shown to the model but not stored as a user bubble.
+      const context = `${opts.internalContext ?? ''}\n\n${buildLanguageReminder(userLang)}`;
       const prev = llmMessages.at(-1);
       if (prev && prev.role === 'user') {
-        prev.content = `${prev.content}\n\n${opts.internalContext}`;
+        prev.content = `${prev.content}\n\n${context}`;
       } else {
-        llmMessages.push({ role: 'user', content: opts.internalContext ?? '' });
+        llmMessages.push({ role: 'user', content: context });
       }
     }
 
@@ -998,7 +1018,7 @@ export class AnalysisOrchestrator {
         ? `\n\nADAPTIVE SELF-LEARNING RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. When the user gives you a correction, praises a specific style/result, teaches a recurring rule, or confirms a winning workflow, append [[MEMORY:lesson|<concise actionable takeaway>]], [[MEMORY:workflow|<reusable workflow rule>]], [[MEMORY:preference|<preference>]], or [[MEMORY:persona|AI assistant name is <Name>]] at the very end. If a reusable multi-step playbook emerges and the user wants to keep it permanently, call propose_save_skill to create/update a SKILL.md.`
         : '';
 
-    const languageLockRule = `\n\nLANGUAGE RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}\n\n${GROUNDING_RULES}\n\n${buildDateContext(new Date())}`;
+    const languageLockRule = `\n\n${buildLanguageRule(userLang)} Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}\n\n${GROUNDING_RULES}\n\n${buildDateContext(new Date())}`;
 
     const chatPersonaPrompt = looksLikeCryptoTemplate
       ? `${VERSATILE_ASSISTANT_ROLE(aiName)}
@@ -1146,8 +1166,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
             results.push({ call, outcome });
           }
 
-          const languageReminder =
-            "Provide a clear, practical response in the user's conversation language (NOT English if the user spoke Indonesian).";
+          const languageReminder = `Provide a clear, practical response. ${buildLanguageReminder(userLang)}`;
           if (viaNative) {
             llmMessages.push({ role: 'assistant', content: fullText, toolCalls: calls });
             results.forEach((r, idx) => {
@@ -1184,13 +1203,12 @@ Reply to simple greetings with one short friendly line in the user's language.${
 
         const sanitized = sanitizeLeakedToolCallText(fullText);
         let safeText = sanitized.hadTruncatedToolCall
-          ? sanitized.cleaned ||
-            `Model \`${profile.model}\` memotong respons tool-call sebelum selesai (output terpotong di tengah JSON).\n\n**Solusi:**\n- Kirim ulang pertanyaanmu sekali lagi, atau\n- Ganti ke model spesifik (non-\`auto\`) yang stabil untuk tool-calling di **Settings → LLM Providers**.`
+          ? sanitized.cleaned || uiText('toolCallTruncated', ui, { model: profile.model })
           : fullText;
         if (!safeText.trim() && completion.toolCalls.length > 0) {
           safeText = repeatedFailure
-            ? 'Tool yang sama gagal dua kali dengan argumen yang sama, jadi aku berhenti mencoba. Cek detail error di panel Tools, lalu kirim ulang permintaanmu dengan info yang lebih spesifik.'
-            : `Batas ${MAX_TOOL_STEPS} langkah tool untuk satu pesan sudah tercapai. Kirim "lanjut" kalau mau aku teruskan.`;
+            ? uiText('repeatedToolFailure', ui)
+            : uiText('toolStepLimit', ui, { max: MAX_TOOL_STEPS });
         }
 
         if (!flushed && safeText) {
@@ -1313,9 +1331,9 @@ Reply to simple greetings with one short friendly line in the user's language.${
       const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
       const imageRejected = turnImages.length > 0 && /LLM HTTP (400|404|413|415|422)/.test(safeError);
       const advisedError = imageRejected
-        ? `Model \`${profile.model}\` menolak gambar (kemungkinan tidak mendukung vision, atau gambarnya terlalu besar).\n\nSolusi: pilih profil/model yang mendukung gambar di **Settings → LLM Providers**, atau kirim ulang tanpa gambar.\n\nDetail: ${safeError}`
-        : adviseOnError(safeError, cap ?? undefined);
-      const content = `⚠️ Chat failed: ${advisedError}`;
+        ? uiText('imageRejected', ui, { model: profile.model, detail: safeError })
+        : adviseOnError(safeError, cap ?? undefined, ui);
+      const content = uiText('chatFailed', ui, { error: advisedError });
       this.db.updateChatMessageContent(assistantMsg.id, content);
       this.wsHub.broadcast({
         type: 'chat:error',
@@ -1499,7 +1517,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
         err instanceof Error ? err.message : String(err),
         this.vault.getAllKnownSecrets()
       );
-      const advised = adviseOnError(rawErr);
+      const advised = adviseOnError(rawErr, undefined, resolveSignalLanguage(this.db, existing.signalId));
       current = this.db.updatePendingAction(actionId, {
         status: 'failed',
         resultText: advised,
@@ -1527,6 +1545,25 @@ Reply to simple greetings with one short friendly line in the user's language.${
   private resumeAfterAction(signalId: string, internalContext: string): void {
     if (this.activeAborts.has(signalId)) return; // a turn is already running; the card shows the result
     void this.sendFollowUpChat(signalId, '', { internalContext }).catch(() => {});
+  }
+
+  /**
+   * "Send Result to Chat": posts an executed action's output as a user message. The wrapper is
+   * written in the user's language and the raw output is fenced, and language detection skips
+   * these messages, so English terminal output never becomes "the user's language".
+   */
+  async sendActionResultToChat(actionId: string): Promise<ChatMessageRecord> {
+    const action = this.db.getPendingAction(actionId);
+    if (!action) throw new Error('Pending action not found');
+    if (action.status !== 'executed' && action.status !== 'failed') {
+      throw new Error('Only executed or failed actions have a result to send');
+    }
+    const content = uiText('actionResult', toUiLang(resolveSignalLanguage(this.db, action.signalId)), {
+      title: action.title,
+      status: action.status,
+      output: fenceRaw(action.resultText?.trim() || '(no output)'),
+    });
+    return this.sendFollowUpChat(action.signalId, content);
   }
 
   /** Resolves once no turn is running for this signal (used by tests and the resume flow). */
@@ -1583,7 +1620,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
       profile,
       apiKey,
       systemPrompt:
-        'You compact a chat transcript into a concise, lossless working context summary in the same language as the user. Output clean markdown with sections: **Goal**, **Decisions & Key Facts**, **Completed Work**, and **Active Context / Next**. Keep it tight and actionable.',
+        `You compact a chat transcript into a concise, lossless working context summary in ${summaryLanguage(this.db, signalId)}. Output clean markdown with sections: **Goal**, **Decisions & Key Facts**, **Completed Work**, and **Active Context / Next**. Keep it tight and actionable.`,
       messages: [
         {
           role: 'user',
@@ -1634,7 +1671,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
       profile,
       apiKey,
       systemPrompt:
-        'You write a crisp, structured session HANDOFF note in the same language as the user so a fresh session can resume immediately with zero lost context. Use markdown headings: ## Goal, ## Done, ## Key Decisions, ## Open Questions, ## Next Steps.',
+        `You write a crisp, structured session HANDOFF note in ${summaryLanguage(this.db, signalId)} so a fresh session can resume immediately with zero lost context. Use markdown headings: ## Goal, ## Done, ## Key Decisions, ## Open Questions, ## Next Steps.`,
       messages: [
         {
           role: 'user',

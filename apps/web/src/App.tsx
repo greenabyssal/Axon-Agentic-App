@@ -533,6 +533,9 @@ export function App() {
               onAnalyze={handleAnalyze}
               onAbort={handleAbort}
               onSendChat={handleSendChat}
+              onSendActionResult={async (actionId) => {
+                await api.sendActionResult(actionId);
+              }}
               onStartGeneralChat={handleStartGeneralChat}
               onApproveAction={handleApproveAction}
               onRejectAction={handleRejectAction}

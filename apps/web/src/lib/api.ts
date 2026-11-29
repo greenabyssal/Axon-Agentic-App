@@ -322,6 +322,9 @@ export const api = {
     request<PendingActionRecord>(`/api/actions/${id}/approve`, { method: 'POST', body: '{}' }),
   rejectAction: (id: string) =>
     request<PendingActionRecord>(`/api/actions/${id}/reject`, { method: 'POST', body: '{}' }),
+  /** Posts an executed action's output to its chat; the server words it in the user's language. */
+  sendActionResult: (id: string) =>
+    request<ChatMessageRecord>(`/api/actions/${id}/send-result`, { method: 'POST', body: '{}' }),
   deleteAction: (id: string) =>
     request<{ ok: boolean }>(`/api/actions/${id}`, { method: 'DELETE' }),
   deleteSignal: (id: string) =>

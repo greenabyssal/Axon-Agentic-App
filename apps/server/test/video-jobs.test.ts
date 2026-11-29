@@ -268,14 +268,14 @@ test('VideoClipOrchestrator & media routes create video job, render MP4, serve f
     const afterQa = await app.inject({ method: 'GET', url: `/api/signals/${job.id}` });
     assert.equal(afterQa.json().signal.videoJob.clips.length, 2);
 
-    // 7. Missing Gemini key for BGM gives actionable Solusi message, while SFX-only works free
+    // 7. Missing Gemini key for BGM gives actionable fix message, while SFX-only works free
     const missingBgmRes = await app.inject({
       method: 'POST',
       url: `/api/video-jobs/${job.id}/clips/${clipId}/mix-audio`,
       payload: { bgmPrompt: 'Upbeat tech hiphop', includeBgm: true, includeSfx: true },
     });
     assert.equal(missingBgmRes.statusCode, 400);
-    assert.ok(missingBgmRes.json().error.includes('Solusi:'));
+    assert.ok(missingBgmRes.json().error.includes('Fix:'));
 
     const sfxOnlyRes = await app.inject({
       method: 'POST',

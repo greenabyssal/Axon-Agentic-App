@@ -30,6 +30,7 @@ import {
   segmentsToSrt,
 } from './subtitles.js';
 import { transcribeAudioWithStt } from './stt.js';
+import { resolveSignalLanguage, uiText } from '../pipeline/replyLanguage.js';
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
 
@@ -355,6 +356,8 @@ export class VideoClipOrchestrator {
 
     let currentJob = initialJob;
     let subtitleFile: string | null = null;
+    // The user's language: the job brief or the General Chat this job was started from.
+    const jobLang = resolveSignalLanguage(this.db, signal.id);
 
     try {
       // 1. Ingest / Probe
@@ -536,7 +539,11 @@ export class VideoClipOrchestrator {
 
       const memBlock = formatMemoriesForPrompt(this.db.listMemories(15));
       const systemPrompt = this.skillsManager.buildSystemPrompt(
-        `${profile.systemPrompt}${memBlock}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`,
+        `${profile.systemPrompt}${memBlock}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.${
+          jobLang
+            ? ` Write hookReason and the per-clip notes in ${jobLang.name} (the user's language), whatever language the transcript is in.`
+            : ''
+        }`,
         { excludeSlugs: new Set(['memecoin-momentum', 'rug-risk-checklist']) }
       );
       const hasAudioSkill = this.skillsManager
@@ -609,7 +616,7 @@ ${formatTranscriptForLlm(segments)}`;
           retried = true;
           const firstTruncated = attempt.truncated;
           const retryMaxTokens = Math.min(32768, Math.max(profile.maxTokens, 4096));
-          streamToUi('\n\n_[Output tidak lengkap, mencoba ulang dengan format ringkas…]_\n\n');
+          streamToUi(uiText('clipRetrying', jobLang));
           attempt = await streamCompletion({
             profile: { ...profile, maxTokens: retryMaxTokens },
             apiKey,
@@ -635,8 +642,13 @@ ${formatTranscriptForLlm(segments)}`;
             const truncated = firstTruncated || attempt.truncated;
             throw new Error(
               truncated
-                ? `Model ${profile.model} kehabisan token output sebelum JSON klip selesai (max_tokens=${profile.maxTokens}, sudah dicoba ulang dengan ${retryMaxTokens}).\n\nSolusi: Naikkan Max Tokens ke ${Math.min(32768, retryMaxTokens * 2)} di Settings -> LLM Providers, atau pakai model non-reasoning (model "thinking" ikut menghabiskan token output).`
-                : `Model ${profile.model} tidak mengembalikan JSON klip yang valid (2x percobaan).\n\nSolusi: Ganti ke model yang lebih patuh format (mis. GPT-4o-mini, Claude Haiku, Gemini Flash) di Settings -> LLM Providers, lalu jalankan job ini lagi.`
+                ? uiText('clipOutOfTokens', jobLang, {
+                    model: profile.model,
+                    maxTokens: profile.maxTokens,
+                    retryMaxTokens,
+                    suggested: Math.min(32768, retryMaxTokens * 2),
+                  })
+                : uiText('clipInvalidJson', jobLang, { model: profile.model })
             );
           }
         }
@@ -705,7 +717,7 @@ ${formatTranscriptForLlm(segments)}`;
         skillsManager: this.skillsManager,
         runner: this.runner,
       }).catch(() => undefined);
-      const advised = adviseOnError(rawSafe, cap);
+      const advised = adviseOnError(rawSafe, cap, jobLang);
 
       this.recordToolStep({
         signalId: signal.id,
@@ -717,7 +729,7 @@ ${formatTranscriptForLlm(segments)}`;
       const adviceMsg = this.db.createChatMessage({
         signalId: signal.id,
         role: 'assistant',
-        content: `⚠️ **Clip job terhenti**\n\n${advised}`,
+        content: uiText('clipJobStopped', jobLang, { advice: advised }),
         modelUsed: profile.model,
       });
       this.wsHub.broadcast({ type: 'chat:start', payload: { message: adviceMsg } });
@@ -840,7 +852,7 @@ ${formatTranscriptForLlm(segments)}`;
         err instanceof Error ? err.message : String(err),
         this.vault.getAllKnownSecrets()
       );
-      const msg = adviseOnError(rawMsg);
+      const msg = adviseOnError(rawMsg, undefined, resolveSignalLanguage(this.db, signalId));
       setClipState({ status: 'error', errorMessage: msg });
       this.recordToolStep({
         signalId,
@@ -1029,7 +1041,7 @@ ${formatTranscriptForLlm(segments)}`;
         err instanceof Error ? err.message : String(err),
         this.vault.getAllKnownSecrets()
       );
-      const advised = adviseOnError(rawMsg);
+      const advised = adviseOnError(rawMsg, undefined, resolveSignalLanguage(this.db, signalId));
       setClipState({ errorMessage: advised });
       this.recordToolStep({
         signalId,
