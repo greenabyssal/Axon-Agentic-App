@@ -624,6 +624,32 @@ test('self-learning memory extracts lessons, deduplicates near-duplicates, ranks
     assert.ok(savedSkill);
     assert.equal(savedSkill.enabled, true);
     assert.equal(savedSkill.source, 'ai_drafted');
+
+    // Test /compact and /handoff (spawnNewChat: true)
+    const compactRes = await app.inject({
+      method: 'POST',
+      url: `/api/signals/${signalId}/compact`,
+      payload: {},
+    });
+    assert.equal(compactRes.statusCode, 200);
+    assert.ok(compactRes.json().removedCount >= 2);
+    assert.ok(compactRes.json().message.content.includes('Compacted Session Summary'));
+    const afterCompact = await app.inject({ method: 'GET', url: `/api/signals/${signalId}` });
+    assert.equal(afterCompact.json().chatMessages.length, 1);
+
+    const handoffRes = await app.inject({
+      method: 'POST',
+      url: `/api/signals/${signalId}/handoff`,
+      payload: { spawnNewChat: true },
+    });
+    assert.equal(handoffRes.statusCode, 200);
+    const spawnedId = handoffRes.json().newSignal?.id as string;
+    assert.ok(spawnedId);
+    assert.ok(handoffRes.json().newSignal.title.startsWith('Handoff:'));
+    const spawnedDetail = await app.inject({ method: 'GET', url: `/api/signals/${spawnedId}` });
+    assert.equal(spawnedDetail.statusCode, 200);
+    assert.equal(spawnedDetail.json().chatMessages.length, 1);
+    assert.ok(spawnedDetail.json().chatMessages[0].content.includes('Session Handoff'));
   } finally {
     await app.close();
     db.close();

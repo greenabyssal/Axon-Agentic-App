@@ -243,4 +243,19 @@ export const api = {
     request<{ ok: boolean }>(`/api/actions/${id}`, { method: 'DELETE' }),
   deleteSignal: (id: string) =>
     request<{ ok: boolean }>(`/api/signals/${id}`, { method: 'DELETE' }),
+  compactSession: (id: string) =>
+    request<{ ok: boolean; message: ChatMessageRecord; removedCount: number }>(
+      `/api/signals/${id}/compact`,
+      { method: 'POST', body: '{}' }
+    ),
+  handoffSession: (id: string, spawnNewChat = true) =>
+    request<{
+      ok: boolean;
+      handoffMarkdown: string;
+      message?: ChatMessageRecord;
+      newSignal?: SignalRecord;
+    }>(`/api/signals/${id}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify({ spawnNewChat }),
+    }),
 };

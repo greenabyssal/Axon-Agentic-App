@@ -741,6 +741,22 @@ export class AppDatabase {
     this.db.prepare('UPDATE chat_messages SET content = ? WHERE id = ?').run(content, id);
   }
 
+  replaceChatMessagesWithSummary(
+    signalId: string,
+    summaryContent: string,
+    modelUsed: string | null
+  ): { message: ChatMessageRecord; removedCount: number } {
+    const existing = this.listChatMessages(signalId);
+    this.db.prepare('DELETE FROM chat_messages WHERE signal_id = ?').run(signalId);
+    const message = this.createChatMessage({
+      signalId,
+      role: 'assistant',
+      content: summaryContent,
+      modelUsed,
+    });
+    return { message, removedCount: existing.length };
+  }
+
   listChatMessages(signalId: string): ChatMessageRecord[] {
     const rows = this.db
       .prepare('SELECT * FROM chat_messages WHERE signal_id = ? ORDER BY created_at ASC')

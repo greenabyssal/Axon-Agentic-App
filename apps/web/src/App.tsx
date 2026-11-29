@@ -407,6 +407,33 @@ export function App() {
 
   const handleSendChat = async (signalId: string, message: string) => {
     await api.sendFollowUpChat(signalId, message);
+    if (/^\/compact\b/i.test(message.trim())) {
+      const detail = await api.getSignalDetail(signalId);
+      setChatMessages(detail.chatMessages);
+    }
+  };
+
+  const handleCompactSession = async (signalId: string) => {
+    setActionError(null);
+    try {
+      const res = await api.compactSession(signalId);
+      setChatMessages([res.message]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to compact session');
+    }
+  };
+
+  const handleHandoffSession = async (signalId: string) => {
+    setActionError(null);
+    try {
+      const res = await api.handoffSession(signalId, true);
+      if (res.newSignal) {
+        setSignals((prev) => [res.newSignal!, ...prev.filter((s) => s.id !== res.newSignal!.id)]);
+        setSelectedId(res.newSignal.id);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to create handoff');
+    }
   };
 
   const openSettingsAt = (tab: SettingsTab) => {
@@ -496,6 +523,8 @@ export function App() {
               onRejectAction={handleRejectAction}
               onDismissAction={handleDismissAction}
               onDeleteSession={handleDeleteSignal}
+              onCompactSession={handleCompactSession}
+              onHandoffSession={handleHandoffSession}
             />
           </div>
 

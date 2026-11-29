@@ -95,6 +95,28 @@ export async function registerSignalsRoutes(
     }
   });
 
+  app.post<{ Params: { id: string } }>('/api/signals/:id/compact', async (req, reply) => {
+    try {
+      return await orchestrator.compactSession(req.params.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/signals/:id/handoff', async (req, reply) => {
+    const parsed = z
+      .object({ spawnNewChat: z.boolean().optional() })
+      .safeParse(req.body ?? {});
+    const spawnNewChat = parsed.success ? Boolean(parsed.data.spawnNewChat) : false;
+    try {
+      return await orchestrator.handoffSession(req.params.id, { spawnNewChat });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
   app.post<{ Params: { id: string } }>('/api/actions/:id/approve', async (req, reply) => {
     try {
       return await orchestrator.approveAction(req.params.id);

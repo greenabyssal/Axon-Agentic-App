@@ -661,10 +661,29 @@ export class AnalysisOrchestrator {
       throw new Error(adviseOnError('No active LLM profile configured'));
     }
 
+    const trimmedInput = userMessage.trim();
+    if (/^\/compact\b/i.test(trimmedInput)) {
+      const res = await this.compactSession(signalId);
+      return res.message;
+    }
+    if (/^\/handoff\b/i.test(trimmedInput)) {
+      const spawnNewChat = /\bnew\b/i.test(trimmedInput);
+      const res = await this.handoffSession(signalId, { spawnNewChat });
+      return (
+        res.message ??
+        this.db.createChatMessage({
+          signalId,
+          role: 'assistant',
+          content: res.handoffMarkdown,
+          modelUsed: profile.model,
+        })
+      );
+    }
+
     const userMsg = this.db.createChatMessage({
       signalId,
       role: 'user',
-      content: userMessage.trim(),
+      content: trimmedInput,
       modelUsed: null,
     });
     this.wsHub.broadcast({ type: 'chat:start', payload: { message: userMsg } });
@@ -1377,5 +1396,142 @@ Reply conversationally in the user's language: greet casually on simple greeting
     })!;
     this.wsHub.broadcast({ type: 'action:updated', payload: { action: updated } });
     return updated;
+  }
+
+  private formatTranscriptForSummary(signalId: string): string {
+    const messages = this.db.listChatMessages(signalId);
+    return messages
+      .map((m) => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 1800)}`)
+      .join('\n\n')
+      .slice(0, 24_000);
+  }
+
+  async compactSession(signalId: string): Promise<{
+    ok: true;
+    message: ChatMessageRecord;
+    removedCount: number;
+  }> {
+    const signal = this.db.getSignal(signalId);
+    if (!signal) throw new Error('Session not found');
+    if (this.activeAborts.has(signalId)) {
+      throw new Error('Wait until the current reply finishes before compacting.');
+    }
+    const existing = this.db.listChatMessages(signalId);
+    if (existing.length < 2) {
+      throw new Error('Session is already short — send a few messages before compacting.');
+    }
+
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error(adviseOnError('No active LLM profile configured'));
+    }
+    const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+    const transcript = this.formatTranscriptForSummary(signalId);
+
+    const { fullText } = await streamCompletion({
+      profile,
+      apiKey,
+      systemPrompt:
+        'You compact a chat transcript into a concise, lossless working context summary in the same language as the user. Output clean markdown with sections: **Goal**, **Decisions & Key Facts**, **Completed Work**, and **Active Context / Next**. Keep it tight and actionable.',
+      messages: [
+        {
+          role: 'user',
+          content: `Compact this session transcript (${existing.length} messages) into a single crisp context summary:\n\n${transcript}`,
+        },
+      ],
+      onChunk: () => {},
+      fetchImpl: this.fetchImpl,
+    });
+
+    const summaryBody = `📦 **Compacted Session Summary** (${existing.length} messages condensed)\n\n${fullText.trim()}`;
+    const { message, removedCount } = this.db.replaceChatMessagesWithSummary(
+      signalId,
+      summaryBody,
+      profile.model
+    );
+    this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+    return { ok: true, message, removedCount };
+  }
+
+  async handoffSession(
+    signalId: string,
+    opts: { spawnNewChat?: boolean } = {}
+  ): Promise<{
+    ok: true;
+    handoffMarkdown: string;
+    message?: ChatMessageRecord;
+    newSignal?: SignalRecord;
+  }> {
+    const signal = this.db.getSignal(signalId);
+    if (!signal) throw new Error('Session not found');
+    if (this.activeAborts.has(signalId)) {
+      throw new Error('Wait until the current reply finishes before generating a handoff.');
+    }
+    const existing = this.db.listChatMessages(signalId);
+    if (existing.length === 0) {
+      throw new Error('No messages in this session to hand off yet.');
+    }
+
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error(adviseOnError('No active LLM profile configured'));
+    }
+    const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+    const transcript = this.formatTranscriptForSummary(signalId);
+
+    const { fullText } = await streamCompletion({
+      profile,
+      apiKey,
+      systemPrompt:
+        'You write a crisp, structured session HANDOFF note in the same language as the user so a fresh session can resume immediately with zero lost context. Use markdown headings: ## Goal, ## Done, ## Key Decisions, ## Open Questions, ## Next Steps.',
+      messages: [
+        {
+          role: 'user',
+          content: `Create a structured session handoff from this conversation:\n\n${transcript}`,
+        },
+      ],
+      onChunk: () => {},
+      fetchImpl: this.fetchImpl,
+    });
+
+    const handoffMarkdown = `🤝 **Session Handoff**\n\n${fullText.trim()}`;
+
+    if (opts.spawnNewChat) {
+      const baseTitle = (signal.title ?? 'Chat').replace(/^Handoff:\s*/i, '').slice(0, 48);
+      const newSignal = this.db.createSignal({
+        agentType: 'chat',
+        title: `Handoff: ${baseTitle}`,
+        sourceType: 'chat',
+        sourceChannelId: null,
+        sourceChannelName: null,
+        sourceMessageId: null,
+        rawText: handoffMarkdown.slice(0, 240),
+        extractedAddress: `chat:${crypto.randomUUID().slice(0, 8)}`,
+        chainHint: null,
+        status: 'completed',
+        verdict: 'NEUTRAL',
+      });
+      const seededMsg = this.db.createChatMessage({
+        signalId: newSignal.id,
+        role: 'assistant',
+        content: `${handoffMarkdown}\n\n---\n_Ready to continue from **Next Steps** whenever you are!_`,
+        modelUsed: profile.model,
+      });
+      this.wsHub.broadcast({ type: 'signal:created', payload: { signal: newSignal } });
+      return { ok: true, handoffMarkdown, message: seededMsg, newSignal };
+    }
+
+    const msg = this.db.createChatMessage({
+      signalId,
+      role: 'assistant',
+      content: handoffMarkdown,
+      modelUsed: profile.model,
+    });
+    this.wsHub.broadcast({ type: 'chat:start', payload: { message: msg } });
+    this.wsHub.broadcast({
+      type: 'chat:done',
+      payload: { signalId, messageId: msg.id, content: handoffMarkdown },
+    });
+    return { ok: true, handoffMarkdown, message: msg };
   }
 }

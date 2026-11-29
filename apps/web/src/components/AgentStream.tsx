@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import Markdown from 'react-markdown';
 import {
   AlertCircle,
+  ArrowRightCircle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   Copy,
   Download,
   Loader2,
+  Minimize2,
   Play,
   RotateCcw,
   Send,
@@ -41,6 +43,8 @@ interface AgentStreamProps {
   onRejectAction: (actionId: string) => Promise<void>;
   onDismissAction: (actionId: string) => Promise<void>;
   onDeleteSession: (signalId: string) => Promise<void>;
+  onCompactSession: (signalId: string) => Promise<void>;
+  onHandoffSession: (signalId: string) => Promise<void>;
 }
 
 const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
@@ -369,10 +373,13 @@ export function AgentStream({
   onRejectAction,
   onDismissAction,
   onDeleteSession,
+  onCompactSession,
+  onHandoffSession,
 }: AgentStreamProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [sessionOp, setSessionOp] = useState<'compact' | 'handoff' | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [showRaw, setShowRaw] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -555,6 +562,53 @@ export function AgentStream({
               </button>
             ) : null}
 
+            {chatMessages.length >= 2 && !isStreaming && (
+              <>
+                <button
+                  type="button"
+                  disabled={sessionOp !== null}
+                  onClick={async () => {
+                    setSessionOp('compact');
+                    try {
+                      await onCompactSession(signal.id);
+                    } finally {
+                      setSessionOp(null);
+                    }
+                  }}
+                  title="Compact long chat history into 1 crisp summary (/compact)"
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-200 disabled:opacity-50"
+                >
+                  {sessionOp === 'compact' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">Compact</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sessionOp !== null}
+                  onClick={async () => {
+                    setSessionOp('handoff');
+                    try {
+                      await onHandoffSession(signal.id);
+                    } finally {
+                      setSessionOp(null);
+                    }
+                  }}
+                  title="Create structured handoff and continue in a fresh chat (/handoff)"
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-200 disabled:opacity-50"
+                >
+                  {sessionOp === 'handoff' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ArrowRightCircle className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">Handoff</span>
+                </button>
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => void onDeleteSession(signal.id)}
@@ -695,7 +749,7 @@ export function AgentStream({
             onKeyDown={handleKeyDown}
             placeholder={
               isChat
-                ? 'Continue chatting or ask Axon to run a registered tool... (Enter to send)'
+                ? 'Continue chatting, or type /compact or /handoff... (Enter to send)'
                 : isVideo
                   ? 'Ask follow-up questions about this video or request alternate clip timestamps / BGM...'
                   : 'Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)'
