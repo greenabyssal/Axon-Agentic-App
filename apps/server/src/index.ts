@@ -5,6 +5,7 @@ import { AppDatabase } from './storage/db.js';
 import { SecretVault } from './storage/vault.js';
 import { WsHub } from './ws/hub.js';
 import { SkillsManager } from './skills/manager.js';
+import { AnalysisOrchestrator } from './pipeline/orchestrator.js';
 import { buildApp } from './app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,8 +32,9 @@ async function main(): Promise<void> {
     vault,
   });
   skillsManager.seedDefaults();
+  const orchestrator = new AnalysisOrchestrator({ db, vault, wsHub, skillsManager });
 
-  const app = await buildApp({ db, vault, wsHub, skillsManager, webDistDir });
+  const app = await buildApp({ db, vault, wsHub, skillsManager, orchestrator, webDistDir });
 
   const shutdown = async () => {
     await app.close();

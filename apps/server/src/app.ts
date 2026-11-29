@@ -8,14 +8,17 @@ import type { AppDatabase } from './storage/db.js';
 import type { SecretVault } from './storage/vault.js';
 import type { WsHub } from './ws/hub.js';
 import type { SkillsManager } from './skills/manager.js';
+import type { AnalysisOrchestrator } from './pipeline/orchestrator.js';
 import { registerSettingsRoutes } from './routes/settings.js';
 import { registerSkillsRoutes } from './routes/skills.js';
+import { registerSignalsRoutes } from './routes/signals.js';
 
 export interface AppDependencies {
   db: AppDatabase;
   vault: SecretVault;
   wsHub: WsHub;
   skillsManager?: SkillsManager;
+  orchestrator?: AnalysisOrchestrator;
   webDistDir?: string;
   fetchImpl?: typeof fetch;
 }
@@ -40,6 +43,10 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
 
   if (deps.skillsManager) {
     await registerSkillsRoutes(app, deps.skillsManager);
+  }
+
+  if (deps.orchestrator) {
+    await registerSignalsRoutes(app, { db: deps.db, orchestrator: deps.orchestrator });
   }
 
   if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {

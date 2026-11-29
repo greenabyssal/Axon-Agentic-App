@@ -1,0 +1,525 @@
+import {
+  type ChatMessageRecord,
+  type DexscreenerSnapshot,
+  type FilterSettings,
+  type SignalRecord,
+  type SignalVerdict,
+  type ToolRunRecord,
+  type ToolStepName,
+  type ToolStepStatus,
+} from '@agentapp/shared';
+import type { AppDatabase } from '../storage/db.js';
+import { redactSecrets, type SecretVault } from '../storage/vault.js';
+import type { WsHub } from '../ws/hub.js';
+import type { SkillsManager } from '../skills/manager.js';
+import { extractPrimaryTokenTarget } from '../crypto/extractor.js';
+import { fetchDexscreenerSnapshot } from '../crypto/dexscreener.js';
+import { streamCompletion } from '../llm/client.js';
+
+export function parseVerdict(text: string): SignalVerdict {
+  const head = text.slice(0, 300);
+  const match = /VERDICT\s*:\s*(BULLISH|NEUTRAL|HIGH_RISK)/i.exec(head);
+  if (!match) return 'NEUTRAL';
+  return match[1].toUpperCase() as SignalVerdict;
+}
+
+export function evaluatePrefilters(
+  snapshot: DexscreenerSnapshot | null,
+  filters: FilterSettings
+): string | null {
+  if (!snapshot) {
+    if (filters.minLiquidityUsd > 0 || filters.minVolume24hUsd > 0 || filters.maxPairAgeHours > 0) {
+      return 'Token pair not found on Dexscreener';
+    }
+    return null;
+  }
+  if (filters.minLiquidityUsd > 0) {
+    const liq = snapshot.liquidityUsd ?? 0;
+    if (liq < filters.minLiquidityUsd) {
+      return `Liquidity \$${Math.round(liq).toLocaleString('en-US')} below min \$${filters.minLiquidityUsd.toLocaleString('en-US')}`;
+    }
+  }
+  if (filters.minVolume24hUsd > 0) {
+    const vol = snapshot.volume.h24 ?? 0;
+    if (vol < filters.minVolume24hUsd) {
+      return `24h volume \$${Math.round(vol).toLocaleString('en-US')} below min \$${filters.minVolume24hUsd.toLocaleString('en-US')}`;
+    }
+  }
+  if (filters.maxPairAgeHours > 0 && snapshot.pairCreatedAt) {
+    const ageHours = (Date.now() - snapshot.pairCreatedAt) / 3600000;
+    if (ageHours > filters.maxPairAgeHours) {
+      return `Pair age ${ageHours.toFixed(1)}h exceeds max ${filters.maxPairAgeHours}h`;
+    }
+  }
+  return null;
+}
+
+function formatSignalContext(signal: SignalRecord): string {
+  const sourceDesc =
+    signal.sourceType === 'telegram'
+      ? `Telegram channel: ${signal.sourceChannelName ?? signal.sourceChannelId ?? 'Unknown'}`
+      : 'Manual user scan';
+
+  const dexText = signal.dexscreener
+    ? JSON.stringify(
+        {
+          chainId: signal.dexscreener.chainId,
+          dexId: signal.dexscreener.dexId,
+          token: signal.dexscreener.baseToken,
+          quote: signal.dexscreener.quoteToken.symbol,
+          priceUsd: signal.dexscreener.priceUsd,
+          liquidityUsd: signal.dexscreener.liquidityUsd,
+          fdv: signal.dexscreener.fdv,
+          marketCap: signal.dexscreener.marketCap,
+          volume: signal.dexscreener.volume,
+          priceChange: signal.dexscreener.priceChange,
+          txns: signal.dexscreener.txns,
+          pairCreatedAt: signal.dexscreener.pairCreatedAt
+            ? new Date(signal.dexscreener.pairCreatedAt).toISOString()
+            : null,
+          websites: signal.dexscreener.websites,
+          socials: signal.dexscreener.socials,
+          pairCount: signal.dexscreener.pairCount,
+        },
+        null,
+        2
+      )
+    : 'No Dexscreener pair data found.';
+
+  return `${sourceDesc}
+Extracted target address: ${signal.extractedAddress}
+Raw message:
+"""
+${signal.rawText}
+"""
+
+Live Dexscreener snapshot:
+${dexText}`;
+}
+
+export class AnalysisOrchestrator {
+  private readonly db: AppDatabase;
+  private readonly vault: SecretVault;
+  private readonly wsHub: WsHub;
+  private readonly skillsManager: SkillsManager;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly activeAborts = new Map<string, AbortController>();
+
+  constructor(deps: {
+    db: AppDatabase;
+    vault: SecretVault;
+    wsHub: WsHub;
+    skillsManager: SkillsManager;
+    fetchImpl?: typeof fetch;
+  }) {
+    this.db = deps.db;
+    this.vault = deps.vault;
+    this.wsHub = deps.wsHub;
+    this.skillsManager = deps.skillsManager;
+    this.fetchImpl = deps.fetchImpl;
+  }
+
+  private recordToolStep(input: {
+    signalId: string;
+    stepName: ToolStepName;
+    status: ToolStepStatus;
+    inputObj?: unknown;
+    outputObj?: unknown;
+    errorMessage?: string | null;
+    durationMs?: number | null;
+  }): ToolRunRecord {
+    const toolRun = this.db.upsertToolRun({
+      signalId: input.signalId,
+      stepName: input.stepName,
+      status: input.status,
+      inputJson: input.inputObj !== undefined ? JSON.stringify(input.inputObj) : null,
+      outputJson: input.outputObj !== undefined ? JSON.stringify(input.outputObj) : null,
+      errorMessage: input.errorMessage ?? null,
+      durationMs: input.durationMs ?? null,
+    });
+    this.wsHub.broadcast({ type: 'tool:step', payload: { toolRun } });
+    return toolRun;
+  }
+
+  async ingestTelegramMessage(input: {
+    channelId: string;
+    channelName: string;
+    messageId: string;
+    rawText: string;
+  }): Promise<SignalRecord | null> {
+    const target = extractPrimaryTokenTarget(input.rawText);
+    if (!target) return null;
+
+    const filters = this.db.getFilterSettings();
+    if (filters.dedupeMinutes > 0) {
+      const since = new Date(Date.now() - filters.dedupeMinutes * 60_000).toISOString();
+      if (this.db.hasRecentAddressSignal(target.address, since)) {
+        return null;
+      }
+    }
+
+    let signal: SignalRecord;
+    try {
+      signal = this.db.createSignal({
+        sourceType: 'telegram',
+        sourceChannelId: input.channelId,
+        sourceChannelName: input.channelName,
+        sourceMessageId: input.messageId,
+        rawText: input.rawText,
+        extractedAddress: target.address,
+        chainHint: target.chainHint,
+        status: 'pending',
+      });
+    } catch {
+      return null; // Duplicate telegram (channelId, messageId)
+    }
+
+    this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
+    this.recordToolStep({
+      signalId: signal.id,
+      stepName: 'telegram_parse',
+      status: 'success',
+      inputObj: { channel: input.channelName, messageId: input.messageId },
+      outputObj: target,
+      durationMs: 1,
+    });
+
+    signal = await this.enrichWithDexscreener(signal, target);
+
+    const activeProfile = this.db.getActiveProfile();
+    if (!filters.autoAnalyze || !activeProfile) {
+      const reason = !filters.autoAnalyze
+        ? 'Auto-Analyze is OFF'
+        : 'No active LLM profile configured';
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: 'prefilter_check',
+        status: 'skipped',
+        outputObj: { reason },
+        durationMs: 0,
+      });
+      return signal;
+    }
+
+    const rejectReason = evaluatePrefilters(signal.dexscreener, filters);
+    if (rejectReason) {
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: 'prefilter_check',
+        status: 'skipped',
+        inputObj: filters,
+        outputObj: { passed: false, reason: rejectReason },
+        durationMs: 1,
+      });
+      const updated = this.db.updateSignal(signal.id, {
+        status: 'filtered_out',
+        filterReason: rejectReason,
+      })!;
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: updated } });
+      return updated;
+    }
+
+    this.recordToolStep({
+      signalId: signal.id,
+      stepName: 'prefilter_check',
+      status: 'success',
+      inputObj: filters,
+      outputObj: { passed: true },
+      durationMs: 1,
+    });
+
+    return this.analyzeSignal(signal.id, { force: false });
+  }
+
+  async runManualScan(rawInput: string): Promise<SignalRecord> {
+    const target = extractPrimaryTokenTarget(rawInput);
+    if (!target) {
+      throw new Error('Could not find a valid EVM/Solana address or Dexscreener URL');
+    }
+
+    let signal = this.db.createSignal({
+      sourceType: 'manual',
+      sourceChannelId: null,
+      sourceChannelName: 'Manual Scan',
+      sourceMessageId: null,
+      rawText: rawInput.trim(),
+      extractedAddress: target.address,
+      chainHint: target.chainHint,
+      status: 'pending',
+    });
+    this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
+
+    this.recordToolStep({
+      signalId: signal.id,
+      stepName: 'manual_input',
+      status: 'success',
+      inputObj: { input: rawInput.trim() },
+      outputObj: target,
+      durationMs: 1,
+    });
+
+    signal = await this.enrichWithDexscreener(signal, target);
+
+    this.recordToolStep({
+      signalId: signal.id,
+      stepName: 'prefilter_check',
+      status: 'skipped',
+      outputObj: { reason: 'Manual scan bypasses pre-filters' },
+      durationMs: 0,
+    });
+
+    const activeProfile = this.db.getActiveProfile();
+    if (!activeProfile) {
+      return signal;
+    }
+    return this.analyzeSignal(signal.id, { force: true });
+  }
+
+  private async enrichWithDexscreener(
+    signal: SignalRecord,
+    target: { kind: 'pair' | 'token'; chainHint: string | null; address: string }
+  ): Promise<SignalRecord> {
+    const started = Date.now();
+    this.recordToolStep({
+      signalId: signal.id,
+      stepName: 'dexscreener_fetch',
+      status: 'running',
+      inputObj: target,
+    });
+    try {
+      const snapshot = await fetchDexscreenerSnapshot(target, this.fetchImpl);
+      const durationMs = Date.now() - started;
+      const updated = this.db.updateSignal(signal.id, {
+        dexscreener: snapshot,
+        chainHint: snapshot?.chainId ?? signal.chainHint,
+      })!;
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: 'dexscreener_fetch',
+        status: 'success',
+        inputObj: target,
+        outputObj: snapshot
+          ? {
+              symbol: snapshot.baseToken.symbol,
+              chainId: snapshot.chainId,
+              liquidityUsd: snapshot.liquidityUsd,
+              volume24h: snapshot.volume.h24,
+              pairCount: snapshot.pairCount,
+            }
+          : { found: false },
+        durationMs,
+      });
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: updated } });
+      return updated;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: 'dexscreener_fetch',
+        status: 'error',
+        inputObj: target,
+        errorMessage: msg,
+        durationMs: Date.now() - started,
+      });
+      return signal;
+    }
+  }
+
+  async refreshMetrics(signalId: string): Promise<SignalRecord> {
+    const signal = this.db.getSignal(signalId);
+    if (!signal) throw new Error('Signal not found');
+    const target = extractPrimaryTokenTarget(signal.rawText) ?? {
+      kind: 'token' as const,
+      chainHint: signal.chainHint,
+      address: signal.extractedAddress,
+    };
+    return this.enrichWithDexscreener(signal, target);
+  }
+
+  abortSignal(signalId: string): boolean {
+    const ctrl = this.activeAborts.get(signalId);
+    if (!ctrl) return false;
+    ctrl.abort();
+    return true;
+  }
+
+  async analyzeSignal(
+    signalId: string,
+    _opts: { force?: boolean } = {}
+  ): Promise<SignalRecord> {
+    let signal = this.db.getSignal(signalId);
+    if (!signal) throw new Error('Signal not found');
+
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error('No active LLM profile configured. Add and activate one in Settings.');
+    }
+
+    const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+    const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt);
+    const contextPrompt = formatSignalContext(signal);
+
+    signal = this.db.updateSignal(signalId, { status: 'analyzing', filterReason: null })!;
+    this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+
+    const started = Date.now();
+    this.recordToolStep({
+      signalId,
+      stepName: 'llm_analyze',
+      status: 'running',
+      inputObj: { profile: profile.name, model: profile.model },
+    });
+
+    const assistantMsg = this.db.createChatMessage({
+      signalId,
+      role: 'assistant',
+      content: '',
+      modelUsed: profile.model,
+    });
+    this.wsHub.broadcast({ type: 'chat:start', payload: { message: assistantMsg } });
+
+    const controller = new AbortController();
+    this.activeAborts.set(signalId, controller);
+
+    try {
+      const { fullText } = await streamCompletion({
+        profile,
+        apiKey,
+        systemPrompt,
+        messages: [{ role: 'user', content: contextPrompt }],
+        signal: controller.signal,
+        onChunk: (chunk) => {
+          this.wsHub.broadcast({
+            type: 'chat:chunk',
+            payload: { signalId, messageId: assistantMsg.id, chunk },
+          });
+        },
+        fetchImpl: this.fetchImpl,
+      });
+
+      const verdict = parseVerdict(fullText);
+      this.db.updateChatMessageContent(assistantMsg.id, fullText);
+      this.recordToolStep({
+        signalId,
+        stepName: 'llm_analyze',
+        status: 'success',
+        inputObj: { profile: profile.name, model: profile.model },
+        outputObj: { verdict, chars: fullText.length },
+        durationMs: Date.now() - started,
+      });
+      const doneSignal = this.db.updateSignal(signalId, {
+        status: 'completed',
+        verdict,
+      })!;
+      this.wsHub.broadcast({
+        type: 'chat:done',
+        payload: { signalId, messageId: assistantMsg.id, content: fullText, verdict },
+      });
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: doneSignal } });
+      return doneSignal;
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
+      this.db.updateChatMessageContent(
+        assistantMsg.id,
+        `⚠️ Analysis failed: ${safeError}`
+      );
+      this.recordToolStep({
+        signalId,
+        stepName: 'llm_analyze',
+        status: 'error',
+        inputObj: { profile: profile.name, model: profile.model },
+        errorMessage: safeError,
+        durationMs: Date.now() - started,
+      });
+      const errSignal = this.db.updateSignal(signalId, { status: 'error' })!;
+      this.wsHub.broadcast({
+        type: 'chat:error',
+        payload: { signalId, messageId: assistantMsg.id, error: safeError },
+      });
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: errSignal } });
+      return errSignal;
+    } finally {
+      this.activeAborts.delete(signalId);
+    }
+  }
+
+  async sendFollowUpChat(signalId: string, userMessage: string): Promise<ChatMessageRecord> {
+    const signal = this.db.getSignal(signalId);
+    if (!signal) throw new Error('Signal not found');
+
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error('No active LLM profile configured');
+    }
+
+    const userMsg = this.db.createChatMessage({
+      signalId,
+      role: 'user',
+      content: userMessage.trim(),
+      modelUsed: null,
+    });
+    this.wsHub.broadcast({ type: 'chat:start', payload: { message: userMsg } });
+
+    const history = this.db
+      .listChatMessages(signalId)
+      .filter((m) => m.role === 'user' || m.role === 'assistant');
+
+    const llmMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+      { role: 'user', content: formatSignalContext(signal) },
+      ...history.map((m) => ({
+        role: m.role as 'user' | 'assistant',
+        content: m.content,
+      })),
+    ];
+
+    const assistantMsg = this.db.createChatMessage({
+      signalId,
+      role: 'assistant',
+      content: '',
+      modelUsed: profile.model,
+    });
+    this.wsHub.broadcast({ type: 'chat:start', payload: { message: assistantMsg } });
+
+    const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+    const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt);
+    const controller = new AbortController();
+    this.activeAborts.set(signalId, controller);
+
+    try {
+      const { fullText } = await streamCompletion({
+        profile,
+        apiKey,
+        systemPrompt,
+        messages: llmMessages,
+        signal: controller.signal,
+        onChunk: (chunk) => {
+          this.wsHub.broadcast({
+            type: 'chat:chunk',
+            payload: { signalId, messageId: assistantMsg.id, chunk },
+          });
+        },
+        fetchImpl: this.fetchImpl,
+      });
+
+      this.db.updateChatMessageContent(assistantMsg.id, fullText);
+      this.wsHub.broadcast({
+        type: 'chat:done',
+        payload: { signalId, messageId: assistantMsg.id, content: fullText },
+      });
+      return { ...assistantMsg, content: fullText };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeError = redactSecrets(rawMsg, this.vault.getAllKnownSecrets());
+      const content = `⚠️ Chat failed: ${safeError}`;
+      this.db.updateChatMessageContent(assistantMsg.id, content);
+      this.wsHub.broadcast({
+        type: 'chat:error',
+        payload: { signalId, messageId: assistantMsg.id, error: safeError },
+      });
+      return { ...assistantMsg, content };
+    } finally {
+      this.activeAborts.delete(signalId);
+    }
+  }
+}

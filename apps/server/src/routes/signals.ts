@@ -1,0 +1,75 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import type { AppDatabase } from '../storage/db.js';
+import type { AnalysisOrchestrator } from '../pipeline/orchestrator.js';
+
+export async function registerSignalsRoutes(
+  app: FastifyInstance,
+  deps: { db: AppDatabase; orchestrator: AnalysisOrchestrator }
+): Promise<void> {
+  const { db, orchestrator } = deps;
+
+  app.get<{ Querystring: { limit?: string } }>('/api/signals', async (req) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+    return db.listSignals(limit);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/signals/:id', async (req, reply) => {
+    const signal = db.getSignal(req.params.id);
+    if (!signal) return reply.code(404).send({ error: 'Signal not found' });
+    return {
+      signal,
+      toolRuns: db.listToolRuns(signal.id),
+      chatMessages: db.listChatMessages(signal.id),
+    };
+  });
+
+  app.post('/api/signals/manual', async (req, reply) => {
+    const parsed = z.object({ input: z.string().trim().min(5) }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Provide a contract address or Dexscreener URL' });
+    }
+    try {
+      const signal = await orchestrator.runManualScan(parsed.data.input);
+      return reply.code(201).send(signal);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/signals/:id/analyze', async (req, reply) => {
+    const body = (req.body as { force?: boolean } | undefined) ?? {};
+    try {
+      return await orchestrator.analyzeSignal(req.params.id, { force: Boolean(body.force) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/signals/:id/refresh', async (req, reply) => {
+    try {
+      return await orchestrator.refreshMetrics(req.params.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/signals/:id/abort', async (req) => {
+    return { aborted: orchestrator.abortSignal(req.params.id) };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/signals/:id/chat', async (req, reply) => {
+    const parsed = z.object({ message: z.string().trim().min(1) }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Message cannot be empty' });
+    }
+    try {
+      return await orchestrator.sendFollowUpChat(req.params.id, parsed.data.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+}
