@@ -176,6 +176,7 @@ export const VideoJobSnapshotSchema = z.object({
   transcriptSource: z.enum(['youtube_subs', 'whisper_stt', 'manual_transcript', 'none']),
   transcriptSegments: z.array(TranscriptSegmentSchema),
   clips: z.array(VideoClipCandidateSchema),
+  customPrompt: z.string().nullable().default(null),
 });
 export type VideoJobSnapshot = z.infer<typeof VideoJobSnapshotSchema>;
 
@@ -183,6 +184,7 @@ export const VideoJobInputSchema = z.object({
   sourceType: VideoSourceTypeSchema,
   sourceInput: z.string().trim().min(1),
   title: z.string().trim().optional(),
+  customPrompt: z.string().trim().max(2000).optional(),
   manualTranscript: z.string().optional(),
   aspectRatio: VideoAspectRatioSchema.default('9:16'),
   burnSubtitles: z.boolean().default(true),

@@ -201,6 +201,7 @@ export class VideoClipOrchestrator {
       transcriptSource: 'none',
       transcriptSegments: [],
       clips: [],
+      customPrompt: input.customPrompt?.trim() || null,
     };
 
     let signal = this.db.createSignal({
@@ -407,11 +408,14 @@ export class VideoClipOrchestrator {
       const systemPrompt = this.skillsManager.buildSystemPrompt(
         `${profile.systemPrompt}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`
       );
+      const customGuidance = currentJob.customPrompt
+        ? `\nCustom creative brief from user:\n${currentJob.customPrompt}\n`
+        : '';
       const userPrompt = `Select the top ${input.targetClipCount} short-form clip segments (each between ${input.minClipSec}s and ${input.maxClipSec}s) from this transcript.
 Video title: ${signal.title ?? initialTitle}
 Duration: ${currentJob.durationSec ?? 'unknown'} seconds
 Aspect ratio target: ${currentJob.aspectRatio}
-
+${customGuidance}
 Return a fenced \`\`\`json\`\`\` array FIRST with exact schema:
 [
   {

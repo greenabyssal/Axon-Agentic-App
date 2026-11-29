@@ -15,6 +15,7 @@ import type { SkillsManager } from '../skills/manager.js';
 import { extractPrimaryTokenTarget } from '../crypto/extractor.js';
 import { fetchDexscreenerSnapshot } from '../crypto/dexscreener.js';
 import { streamCompletion } from '../llm/client.js';
+import { parseClipsFromLlm } from '../media/clipOrchestrator.js';
 
 export function parseVerdict(text: string): SignalVerdict {
   const head = text.slice(0, 300);
@@ -73,9 +74,10 @@ function formatSignalContext(signal: SignalRecord): string {
       .slice(0, 120)
       .map((s) => `[${Math.floor(s.startSec)}s-${Math.floor(s.endSec)}s] ${s.text}`)
       .join('\n');
+    const customBrief = vj.customPrompt ? `\nCustom Brief: ${vj.customPrompt}` : '';
     return `Video Clip Job: ${signal.title ?? vj.sourceInput}
 Source: ${vj.sourceType} (${vj.sourceInput})
-Duration: ${vj.durationSec ?? 'unknown'}s | Aspect Ratio: ${vj.aspectRatio} | Transcript Source: ${vj.transcriptSource}
+Duration: ${vj.durationSec ?? 'unknown'}s | Aspect Ratio: ${vj.aspectRatio} | Target: ${vj.targetClipCount} clips (${vj.minClipSec}-${vj.maxClipSec}s) | Transcript Source: ${vj.transcriptSource}${customBrief}
 
 Current Suggested Clips:
 ${clipsJson}
@@ -563,7 +565,11 @@ export class AnalysisOrchestrator {
     this.wsHub.broadcast({ type: 'chat:start', payload: { message: assistantMsg } });
 
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
-    const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt);
+    const baseSystemPrompt =
+      signal.agentType === 'video_clip'
+        ? `${profile.systemPrompt}\n\nYou are assisting with a short-form video clipping job. If the user asks to revise timestamps, add, remove, or reorder clip choices, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string}) followed by a concise explanation. If the user is only asking a question without requesting clip changes, do NOT output a JSON array.`
+        : profile.systemPrompt;
+    const systemPrompt = this.skillsManager.buildSystemPrompt(baseSystemPrompt);
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
     let streamedText = '';
@@ -586,6 +592,27 @@ export class AnalysisOrchestrator {
       });
 
       this.db.updateChatMessageContent(assistantMsg.id, fullText);
+      if (signal.agentType === 'video_clip' && signal.videoJob) {
+        const parsedClips = parseClipsFromLlm(fullText, signal.videoJob.durationSec);
+        if (parsedClips.length > 0) {
+          const existingByKey = new Map(
+            signal.videoJob.clips.map((c) => [`${c.startSec}:${c.endSec}:${c.title}`, c])
+          );
+          const mergedClips = parsedClips.map((c) => {
+            const prev = existingByKey.get(`${c.startSec}:${c.endSec}:${c.title}`);
+            return prev && prev.status === 'ready' && prev.outputFilename
+              ? { ...c, id: prev.id, status: prev.status, outputFilename: prev.outputFilename }
+              : c;
+          });
+          const updated = this.db.updateSignal(signalId, {
+            verdict: 'BULLISH',
+            videoJob: { ...signal.videoJob, clips: mergedClips },
+          });
+          if (updated) {
+            this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: updated } });
+          }
+        }
+      }
       this.wsHub.broadcast({
         type: 'chat:done',
         payload: { signalId, messageId: assistantMsg.id, content: fullText },

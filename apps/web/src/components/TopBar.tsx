@@ -63,6 +63,8 @@ export function TopBar({
   const [aspectRatio, setAspectRatio] = useState<VideoAspectRatio>('9:16');
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [targetClipCount, setTargetClipCount] = useState(3);
+  const [showPromptBox, setShowPromptBox] = useState(false);
+  const [customPrompt, setCustomPrompt] = useState('');
   const [showTranscriptBox, setShowTranscriptBox] = useState(false);
   const [manualTranscript, setManualTranscript] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -114,6 +116,7 @@ export function TopBar({
         sourceType,
         sourceInput: uploadedFilename ?? raw,
         title: uploadedFilename ? raw : undefined,
+        customPrompt: customPrompt.trim() || undefined,
         manualTranscript: manualTranscript.trim() || undefined,
         aspectRatio,
         burnSubtitles,
@@ -123,6 +126,8 @@ export function TopBar({
       });
       setVideoInput('');
       setUploadedFilename(null);
+      setCustomPrompt('');
+      setShowPromptBox(false);
       setManualTranscript('');
       setShowTranscriptBox(false);
     } catch (err) {
@@ -291,6 +296,18 @@ export function TopBar({
 
             <button
               type="button"
+              onClick={() => setShowPromptBox((v) => !v)}
+              className={`rounded-lg border px-2 py-1.5 text-xs ${
+                showPromptBox || customPrompt.trim()
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Prompt
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowTranscriptBox((v) => !v)}
               className={`rounded-lg border px-2 py-1.5 text-xs ${
                 showTranscriptBox || manualTranscript.trim()
@@ -383,6 +400,21 @@ export function TopBar({
           </button>
         </div>
       </div>
+
+      {mode === 'video_clip' && showPromptBox && (
+        <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5">
+          <div className="mb-1 text-[11px] text-zinc-400">
+            Optional: Creative instructions for this clip job (topic focus, tone, parts to skip).
+          </div>
+          <textarea
+            rows={2}
+            value={customPrompt}
+            onChange={(e) => setCustomPrompt(e.target.value)}
+            placeholder="e.g. Fokus ke momen lucu & opini paling pedas soal AI, skip segmen sponsor..."
+            className="w-full rounded border border-zinc-800 bg-zinc-950 p-2 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+          />
+        </div>
+      )}
 
       {mode === 'video_clip' && showTranscriptBox && (
         <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5">

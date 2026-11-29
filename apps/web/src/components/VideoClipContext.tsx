@@ -79,6 +79,13 @@ export function VideoClipContext({
         </div>
       </div>
 
+      {job.customPrompt && (
+        <div className="mb-3 rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-2 text-xs">
+          <div className="mb-0.5 text-[11px] font-medium text-emerald-300">Job Prompt</div>
+          <p className="whitespace-pre-wrap text-[11px] text-zinc-300">{job.customPrompt}</p>
+        </div>
+      )}
+
       {job.transcriptSegments.length > 0 && (
         <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/40 p-2 text-xs">
           <button
