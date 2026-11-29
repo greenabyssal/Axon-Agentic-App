@@ -1,0 +1,159 @@
+import { useMemo, useState } from 'react';
+import { Radio, Search } from 'lucide-react';
+import type { SignalRecord, SignalVerdict } from '@agentapp/shared';
+import { formatRelativeTime, formatUsd, shortAddress } from '../lib/format';
+
+interface SignalFeedProps {
+  signals: SignalRecord[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+}
+
+type FilterChip = 'all' | 'completed' | 'pending' | 'filtered_out' | 'HIGH_RISK';
+
+const VERDICT_BADGE: Record<SignalVerdict, string> = {
+  BULLISH: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  NEUTRAL: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+  HIGH_RISK: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+  UNKNOWN: 'bg-zinc-800 text-zinc-400 border-zinc-700',
+};
+
+export function SignalFeed({ signals, selectedId, onSelect }: SignalFeedProps) {
+  const [query, setQuery] = useState('');
+  const [chip, setChip] = useState<FilterChip>('all');
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return signals.filter((s) => {
+      if (chip === 'HIGH_RISK' && s.verdict !== 'HIGH_RISK') return false;
+      if (chip !== 'all' && chip !== 'HIGH_RISK' && s.status !== chip) return false;
+      if (!q) return true;
+      const hay = [
+        s.extractedAddress,
+        s.sourceChannelName ?? '',
+        s.dexscreener?.baseToken.symbol ?? '',
+        s.dexscreener?.baseToken.name ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [signals, query, chip]);
+
+  return (
+    <aside className="flex h-full flex-col border-r border-zinc-800 bg-zinc-950">
+      <div className="border-b border-zinc-800 p-3">
+        <div className="mb-2 flex items-center justify-between">
+          <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
+            <Radio className="h-3.5 w-3.5 text-emerald-400" />
+            Signal Feed ({signals.length})
+          </h2>
+        </div>
+
+        <div className="relative mb-2">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter symbol, CA, channel..."
+            aria-label="Filter signals"
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-2.5 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex flex-wrap gap-1">
+          {(
+            [
+              ['all', 'All'],
+              ['completed', 'Analyzed'],
+              ['pending', 'Pending'],
+              ['filtered_out', 'Filtered'],
+              ['HIGH_RISK', 'High Risk'],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => setChip(val)}
+              className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
+                chip === val
+                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-2">
+        {filtered.length === 0 ? (
+          <div className="p-6 text-center text-xs text-zinc-500">
+            No signals yet. Paste a CA above or connect Telegram channels in Settings.
+          </div>
+        ) : (
+          <ul className="space-y-1.5">
+            {filtered.map((sig) => {
+              const active = sig.id === selectedId;
+              const symbol = sig.dexscreener?.baseToken.symbol ?? shortAddress(sig.extractedAddress);
+              const chain = sig.dexscreener?.chainId ?? sig.chainHint ?? 'unknown';
+              return (
+                <li key={sig.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelect(sig.id)}
+                    className={`w-full rounded-lg border p-2.5 text-left transition ${
+                      active
+                        ? 'border-emerald-500/50 bg-zinc-900 shadow-sm'
+                        : 'border-zinc-800/80 bg-zinc-900/40 hover:border-zinc-700 hover:bg-zinc-900/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-sm font-semibold text-zinc-100">
+                          ${symbol}
+                        </span>
+                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 uppercase">
+                          {chain}
+                        </span>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          sig.status === 'analyzing'
+                            ? 'border-amber-500/30 bg-amber-500/15 text-amber-300'
+                            : sig.status === 'pending'
+                              ? 'border-zinc-700 bg-zinc-800 text-zinc-300'
+                              : sig.status === 'filtered_out'
+                                ? 'border-zinc-700 bg-zinc-900 text-zinc-500'
+                                : VERDICT_BADGE[sig.verdict]
+                        }`}
+                      >
+                        {sig.status === 'completed' ? sig.verdict : sig.status.toUpperCase()}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                      <span className="truncate">
+                        {sig.sourceType === 'telegram'
+                          ? `TG: ${sig.sourceChannelName ?? sig.sourceChannelId}`
+                          : 'Manual Scan'}
+                      </span>
+                      <span className="shrink-0">{formatRelativeTime(sig.createdAt)}</span>
+                    </div>
+
+                    <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
+                      <span>Liq: {formatUsd(sig.dexscreener?.liquidityUsd)}</span>
+                      <span>Vol 24h: {formatUsd(sig.dexscreener?.volume.h24)}</span>
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </aside>
+  );
+}

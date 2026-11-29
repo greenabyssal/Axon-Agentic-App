@@ -1,0 +1,390 @@
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import Markdown from 'react-markdown';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Loader2,
+  Play,
+  RotateCcw,
+  Send,
+  SkipForward,
+  Square,
+  Terminal,
+} from 'lucide-react';
+import type { ChatMessageRecord, SignalRecord, ToolRunRecord } from '@agentapp/shared';
+
+interface AgentStreamProps {
+  signal: SignalRecord | null;
+  toolRuns: ToolRunRecord[];
+  chatMessages: ChatMessageRecord[];
+  streamingMessageId: string | null;
+  onAnalyze: (signalId: string, force: boolean) => Promise<void>;
+  onAbort: (signalId: string) => Promise<void>;
+  onSendChat: (signalId: string, message: string) => Promise<void>;
+}
+
+const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
+  telegram_parse: 'Parse Telegram Signal',
+  manual_input: 'Parse Manual Input',
+  dexscreener_fetch: 'Fetch Dexscreener Metrics',
+  prefilter_check: 'Pre-LLM Filter Check',
+  llm_analyze: 'Run BYO LLM Analysis',
+};
+
+function summarizeJson(raw: string | null): Array<[string, string]> {
+  if (!raw) return [];
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    return Object.entries(obj).map(([k, v]) => [
+      k,
+      typeof v === 'object' ? JSON.stringify(v) : String(v),
+    ]);
+  } catch {
+    return [['details', raw]];
+  }
+}
+
+function ToolCard({ run }: { run: ToolRunRecord }) {
+  const [open, setOpen] = useState(run.status === 'error');
+  const inputs = summarizeJson(run.inputJson);
+  const outputs = summarizeJson(run.outputJson);
+
+  return (
+    <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-zinc-900"
+      >
+        <div className="flex items-center gap-2">
+          {run.status === 'running' && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+          )}
+          {run.status === 'success' && (
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+          )}
+          {run.status === 'error' && (
+            <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+          )}
+          {run.status === 'skipped' && (
+            <SkipForward className="h-3.5 w-3.5 text-zinc-400" />
+          )}
+          <span className="font-medium text-zinc-200">
+            {STEP_LABELS[run.stepName] ?? run.stepName}
+          </span>
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 uppercase">
+            {run.status}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-zinc-500">
+          {run.durationMs !== null && <span>{run.durationMs}ms</span>}
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        </div>
+      </button>
+
+      {open && (
+        <div className="space-y-2 border-t border-zinc-800 px-3 py-2 text-[11px] text-zinc-300">
+          {run.errorMessage && (
+            <p className="rounded bg-rose-950/60 px-2 py-1 text-rose-300">{run.errorMessage}</p>
+          )}
+          {inputs.length > 0 && (
+            <div>
+              <div className="mb-0.5 font-semibold text-zinc-500 uppercase">Input</div>
+              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+                {inputs.map(([k, v]) => (
+                  <div key={k} className="contents">
+                    <dt className="text-zinc-500">{k}</dt>
+                    <dd className="break-all text-zinc-300">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          )}
+          {outputs.length > 0 && (
+            <div>
+              <div className="mb-0.5 font-semibold text-zinc-500 uppercase">Output</div>
+              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+                {outputs.map(([k, v]) => (
+                  <div key={k} className="contents">
+                    <dt className="text-zinc-500">{k}</dt>
+                    <dd className="break-all text-zinc-300">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CopyCodeBlock({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="relative my-2 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+      <button
+        type="button"
+        onClick={() => {
+          navigator.clipboard.writeText(code);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        }}
+        className="absolute top-2 right-2 inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
+      >
+        {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+      <pre className="overflow-x-auto p-3 text-xs text-zinc-200">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+export function AgentStream({
+  signal,
+  toolRuns,
+  chatMessages,
+  streamingMessageId,
+  onAnalyze,
+  onAbort,
+  onSendChat,
+}: AgentStreamProps) {
+  const [chatInput, setChatInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [showRaw, setShowRaw] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatMessages.length, streamingMessageId, chatMessages.at(-1)?.content]);
+
+  if (!signal) {
+    return (
+      <main className="flex h-full flex-col items-center justify-center bg-zinc-950/60 p-8 text-center">
+        <div className="max-w-md space-y-3">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-zinc-900 text-emerald-400 ring-1 ring-zinc-800">
+            <Terminal className="h-6 w-6" />
+          </div>
+          <h1 className="text-lg font-semibold text-zinc-100">Ready to Analyze Alpha Signals</h1>
+          <p className="text-sm text-zinc-400">
+            Paste any EVM/Solana contract address or Dexscreener link in the top bar to test right
+            away, or open <strong>Settings</strong> to connect your BYO LLM key, custom{' '}
+            <code>SKILL.md</code> playbooks, and Telegram channels.
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  const isStreaming = Boolean(streamingMessageId) || signal.status === 'analyzing';
+
+  const submitChat = async () => {
+    const msg = chatInput.trim();
+    if (!msg || sending || isStreaming) return;
+    setSending(true);
+    setChatError(null);
+    setChatInput('');
+    try {
+      await onSendChat(signal.id, msg);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Failed to send message');
+      setChatInput(msg);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitChat();
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void submitChat();
+    }
+  };
+
+  return (
+    <main className="flex h-full min-w-0 flex-col bg-zinc-950/60">
+      <div className="border-b border-zinc-800 bg-zinc-950/80 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-sm font-semibold text-zinc-100">
+              {signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
+              <span className="text-emerald-400">
+                {signal.dexscreener ? `$${signal.dexscreener.baseToken.symbol}` : ''}
+              </span>
+            </h1>
+            <p className="text-xs text-zinc-400">
+              Source:{' '}
+              {signal.sourceType === 'telegram'
+                ? `Telegram · ${signal.sourceChannelName ?? signal.sourceChannelId}`
+                : 'Manual Scan'}
+              {signal.filterReason ? ` · Skipped LLM: ${signal.filterReason}` : ''}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowRaw((v) => !v)}
+              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+            >
+              {showRaw ? 'Hide Source Msg' : 'View Source Msg'}
+            </button>
+
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={() => void onAbort(signal.id)}
+                className="inline-flex items-center gap-1 rounded-md bg-rose-500/20 px-2.5 py-1 text-xs font-medium text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                Stop
+              </button>
+            ) : signal.status === 'pending' || signal.status === 'filtered_out' ? (
+              <button
+                type="button"
+                onClick={() => void onAnalyze(signal.id, true)}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                {signal.status === 'filtered_out' ? 'Force Analyze' : 'Analyze'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void onAnalyze(signal.id, true)}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Re-Analyze
+              </button>
+            )}
+          </div>
+        </div>
+
+        {showRaw && (
+          <pre className="mt-2 max-h-40 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900 p-2.5 text-xs whitespace-pre-wrap text-zinc-300">
+            {signal.rawText}
+          </pre>
+        )}
+      </div>
+
+      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        {toolRuns.length > 0 && (
+          <section aria-label="Agent tool execution steps" className="space-y-1.5">
+            {toolRuns.map((run) => (
+              <ToolCard key={run.id} run={run} />
+            ))}
+          </section>
+        )}
+
+        <section aria-label="Analysis and chat messages" className="space-y-3">
+          {chatMessages.length === 0 && !isStreaming && (
+            <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-400">
+              {signal.status === 'pending'
+                ? 'Captured with Auto-Analyze OFF (or no active LLM key). Click Analyze above to run AI evaluation.'
+                : signal.status === 'filtered_out'
+                  ? `Filtered out before LLM (${signal.filterReason}). Click Force Analyze to evaluate anyway.`
+                  : 'No analysis messages yet.'}
+            </div>
+          )}
+
+          {chatMessages.map((msg) => {
+            const isUser = msg.role === 'user';
+            const streamingThis = msg.id === streamingMessageId;
+            return (
+              <article
+                key={msg.id}
+                className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
+              >
+                <div
+                  className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
+                    isUser
+                      ? 'bg-emerald-500/15 text-emerald-100 ring-1 ring-emerald-500/30'
+                      : 'w-full border border-zinc-800 bg-zinc-900/90 text-zinc-200'
+                  }`}
+                >
+                  {!isUser && msg.modelUsed && (
+                    <div className="mb-1.5 text-[11px] font-medium text-zinc-500">
+                      Model: {msg.modelUsed}
+                    </div>
+                  )}
+                  {isUser ? (
+                    <p className="whitespace-pre-wrap">{msg.content}</p>
+                  ) : (
+                    <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
+                      <Markdown
+                        components={{
+                          pre({ children }) {
+                            return <>{children}</>;
+                          },
+                          code({ className, children }) {
+                            const text = String(children).replace(/\n$/, '');
+                            const isBlock = Boolean(className) || text.includes('\n');
+                            if (isBlock) {
+                              return <CopyCodeBlock code={text} />;
+                            }
+                            return (
+                              <code className="rounded bg-zinc-800 px-1 py-0.5 text-xs text-emerald-300">
+                                {children}
+                              </code>
+                            );
+                          },
+                        }}
+                      >
+                        {msg.content || (streamingThis ? 'Thinking…' : '')}
+                      </Markdown>
+                      {streamingThis && <span className="streaming-cursor" />}
+                    </div>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </section>
+        <div ref={bottomRef} />
+      </div>
+
+      <form
+        onSubmit={handleFormSubmit}
+        className="border-t border-zinc-800 bg-zinc-950/90 p-3"
+      >
+        {chatError && (
+          <p className="mb-2 text-xs text-rose-400" role="alert">
+            {chatError}
+          </p>
+        )}
+        <div className="flex items-end gap-2">
+          <textarea
+            rows={2}
+            value={chatInput}
+            onChange={(e) => setChatInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)"
+            aria-label="Follow-up chat input"
+            className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!chatInput.trim() || sending || isStreaming}
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" />
+            Send
+          </button>
+        </div>
+      </form>
+    </main>
+  );
+}

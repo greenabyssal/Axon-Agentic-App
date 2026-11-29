@@ -1,0 +1,149 @@
+import type {
+  ChatMessageRecord,
+  FilterSettings,
+  LlmProfileInput,
+  LlmProfilePublic,
+  SignalRecord,
+  SkillRecord,
+  SkillSource,
+  TelegramDialog,
+  TelegramStatus,
+  ToolRunRecord,
+} from '@agentapp/shared';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...init?.headers,
+    },
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export interface SignalDetailResponse {
+  signal: SignalRecord;
+  toolRuns: ToolRunRecord[];
+  chatMessages: ChatMessageRecord[];
+}
+
+export const api = {
+  // Signals
+  listSignals: (limit = 100) => request<SignalRecord[]>(`/api/signals?limit=${limit}`),
+  getSignalDetail: (id: string) => request<SignalDetailResponse>(`/api/signals/${id}`),
+  runManualScan: (input: string) =>
+    request<SignalRecord>('/api/signals/manual', {
+      method: 'POST',
+      body: JSON.stringify({ input }),
+    }),
+  analyzeSignal: (id: string, force = true) =>
+    request<SignalRecord>(`/api/signals/${id}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  refreshSignal: (id: string) =>
+    request<SignalRecord>(`/api/signals/${id}/refresh`, { method: 'POST', body: '{}' }),
+  abortSignal: (id: string) =>
+    request<{ aborted: boolean }>(`/api/signals/${id}/abort`, { method: 'POST', body: '{}' }),
+  sendFollowUpChat: (id: string, message: string) =>
+    request<ChatMessageRecord>(`/api/signals/${id}/chat`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
+
+  // LLM Profiles
+  listProfiles: () => request<LlmProfilePublic[]>('/api/llm-profiles'),
+  createProfile: (input: LlmProfileInput) =>
+    request<LlmProfilePublic>('/api/llm-profiles', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateProfile: (id: string, input: LlmProfileInput) =>
+    request<LlmProfilePublic>(`/api/llm-profiles/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  activateProfile: (id: string) =>
+    request<LlmProfilePublic>(`/api/llm-profiles/${id}/activate`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  deleteProfile: (id: string) =>
+    request<{ ok: boolean }>(`/api/llm-profiles/${id}`, { method: 'DELETE' }),
+  testProfile: (id: string) =>
+    request<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>(
+      `/api/llm-profiles/${id}/test`,
+      { method: 'POST', body: '{}' }
+    ),
+
+  // Filters
+  getFilters: () => request<FilterSettings>('/api/filters'),
+  updateFilters: (filters: FilterSettings) =>
+    request<FilterSettings>('/api/filters', {
+      method: 'PUT',
+      body: JSON.stringify(filters),
+    }),
+
+  // Skills
+  listSkills: () => request<SkillRecord[]>('/api/skills'),
+  saveSkill: (input: { slug: string; rawMarkdown: string; source?: SkillSource; enabled?: boolean }) =>
+    request<SkillRecord>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  uploadSkillFile: (file: File, slug?: string) => {
+    const form = new FormData();
+    if (slug) form.append('slug', slug);
+    form.append('file', file);
+    return request<SkillRecord>('/api/skills', { method: 'POST', body: form });
+  },
+  updateSkill: (slug: string, patch: { enabled?: boolean; rawMarkdown?: string }) =>
+    request<SkillRecord>(`/api/skills/${encodeURIComponent(slug)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteSkill: (slug: string) =>
+    request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
+  importSkillUrl: (url: string) =>
+    request<SkillRecord>('/api/skills/import-url', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  draftSkill: (prompt: string) =>
+    request<{ suggestedSlug: string; name: string; description: string; rawMarkdown: string }>(
+      '/api/skills/draft',
+      { method: 'POST', body: JSON.stringify({ prompt }) }
+    ),
+
+  // Telegram
+  getTelegramStatus: () => request<TelegramStatus>('/api/telegram/status'),
+  startTelegramAuth: (input: { apiId: number; apiHash: string; phone: string }) =>
+    request<TelegramStatus>('/api/telegram/auth/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  submitTelegramCode: (code: string) =>
+    request<TelegramStatus>('/api/telegram/auth/code', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  submitTelegramPassword: (password: string) =>
+    request<TelegramStatus>('/api/telegram/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  disconnectTelegram: () =>
+    request<TelegramStatus>('/api/telegram/disconnect', { method: 'POST', body: '{}' }),
+  listTelegramDialogs: () => request<TelegramDialog[]>('/api/telegram/dialogs'),
+  setTelegramWatchlist: (dialogIds: string[]) =>
+    request<TelegramStatus>('/api/telegram/watchlist', {
+      method: 'PUT',
+      body: JSON.stringify({ dialogIds }),
+    }),
+};
