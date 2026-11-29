@@ -9,9 +9,11 @@ import type { SecretVault } from './storage/vault.js';
 import type { WsHub } from './ws/hub.js';
 import type { SkillsManager } from './skills/manager.js';
 import type { AnalysisOrchestrator } from './pipeline/orchestrator.js';
+import type { TelegramService } from './telegram/service.js';
 import { registerSettingsRoutes } from './routes/settings.js';
 import { registerSkillsRoutes } from './routes/skills.js';
 import { registerSignalsRoutes } from './routes/signals.js';
+import { registerTelegramRoutes } from './routes/telegram.js';
 
 export interface AppDependencies {
   db: AppDatabase;
@@ -19,6 +21,7 @@ export interface AppDependencies {
   wsHub: WsHub;
   skillsManager?: SkillsManager;
   orchestrator?: AnalysisOrchestrator;
+  telegramService?: TelegramService;
   webDistDir?: string;
   fetchImpl?: typeof fetch;
 }
@@ -47,6 +50,10 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
 
   if (deps.orchestrator) {
     await registerSignalsRoutes(app, { db: deps.db, orchestrator: deps.orchestrator });
+  }
+
+  if (deps.telegramService) {
+    await registerTelegramRoutes(app, deps.telegramService);
   }
 
   if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {

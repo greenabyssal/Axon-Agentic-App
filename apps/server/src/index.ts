@@ -6,6 +6,7 @@ import { SecretVault } from './storage/vault.js';
 import { WsHub } from './ws/hub.js';
 import { SkillsManager } from './skills/manager.js';
 import { AnalysisOrchestrator } from './pipeline/orchestrator.js';
+import { TelegramService } from './telegram/service.js';
 import { buildApp } from './app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -33,10 +34,20 @@ async function main(): Promise<void> {
   });
   skillsManager.seedDefaults();
   const orchestrator = new AnalysisOrchestrator({ db, vault, wsHub, skillsManager });
+  const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
 
-  const app = await buildApp({ db, vault, wsHub, skillsManager, orchestrator, webDistDir });
+  const app = await buildApp({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    orchestrator,
+    telegramService,
+    webDistDir,
+  });
 
   const shutdown = async () => {
+    await telegramService.stop().catch(() => {});
     await app.close();
     db.close();
     process.exit(0);
@@ -46,6 +57,7 @@ async function main(): Promise<void> {
 
   await app.listen({ host, port });
   console.log(`AgentApp running at http://${host}:${port}`);
+  void telegramService.initFromSavedSession();
 }
 
 main().catch((err) => {
