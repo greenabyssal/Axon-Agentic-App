@@ -219,7 +219,7 @@ export function AgentStream({
     ];
 
     return (
-      <main className="flex h-full min-w-0 flex-col bg-zinc-950/60 backdrop-blur-[2px]">
+      <main className="flex h-full min-w-0 flex-col bg-zinc-950/35 backdrop-blur-[1px]">
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
           <div className="max-w-lg space-y-4">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
@@ -281,7 +281,7 @@ export function AgentStream({
   }
 
   return (
-    <main className="flex h-full min-w-0 flex-col bg-zinc-950/60 backdrop-blur-[2px]">
+    <main className="flex h-full min-w-0 flex-col bg-zinc-950/35 backdrop-blur-[1px]">
       <div className="border-b border-zinc-800/80 bg-zinc-950/75 px-4 py-3 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>

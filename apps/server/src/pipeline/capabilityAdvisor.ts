@@ -110,7 +110,7 @@ export function buildCapabilityGuidance(cap: CapabilitySnapshot): string {
       ? enabledTools.map((t) => `  - ${t.name} (${t.runner}): ${t.description}`).join('\n')
       : '  - none registered yet (user can add scripts from any project in Settings -> Tools)';
 
-  return `Axon Runtime Capabilities (be honest & solution-first):
+  return `Axon Runtime Capabilities (concise & solution-first):
 - Ready: ${ready.join('; ') || 'none'}
 - Missing / Limited: ${missing.join('; ') || 'none'}
 - Enabled skills: ${cap.enabledSkillSlugs.join(', ') || 'none'}
@@ -118,11 +118,9 @@ export function buildCapabilityGuidance(cap: CapabilitySnapshot): string {
 ${toolsListText}
 - Unavailable by design in v1: on-chain auto-trade, automatic NFT minting, bypassing CAPTCHAs/anti-bot checks.
 
-CRITICAL BEHAVIOR RULE:
-Never reply with a dead-end refusal or vague error when a capability, binary, API key, tool, or skill is missing.
-Whenever something cannot be run directly, always respond with:
-1. What is missing and why it cannot execute right now.
-2. Concrete actionable solutions the user can pick from (e.g., which Settings tab to configure, registering the script in Settings -> Tools, exact install command, free local fallback like procedural SFX or manual Transcript paste, or creating a custom SKILL.md in Settings -> Skills).`;
+Rules:
+- Respond naturally to casual chat/greetings without forcing structured report headers.
+- CRITICAL BEHAVIOR RULE: Never reply with a dead-end refusal or vague error when a tool, binary, API key, or skill is missing—explain what is missing and offer concrete actionable solutions (Settings tab, registering a script in Settings -> Tools, install command, free procedural SFX / manual Transcript fallback, or creating a SKILL.md).`;
 }
 
 export function adviseOnError(rawError: string, cap?: Partial<CapabilitySnapshot>): string {

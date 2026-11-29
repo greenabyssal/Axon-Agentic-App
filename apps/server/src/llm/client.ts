@@ -14,6 +14,22 @@ export interface StreamCompletionParams {
   signal?: AbortSignal;
   onChunk: (chunk: string) => void;
   fetchImpl?: typeof fetch;
+  inactivityTimeoutMs?: number;
+}
+
+function extractReasoningFallback(payload: string): string {
+  try {
+    const parsed = JSON.parse(payload) as {
+      choices?: Array<{ delta?: { reasoning_content?: string; reasoning?: string } }>;
+    };
+    return (
+      parsed.choices?.[0]?.delta?.reasoning_content ??
+      parsed.choices?.[0]?.delta?.reasoning ??
+      ''
+    );
+  } catch {
+    return '';
+  }
 }
 
 export async function streamCompletion(
@@ -32,60 +48,112 @@ export async function streamCompletion(
   });
 
   const secrets = [params.apiKey];
+  const timeoutMs = params.inactivityTimeoutMs ?? 90_000;
+  const internalCtrl = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const resetTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      internalCtrl.abort();
+    }, timeoutMs);
+  };
+
+  const onCallerAbort = () => internalCtrl.abort();
+  if (params.signal) {
+    if (params.signal.aborted) {
+      internalCtrl.abort();
+    } else {
+      params.signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  resetTimer();
   let response: Response;
   try {
     response = await fetchFn(spec.url, {
       method: 'POST',
       headers: spec.headers,
       body: spec.body,
-      signal: params.signal,
+      signal: internalCtrl.signal,
     });
   } catch (err) {
+    if (timer) clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onCallerAbort);
+    if (timedOut) {
+      throw new Error(`LLM request timed out after ${Math.round(timeoutMs / 1000)}s waiting for response.`);
+    }
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(redactSecrets(msg, secrets));
   }
 
   if (!response.ok) {
+    if (timer) clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onCallerAbort);
     const errText = await response.text().catch(() => response.statusText);
     const safeBody = redactSecrets(errText, secrets).slice(0, 400);
     throw new Error(`LLM HTTP ${response.status}: ${safeBody}`);
   }
 
   if (!response.body) {
+    if (timer) clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onCallerAbort);
     throw new Error('LLM returned empty response body');
   }
 
   let fullText = '';
-  const contentType = response.headers.get('content-type') || '';
-  if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
-    const rawJson = await response.text();
-    const text = spec.parseSseData(rawJson);
-    if (text) {
-      fullText = text;
-      params.onChunk(text);
-    }
-    return { fullText };
-  }
-
-  await consumeSseStream(response.body, (dataPayload) => {
-    let delta = '';
-    try {
-      delta = spec.parseSseData(dataPayload);
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        return; // Ignore non-JSON keepalive lines
+  let reasoningFallback = '';
+  try {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+      const rawJson = await response.text();
+      const text = spec.parseSseData(rawJson);
+      if (text) {
+        fullText = text;
+        params.onChunk(text);
       }
-      throw new Error(
-        redactSecrets(err instanceof Error ? err.message : String(err), secrets)
-      );
+      return { fullText };
     }
-    if (delta) {
-      fullText += delta;
-      params.onChunk(delta);
-    }
-  });
 
-  return { fullText };
+    await consumeSseStream(response.body, (dataPayload) => {
+      resetTimer();
+      let delta = '';
+      try {
+        delta = spec.parseSseData(dataPayload);
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          return; // Ignore non-JSON keepalive lines
+        }
+        throw new Error(
+          redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+        );
+      }
+      if (delta) {
+        fullText += delta;
+        params.onChunk(delta);
+      } else if (params.profile.providerType === 'openai-compatible') {
+        const r = extractReasoningFallback(dataPayload);
+        if (r) reasoningFallback += r;
+      }
+    });
+
+    if (!fullText && reasoningFallback.trim()) {
+      fullText = reasoningFallback.trim();
+      params.onChunk(fullText);
+    }
+
+    return { fullText };
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without output.`);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onCallerAbort);
+  }
 }
 
 export async function testLlmConnection(params: {

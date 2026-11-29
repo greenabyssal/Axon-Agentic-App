@@ -433,7 +433,9 @@ export class AnalysisOrchestrator {
     }
 
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
-    const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt);
+    const systemPrompt = this.skillsManager.buildSystemPrompt(profile.systemPrompt, {
+      excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
+    });
     const contextPrompt = formatSignalContext(signal);
 
     signal = this.db.updateSignal(signalId, { status: 'analyzing', filterReason: null })!;
@@ -613,13 +615,19 @@ export class AnalysisOrchestrator {
           !m.content.startsWith('⚠️ ')
       );
 
-    const rawMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-      { role: 'user', content: formatSignalContext(signal) },
-      ...history.map((m) => ({
-        role: m.role as 'user' | 'assistant',
-        content: m.content,
-      })),
-    ];
+    const rawMessages: Array<{ role: 'user' | 'assistant'; content: string }> =
+      signal.agentType === 'chat'
+        ? history.map((m) => ({
+            role: m.role as 'user' | 'assistant',
+            content: m.content,
+          }))
+        : [
+            { role: 'user', content: formatSignalContext(signal) },
+            ...history.map((m) => ({
+              role: m.role as 'user' | 'assistant',
+              content: m.content,
+            })),
+          ];
 
     const llmMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const msg of rawMessages) {
@@ -658,11 +666,36 @@ When calling one of the registered external tools is genuinely needed to answer 
 After the tool output is returned, summarize the result clearly for the user.`
         : '';
 
+    const looksLikeCryptoTemplate =
+      /VERDICT\s*:\s*BULLISH/i.test(profile.systemPrompt) ||
+      /Always start your very first line/i.test(profile.systemPrompt);
+
+    const chatPersonaPrompt = looksLikeCryptoTemplate
+      ? `You are Axon, a warm, natural, fast local AI assistant and co-builder.
+Reply concisely and conversationally in the user's language (for casual greetings like "Halo", answer warmly right away, e.g. "Halo! Ada yang bisa kubantu hari ini?").`
+      : profile.systemPrompt;
+
+    const videoPersonaPrompt = looksLikeCryptoTemplate
+      ? 'You are Axon, a sharp short-form video editor and audio planning assistant.'
+      : profile.systemPrompt;
+
     const baseSystemPrompt =
-      signal.agentType === 'video_clip'
-        ? `${profile.systemPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
-        : `${profile.systemPrompt}${capGuidance}${toolCallingProtocol}`;
-    const systemPrompt = this.skillsManager.buildSystemPrompt(baseSystemPrompt);
+      signal.agentType === 'chat'
+        ? `${chatPersonaPrompt}${capGuidance}${toolCallingProtocol}`
+        : signal.agentType === 'video_clip'
+          ? `${videoPersonaPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
+          : `${profile.systemPrompt}${capGuidance}${toolCallingProtocol}`;
+
+    const systemPrompt =
+      signal.agentType === 'chat'
+        ? this.skillsManager.buildSystemPrompt(baseSystemPrompt, { summaryOnly: true })
+        : signal.agentType === 'video_clip'
+          ? this.skillsManager.buildSystemPrompt(baseSystemPrompt, {
+              excludeSlugs: new Set(['memecoin-momentum', 'rug-risk-checklist']),
+            })
+          : this.skillsManager.buildSystemPrompt(baseSystemPrompt, {
+              excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
+            });
     const controller = new AbortController();
     this.activeAborts.set(signalId, controller);
     let streamedText = '';

@@ -41,11 +41,14 @@ test('Tools registry routes and General Chat can execute whitelisted external No
 
   let callCount = 0;
   const observedPrompts: string[] = [];
+  const observedSystemPrompts: string[] = [];
   const mockFetch: typeof fetch = async (_url, init) => {
     callCount += 1;
     const body = init?.body ? JSON.parse(String(init.body)) : {};
     const messages = Array.isArray(body.messages) ? body.messages : [];
+    const sysMsg = messages.find((m: { role: string }) => m.role === 'system')?.content ?? '';
     const lastUser = [...messages].reverse().find((m: { role: string }) => m.role === 'user')?.content ?? '';
+    observedSystemPrompts.push(sysMsg);
     observedPrompts.push(lastUser);
 
     if (callCount === 1) {
@@ -98,7 +101,7 @@ test('Tools registry routes and General Chat can execute whitelisted external No
       providerType: 'openai-compatible',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
-      systemPrompt: 'Helpful assistant',
+      systemPrompt: 'Always start your very first line with VERDICT: BULLISH',
       temperature: 0.2,
       maxTokens: 1200,
       isActive: true,
@@ -151,6 +154,8 @@ test('Tools registry routes and General Chat can execute whitelisted external No
     const chatBody = chatRes.json();
     assert.equal(chatBody.signal.agentType, 'chat');
     assert.equal(chatBody.message.content, 'Tool finished cleanly and printed args [alpha].');
+    assert.equal(observedSystemPrompts[0]?.includes('VERDICT: BULLISH'), false);
+    assert.equal(observedSystemPrompts[0]?.includes('### Skill:'), false);
     assert.ok(observedPrompts[1]?.includes('hello_tool'));
     assert.ok(observedPrompts[1]?.includes('[REDACTED]'));
 

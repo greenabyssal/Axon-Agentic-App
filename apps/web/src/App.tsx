@@ -339,9 +339,9 @@ export function App() {
         <img
           src="/axon-bg.jpg"
           alt=""
-          className="h-full w-full object-cover opacity-[0.17] saturate-[0.6] brightness-[0.72]"
+          className="h-full w-full object-cover opacity-[0.34] saturate-[0.55] brightness-[0.82]"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-zinc-950/75 via-zinc-950/85 to-zinc-950/92" />
+        <div className="absolute inset-0 bg-gradient-to-b from-zinc-950/45 via-zinc-950/55 to-zinc-950/70" />
       </div>
 
       <div className="relative z-10 flex min-h-0 flex-1 flex-col">

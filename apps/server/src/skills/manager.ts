@@ -397,7 +397,7 @@ export class SkillsManager {
     const { fullText } = await streamCompletion({
       profile: { ...profile, temperature: 0.3, maxTokens: 1200 },
       apiKey,
-      systemPrompt: `You author concise, instruction-only SKILL.md files for a crypto signal analyzer agent.
+      systemPrompt: `You author concise, instruction-only SKILL.md files for Axon (a local multi-purpose AI agent studio).
 Output ONLY a valid SKILL.md starting with YAML frontmatter:
 ---
 name: <short-skill-name>
@@ -433,9 +433,21 @@ Never include shell scripts, code execution commands, or markdown code fences wr
     };
   }
 
-  buildSystemPrompt(basePrompt: string): string {
-    const active = this.listSkills().filter((s) => s.enabled);
+  buildSystemPrompt(
+    basePrompt: string,
+    opts?: { excludeSlugs?: Set<string>; summaryOnly?: boolean }
+  ): string {
+    const active = this.listSkills().filter(
+      (s) => s.enabled && !opts?.excludeSlugs?.has(s.slug)
+    );
     if (active.length === 0) return basePrompt;
+
+    if (opts?.summaryOnly) {
+      const list = active
+        .map((s) => `- **${s.name}** (\`${s.slug}\`): ${s.description}`)
+        .join('\n');
+      return `${basePrompt.trim()}\n\n## Available Active Skills (apply when relevant)\n${list}`;
+    }
 
     const sections = active.map(
       (s) => `### Skill: ${s.name}\n${s.description ? `_${s.description}_\n\n` : ''}${s.body}`

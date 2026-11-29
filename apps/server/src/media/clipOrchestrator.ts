@@ -422,7 +422,8 @@ export class VideoClipOrchestrator {
       let streamedText = '';
 
       const systemPrompt = this.skillsManager.buildSystemPrompt(
-        `${profile.systemPrompt}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`
+        `${profile.systemPrompt}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`,
+        { excludeSlugs: new Set(['memecoin-momentum', 'rug-risk-checklist']) }
       );
       const hasAudioSkill = this.skillsManager
         .listSkills()
