@@ -148,6 +148,17 @@ export async function registerSignalsRoutes(
     }
   });
 
+  // "Send Result to Chat": the server writes the wrapper in the user's language and keeps the raw
+  // output fenced, so English terminal output never sets the chat language.
+  app.post<{ Params: { id: string } }>('/api/actions/:id/send-result', async (req, reply) => {
+    try {
+      return await orchestrator.sendActionResultToChat(req.params.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(errStatus(err, msg)).send({ error: msg });
+    }
+  });
+
   app.post<{ Params: { id: string } }>('/api/actions/:id/reject', async (req, reply) => {
     try {
       return orchestrator.rejectAction(req.params.id);

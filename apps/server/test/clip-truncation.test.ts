@@ -15,6 +15,7 @@ import {
 } from '../src/media/clipOrchestrator.js';
 import { streamCompletion } from '../src/llm/client.js';
 import { adviseOnError } from '../src/pipeline/capabilityAdvisor.js';
+import { resetLanguageMemory } from '../src/pipeline/replyLanguage.js';
 import { AnalysisOrchestrator } from '../src/pipeline/orchestrator.js';
 
 function sse(content: string, finishReason: string | null = 'stop'): Response {
@@ -103,7 +104,7 @@ test('streamCompletion reports token-limit truncation', async () => {
   assert.equal(ok.truncated, false);
 });
 
-async function runJob(responses: Response[]) {
+async function runJob(responses: Response[], opts: { customPrompt?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-trunc-'));
   const db = new AppDatabase(path.join(dir, 'agentapp.db'));
   db.migrate();
@@ -154,6 +155,7 @@ async function runJob(responses: Response[]) {
       targetClipCount: 3,
       minClipSec: 20,
       maxClipSec: 60,
+      customPrompt: opts.customPrompt,
     });
     const steps = db.listToolRuns(signal.id).filter((r) => r.stepName === 'llm_clip_detect');
     const messages = db.listChatMessages(signal.id);
@@ -186,7 +188,16 @@ test('clip detection fails loudly with a concrete fix instead of fake SUCCESS', 
   assert.equal(steps.some((s) => s.status === 'success'), false);
   const err = steps.find((s) => s.status === 'error');
   assert.ok(err?.errorMessage?.includes('Max Tokens'));
-  assert.ok(messages.some((m) => m.content.includes('Solusi:') && m.content.includes('8192')));
+  assert.ok(messages.some((m) => m.content.includes('Clip job stopped') && m.content.includes('Fix:') && m.content.includes('8192')));
+});
+
+test('clip job errors follow the language of the job brief', async () => {
+  const { messages } = await runJob([sse(CUT_OFF_OUTPUT, 'length'), sse(CUT_OFF_OUTPUT, 'length')], {
+    customPrompt: 'tolong pilih momen yang paling lucu dan jangan terlalu panjang',
+  });
+  assert.ok(messages.some((m) => m.content.includes('Clip job terhenti') && m.content.includes('Solusi:') && m.content.includes('8192')));
+  assert.ok(messages.some((m) => m.content.includes('Output tidak lengkap')));
+  resetLanguageMemory();
 });
 
 test('error advisor does not mistake words like "both" for YouTube anti-bot blocks', () => {

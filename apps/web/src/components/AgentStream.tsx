@@ -43,6 +43,7 @@ interface AgentStreamProps {
   onAnalyze: (signalId: string, force: boolean) => Promise<void>;
   onAbort: (signalId: string) => Promise<void>;
   onSendChat: (signalId: string, message: string, attachmentIds?: string[]) => Promise<void>;
+  onSendActionResult: (actionId: string) => Promise<void>;
   onStartGeneralChat: (message: string, attachmentIds?: string[]) => Promise<void>;
   onApproveAction: (actionId: string) => Promise<void>;
   onRejectAction: (actionId: string) => Promise<void>;
@@ -341,6 +342,23 @@ function CopyCodeBlock({ code }: { code: string }) {
   );
 }
 
+// "Send Result to Chat" messages fence the raw output; show it as an output box, not as text.
+const FENCED_RESULT_RE = /^([\s\S]*?)\n\n(`{3,})text\n([\s\S]*?)\n\2(?:\n\n([\s\S]*))?$/;
+
+function UserMessageText({ content }: { content: string }) {
+  const m = FENCED_RESULT_RE.exec(content);
+  if (!m) return <p className="whitespace-pre-wrap">{content}</p>;
+  return (
+    <div className="space-y-2">
+      <p className="whitespace-pre-wrap">{m[1]}</p>
+      <pre className="max-h-60 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
+        {m[3]}
+      </pre>
+      {m[4] && <p className="whitespace-pre-wrap">{m[4]}</p>}
+    </div>
+  );
+}
+
 function ActionApprovalCard({
   act,
   busyActionId,
@@ -358,7 +376,7 @@ function ActionApprovalCard({
   onApproveAction: (actionId: string) => Promise<void>;
   onRejectAction: (actionId: string) => Promise<void>;
   onDismissAction: (actionId: string) => Promise<void>;
-  onSendResult: (msg: string) => Promise<void>;
+  onSendResult: (actionId: string) => Promise<void>;
 }) {
   const isPending = act.status === 'pending' || act.status === 'approved';
   const [open, setOpen] = useState(isPending);
@@ -570,11 +588,7 @@ function ActionApprovalCard({
                 <button
                   type="button"
                   disabled={sending || isStreaming}
-                  onClick={() =>
-                    void onSendResult(
-                      `Hasil eksekusi "${act.title}" (${act.status}):\n${act.resultText}\n\nTolong review dan lanjutkan.`
-                    )
-                  }
+                  onClick={() => void onSendResult(act.id)}
                   className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
                 >
                   <Send className="h-3 w-3" />
@@ -598,6 +612,7 @@ export function AgentStream({
   onAnalyze,
   onAbort,
   onSendChat,
+  onSendActionResult,
   onStartGeneralChat,
   onApproveAction,
   onRejectAction,
@@ -658,6 +673,20 @@ export function AgentStream({
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to send message');
       if (!overrideMsg) setChatInput(msg);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  // The server builds this message so its wording follows the user's language, not the output's.
+  const sendActionResult = async (actionId: string) => {
+    if (sending || isStreaming) return;
+    setSending(true);
+    setChatError(null);
+    try {
+      await onSendActionResult(actionId);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Failed to send result');
     } finally {
       setSending(false);
     }
@@ -1018,7 +1047,7 @@ export function AgentStream({
                   {isUser ? (
                     <>
                       {msg.attachments?.length ? <MessageImages attachments={msg.attachments} /> : null}
-                      {msg.content && <p className="whitespace-pre-wrap">{msg.content}</p>}
+                      {msg.content && <UserMessageText content={msg.content} />}
                     </>
                   ) : (
                     <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
@@ -1106,7 +1135,7 @@ export function AgentStream({
                 }}
                 onRejectAction={onRejectAction}
                 onDismissAction={onDismissAction}
-                onSendResult={(msg) => submitChat(msg)}
+                onSendResult={sendActionResult}
               />
             ))}
           </section>
