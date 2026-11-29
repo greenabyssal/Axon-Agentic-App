@@ -1,0 +1,112 @@
+import type { PendingActionRecord, SignalRecord } from '@agentapp/shared';
+import type { CapabilitySnapshot } from './capabilityAdvisor.js';
+
+/**
+ * Live Axon state injected into the system prompt on every turn, so the model reads clip ids,
+ * statuses, files and folders instead of guessing them. Everything here comes from the DB or
+ * the filesystem layout, never from model output.
+ */
+
+const yesNo = (v: boolean | undefined) => (v === undefined ? 'unknown' : v ? 'yes' : 'no');
+const oneLine = (s: string, max: number) => {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+};
+
+const JOB_STATUS_TEXT: Record<SignalRecord['status'], string> = {
+  pending: 'queued, processing has not started',
+  analyzing: 'still processing (download / transcript / highlight detection); clips appear when it finishes',
+  completed: 'processing finished; clips below are saved',
+  filtered_out: 'filtered out',
+  error: 'processing failed (see the error in the clip panel / Tools steps)',
+};
+
+const TRANSCRIPT_TEXT: Record<string, string> = {
+  youtube_subs: 'YouTube captions',
+  whisper_stt: 'Whisper/STT transcription',
+  manual_transcript: 'manual transcript pasted by the user',
+  none: 'none (clips were picked without speech text)',
+};
+
+export function buildClipperStateBlock(input: {
+  signal: SignalRecord;
+  capability?: Partial<CapabilitySnapshot> | null;
+  clipsDir?: string;
+  isClipBusy?: (clipId: string) => boolean;
+  canRender: boolean;
+}): string {
+  const { signal, capability: cap } = input;
+  const job = signal.videoJob;
+  if (!job) return '';
+
+  const clipLines = job.clips.map((c, i) => {
+    const busy = input.isClipBusy?.(c.id) ?? false;
+    const status = busy && c.status !== 'rendering' ? `${c.status} (mixing audio now)` : c.status;
+    const parts = [
+      `#${i + 1} id=${c.id} "${oneLine(c.title, 80)}" ${c.startSec}-${c.endSec}s (${Math.round(c.endSec - c.startSec)}s) score ${c.score}`,
+      `status ${status}`,
+    ];
+    if (c.outputFilename) parts.push(`file ${c.outputFilename}`);
+    parts.push(`audio mixed ${yesNo(c.audioMixed)}`);
+    const plan = c.audioPlan;
+    parts.push(
+      `audio plan: BGM ${plan?.bgm ? 'yes' : 'no'}, ${plan?.sfx?.length ?? 0} SFX`
+    );
+    if (c.errorMessage) parts.push(`last error: ${oneLine(c.errorMessage, 160)}`);
+    return `  ${parts.join(' | ')}`;
+  });
+
+  const bins = cap?.binaries;
+  const readiness = [
+    `ffmpeg ${yesNo(bins?.ffmpeg)}`,
+    `ffprobe ${yesNo(bins?.ffprobe)}`,
+    `yt-dlp ${yesNo(bins?.ytDlp)}`,
+    `Gemini key for Lyria BGM ${yesNo(cap?.hasGeminiAudioKey)}`,
+  ].join(', ');
+
+  const sourceVideo = job.sourceVideoPath
+    ? 'downloaded/local file available'
+    : job.sourceType === 'youtube'
+      ? 'not downloaded yet (downloaded automatically by the first render, needs yt-dlp)'
+      : 'missing';
+
+  const renderHow = input.canRender
+    ? 'Rendering and audio mixing run through your render_clips / mix_clip_audio tools (or the user\'s "Render Clip MP4", "Render All", "Mix BGM + SFX", "Add SFX (Free)" buttons in the clip panel). No other approval or save step exists.'
+    : 'Rendering runs through the "Render Clip MP4" / "Render All" buttons and audio through "Mix BGM + SFX" / "Add SFX (Free)" in the clip panel.';
+
+  return `CLIPPER STATE (ground truth read from Axon right now — the only source for clip ids, statuses, files and readiness; it overrides anything said earlier in the chat):
+- Job: "${oneLine(signal.title ?? job.sourceInput, 100)}" — ${JOB_STATUS_TEXT[signal.status]}
+- Source: ${job.sourceType} (${oneLine(job.sourceInput, 160)}) | source video: ${sourceVideo}
+- Transcript: ${TRANSCRIPT_TEXT[job.transcriptSource] ?? job.transcriptSource}, ${job.transcriptSegments.length} segments (finished; never tell the user to wait for transcription)
+- Output: aspect ${job.aspectRatio}, burn subtitles ${job.burnSubtitles ? 'on' : 'off'}${input.clipsDir ? ` | rendered files folder: ${input.clipsDir}` : ''}
+- Readiness: ${readiness}
+- Clips (${job.clips.length}):
+${clipLines.join('\n') || '  (none yet)'}
+- How it works: clip edits you output as the JSON array are saved immediately (no draft state, no "save clip list" step). ${renderHow}`;
+}
+
+function describeAction(a: PendingActionRecord): string {
+  const p = a.payload ?? {};
+  const detail =
+    p.command
+      ? ` \`${oneLine(String(p.command), 120)}\``
+      : p.skillSlug
+        ? ` (${p.skillSlug})`
+        : p.mcpTool
+          ? ` (${p.mcpServerName ?? ''} ${p.mcpTool})`
+          : '';
+  return `  - [${a.status}] ${oneLine(a.title, 80)}${detail} (id ${a.id})`;
+}
+
+export function buildChatStateBlock(input: {
+  skillsDir: string;
+  pendingActions: PendingActionRecord[];
+}): string {
+  const recent = input.pendingActions.slice(-8);
+  const actions =
+    recent.length > 0 ? recent.map(describeAction).join('\n') : '  - none in this session';
+  return `AXON STATE (ground truth read from Axon right now; it overrides anything said earlier in the chat):
+- Skills folder: ${input.skillsDir} (each skill is <folder>/<slug>/SKILL.md). Enabled skills are listed under Runtime Capabilities.
+- Approval cards in this session (oldest first, latest 8):
+${actions}`;
+}

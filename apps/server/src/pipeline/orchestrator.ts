@@ -23,7 +23,9 @@ import {
 } from '../llm/client.js';
 import type { LlmChatMessage } from '../llm/adapters.js';
 import type { MediaRunner } from '../media/runner.js';
-import { parseClipsFromLlm } from '../media/clipOrchestrator.js';
+import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrchestrator.js';
+import { buildClipperTools } from '../tools/clipperTools.js';
+import { buildChatStateBlock, buildClipperStateBlock } from './groundTruth.js';
 import { runApprovedShellCommand } from '../tools/builtinChatTools.js';
 import {
   BUILTIN_CHAT_TOOLS,
@@ -49,7 +51,11 @@ import {
   resolveAiAssistantName,
   selectRelevantMemories,
 } from './memory.js';
-import { RESPONSE_STYLE_RULES, VERSATILE_ASSISTANT_ROLE } from './responseStyle.js';
+import {
+  GROUNDING_RULES,
+  RESPONSE_STYLE_RULES,
+  VERSATILE_ASSISTANT_ROLE,
+} from './responseStyle.js';
 
 export function sanitizeLeakedToolCallText(text: string): {
   cleaned: string;
@@ -208,18 +214,6 @@ Assist the user directly using active skills, runtime capabilities, and register
 
   if (signal.agentType === 'video_clip' && signal.videoJob) {
     const vj = signal.videoJob;
-    const clipsJson = JSON.stringify(
-      vj.clips.map((c) => ({
-        title: c.title,
-        startSec: c.startSec,
-        endSec: c.endSec,
-        score: c.score,
-        hookReason: c.hookReason,
-        status: c.status,
-      })),
-      null,
-      2
-    );
     const transcriptExcerpt = vj.transcriptSegments
       .slice(0, 120)
       .map((s) => `[${Math.floor(s.startSec)}s-${Math.floor(s.endSec)}s] ${s.text}`)
@@ -229,8 +223,7 @@ Assist the user directly using active skills, runtime capabilities, and register
 Source: ${vj.sourceType} (${vj.sourceInput})
 Duration: ${vj.durationSec ?? 'unknown'}s | Aspect Ratio: ${vj.aspectRatio} | Target: ${vj.targetClipCount} clips (${vj.minClipSec}-${vj.maxClipSec}s) | Transcript Source: ${vj.transcriptSource}${customBrief}
 
-Current Suggested Clips:
-${clipsJson}
+Clips: ${vj.clips.length} — live ids, statuses and files are in CLIPPER STATE (system prompt).
 
 Transcript Excerpt:
 ${transcriptExcerpt}`;
@@ -286,6 +279,7 @@ export class AnalysisOrchestrator {
   private readonly runner?: MediaRunner;
   private readonly fetchImpl?: typeof fetch;
   private readonly mcpManager?: McpManager;
+  private readonly videoOrchestrator?: VideoClipOrchestrator;
   private readonly activeAborts = new Map<string, AbortController>();
 
   constructor(deps: {
@@ -296,6 +290,7 @@ export class AnalysisOrchestrator {
     runner?: MediaRunner;
     fetchImpl?: typeof fetch;
     mcpManager?: McpManager;
+    videoOrchestrator?: VideoClipOrchestrator;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
@@ -304,6 +299,7 @@ export class AnalysisOrchestrator {
     this.runner = deps.runner;
     this.fetchImpl = deps.fetchImpl;
     this.mcpManager = deps.mcpManager;
+    this.videoOrchestrator = deps.videoOrchestrator;
   }
 
   private recordToolStep(input: {
@@ -819,18 +815,43 @@ export class AnalysisOrchestrator {
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
+      ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
+        ? buildClipperTools(this.videoOrchestrator)
+        : []),
       ...enabledTools.map(registeredToolHandler),
       ...(this.mcpManager
         ? buildMcpToolHandlers({ db: this.db, manager: this.mcpManager, mode: signal.agentType })
         : []),
     ];
     const handlerMap = new Map(toolHandlers.map((h) => [h.spec.name, h]));
+    const video = this.videoOrchestrator;
+    const stateBlock =
+      signal.agentType === 'video_clip' && signal.videoJob
+        ? buildClipperStateBlock({
+            signal,
+            capability: cap,
+            clipsDir: video?.getClipsDir(signal.id),
+            isClipBusy: video ? (clipId) => video.isClipBusy(signal.id, clipId) : undefined,
+            canRender: handlerMap.has('render_clips'),
+          })
+        : signal.agentType === 'chat'
+          ? buildChatStateBlock({
+              skillsDir: this.skillsManager.getSkillsDir(),
+              pendingActions: this.db.listPendingActions(signal.id),
+            })
+          : '';
+    const stateGuidance = stateBlock ? `\n\n${stateBlock}` : '';
     const toolRules =
       signal.agentType === 'chat'
         ? `\n\nTOOL RULES:
 1. NEVER tell the user an approval card was created (or tell them to click "Approve & Run") unless you actually called the tool and its result confirmed the card exists.
 2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. If the user pastes a YouTube URL in General Chat wanting clips or video analysis, point them to Axon's built-in **Clipper** tab in the top bar (1-click auto-clipping with yt-dlp + captions + ffmpeg) instead of repeatedly running manual CLI checks—only propose a terminal command when a CLI install/check is genuinely necessary.`
-        : '';
+        : signal.agentType === 'video_clip' && handlerMap.has('render_clips')
+          ? `\n\nCLIPPER TOOL RULES:
+1. When the user asks to render ("render", "klik render", "render semua", "render clip 2"), call render_clips right away; for SFX/BGM on a rendered clip call mix_clip_audio. Never answer that you cannot click buttons.
+2. Report only what the tool result says (file names, errors). If it failed, give the fix from the error in one line.
+3. Do not output the clip JSON array in the same reply as a render unless the user also asked to change clips.`
+          : '';
     let useNativeTools = toolHandlers.length > 0 && profile.toolMode !== 'text';
     const toolProtocolFor = (native: boolean) =>
       toolHandlers.length === 0
@@ -855,7 +876,7 @@ export class AnalysisOrchestrator {
         ? `\n\nADAPTIVE SELF-LEARNING RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. When the user gives you a correction, praises a specific style/result, teaches a recurring rule, or confirms a winning workflow, append [[MEMORY:lesson|<concise actionable takeaway>]], [[MEMORY:workflow|<reusable workflow rule>]], [[MEMORY:preference|<preference>]], or [[MEMORY:persona|AI assistant name is <Name>]] at the very end. If a reusable multi-step playbook emerges and the user wants to keep it permanently, call propose_save_skill to create/update a SKILL.md.`
         : '';
 
-    const languageLockRule = `\n\nLANGUAGE RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}`;
+    const languageLockRule = `\n\nLANGUAGE RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}\n\n${GROUNDING_RULES}`;
 
     const chatPersonaPrompt = looksLikeCryptoTemplate
       ? `${VERSATILE_ASSISTANT_ROLE(aiName)}
@@ -869,9 +890,9 @@ Reply to simple greetings with one short friendly line in the user's language.${
     const composeSystemPrompt = (toolCallingProtocol: string): string => {
       const baseSystemPrompt =
         signal.agentType === 'chat'
-          ? `${chatPersonaPrompt}${capGuidance}${toolCallingProtocol}`
+          ? `${chatPersonaPrompt}${capGuidance}${stateGuidance}${toolCallingProtocol}`
           : signal.agentType === 'video_clip'
-            ? `${videoPersonaPrompt}${capGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
+            ? `${videoPersonaPrompt}${capGuidance}${stateGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. The array is saved the moment you send it: there is no draft or save step. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
             : `${profile.systemPrompt}${languageLockRule}${memBlock}${capGuidance}${toolCallingProtocol}`;
 
       return (
@@ -1103,18 +1124,26 @@ Reply to simple greetings with one short friendly line in the user's language.${
           });
         }
       }
-      if (signal.agentType === 'video_clip' && signal.videoJob) {
-        const parsedClips = parseClipsFromLlm(finalFullText, signal.videoJob.durationSec, {
-          minClipSec: signal.videoJob.minClipSec,
-          maxClipSec: signal.videoJob.maxClipSec,
+      // Re-read: tools (render_clips / mix_clip_audio) or the UI may have changed the job during
+      // this turn, and merging into the copy read at turn start would erase those results.
+      const freshJob =
+        signal.agentType === 'video_clip' ? this.db.getSignal(signalId)?.videoJob ?? null : null;
+      if (freshJob) {
+        const parsedClips = parseClipsFromLlm(finalFullText, freshJob.durationSec, {
+          minClipSec: freshJob.minClipSec,
+          maxClipSec: freshJob.maxClipSec,
         });
         if (parsedClips.length > 0) {
           const existingByKey = new Map(
-            signal.videoJob.clips.map((c) => [`${c.startSec}:${c.endSec}:${c.title}`, c])
+            freshJob.clips.map((c) => [`${c.startSec}:${c.endSec}:${c.title}`, c])
           );
           const mergedClips = parsedClips.map((c) => {
             const prev = existingByKey.get(`${c.startSec}:${c.endSec}:${c.title}`);
-            return prev && prev.status === 'ready' && prev.outputFilename
+            const keepRender =
+              prev &&
+              ((prev.status === 'ready' && prev.outputFilename) ||
+                this.videoOrchestrator?.isClipBusy(signalId, prev.id));
+            return prev && keepRender
               ? {
                   ...c,
                   id: prev.id,
@@ -1127,7 +1156,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
           });
           const updated = this.db.updateSignal(signalId, {
             verdict: 'BULLISH',
-            videoJob: { ...signal.videoJob, clips: mergedClips },
+            videoJob: { ...freshJob, clips: mergedClips },
           });
           if (updated) {
             this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: updated } });

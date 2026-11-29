@@ -44,15 +44,6 @@ async function main(): Promise<void> {
     vault,
     onStatus: (status) => wsHub.broadcast({ type: 'mcp:status', payload: { status } }),
   });
-  const orchestrator = new AnalysisOrchestrator({
-    db,
-    vault,
-    wsHub,
-    skillsManager,
-    runner: mediaRunner,
-    mcpManager,
-  });
-  const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
   const videoOrchestrator = new VideoClipOrchestrator({
     db,
     vault,
@@ -61,6 +52,16 @@ async function main(): Promise<void> {
     runner: mediaRunner,
     mediaDir,
   });
+  const orchestrator = new AnalysisOrchestrator({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    runner: mediaRunner,
+    mcpManager,
+    videoOrchestrator,
+  });
+  const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
 
   const app = await buildApp({
     db,

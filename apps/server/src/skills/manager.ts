@@ -174,6 +174,11 @@ export class SkillsManager {
     fs.mkdirSync(this.skillsDir, { recursive: true });
   }
 
+  /** Absolute folder that holds <slug>/SKILL.md for every installed skill. */
+  getSkillsDir(): string {
+    return this.skillsDir;
+  }
+
   private resolveSkillFile(slug: string): string {
     if (!SLUG_RE.test(slug)) {
       throw new Error('Invalid skill slug');
