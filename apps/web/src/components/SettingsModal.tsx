@@ -1,12 +1,19 @@
 import { useEffect, useRef } from 'react';
-import { Bot, Filter, Send, Sparkles, X } from 'lucide-react';
-import type { FilterSettings, LlmProfilePublic, SkillRecord, TelegramStatus } from '@agentapp/shared';
+import { Bot, Film, Filter, Send, Sparkles, X } from 'lucide-react';
+import type {
+  FilterSettings,
+  LlmProfilePublic,
+  MediaSettingsPublic,
+  SkillRecord,
+  TelegramStatus,
+} from '@agentapp/shared';
 import { LlmTab } from './settings/LlmTab';
 import { SkillsTab } from './settings/SkillsTab';
 import { TelegramTab } from './settings/TelegramTab';
 import { FiltersTab } from './settings/FiltersTab';
+import { MediaTab } from './settings/MediaTab';
 
-export type SettingsTab = 'llm' | 'skills' | 'telegram' | 'filters';
+export type SettingsTab = 'llm' | 'skills' | 'media' | 'telegram' | 'filters';
 
 interface SettingsModalProps {
   open: boolean;
@@ -15,6 +22,7 @@ interface SettingsModalProps {
   onClose: () => void;
   profiles: LlmProfilePublic[];
   skills: SkillRecord[];
+  mediaSettings: MediaSettingsPublic | null;
   telegramStatus: TelegramStatus;
   filters: FilterSettings;
   onReloadAll: () => Promise<void>;
@@ -27,6 +35,7 @@ export function SettingsModal({
   onClose,
   profiles,
   skills,
+  mediaSettings,
   telegramStatus,
   filters,
   onReloadAll,
@@ -74,7 +83,7 @@ export function SettingsModal({
       {...({ closedby: 'any' } as Record<string, string>)}
       onClose={onClose}
       aria-labelledby="settings-title"
-      className="m-auto max-h-[88dvh] w-[min(94vw,52rem)] flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 p-0 text-zinc-100 shadow-2xl open:flex"
+      className="m-auto max-h-[88dvh] w-[min(94vw,54rem)] flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 p-0 text-zinc-100 shadow-2xl open:flex"
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
         <h1 id="settings-title" className="text-base font-semibold text-zinc-100">
@@ -95,8 +104,9 @@ export function SettingsModal({
           [
             ['llm', 'LLM Providers', Bot],
             ['skills', 'Skills (SKILL.md)', Sparkles],
+            ['media', 'Media & STT', Film],
             ['telegram', 'Telegram Monitor', Send],
-            ['filters', 'Filters & Safety', Filter],
+            ['filters', 'Crypto Filters', Filter],
           ] as const
         ).map(([id, label, Icon]) => (
           <button
@@ -118,6 +128,7 @@ export function SettingsModal({
       <div className="flex-1 overflow-y-auto p-5">
         {tab === 'llm' && <LlmTab profiles={profiles} onChanged={onReloadAll} />}
         {tab === 'skills' && <SkillsTab skills={skills} onChanged={onReloadAll} />}
+        {tab === 'media' && <MediaTab mediaSettings={mediaSettings} onChanged={onReloadAll} />}
         {tab === 'telegram' && <TelegramTab status={telegramStatus} onChanged={onReloadAll} />}
         {tab === 'filters' && <FiltersTab filters={filters} onChanged={onReloadAll} />}
       </div>

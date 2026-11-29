@@ -1,18 +1,30 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Activity,
   Bot,
+  Coins,
+  Film,
   PanelLeft,
   PanelRight,
   Search,
   Settings,
   Sparkles,
+  Upload,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import type { LlmProfilePublic, TelegramStatus } from '@agentapp/shared';
+import type {
+  AgentType,
+  LlmProfilePublic,
+  TelegramStatus,
+  VideoAspectRatio,
+  VideoJobInput,
+} from '@agentapp/shared';
+import type { SettingsTab } from './SettingsModal';
 
 interface TopBarProps {
+  mode: AgentType;
+  onModeChange: (mode: AgentType) => void;
   wsConnected: boolean;
   telegramStatus: TelegramStatus;
   activeProfile: LlmProfilePublic | null;
@@ -21,12 +33,16 @@ interface TopBarProps {
   scanning: boolean;
   onToggleAutoAnalyze: () => void;
   onManualScan: (input: string) => Promise<void>;
-  onOpenSettings: (tab: 'llm' | 'skills' | 'telegram' | 'filters') => void;
+  onCreateVideoJob: (input: VideoJobInput) => Promise<void>;
+  onUploadVideo: (file: File) => Promise<string>;
+  onOpenSettings: (tab: SettingsTab) => void;
   onToggleFeedDrawer: () => void;
   onToggleContextDrawer: () => void;
 }
 
 export function TopBar({
+  mode,
+  onModeChange,
   wsConnected,
   telegramStatus,
   activeProfile,
@@ -35,23 +51,82 @@ export function TopBar({
   scanning,
   onToggleAutoAnalyze,
   onManualScan,
+  onCreateVideoJob,
+  onUploadVideo,
   onOpenSettings,
   onToggleFeedDrawer,
   onToggleContextDrawer,
 }: TopBarProps) {
   const [scanInput, setScanInput] = useState('');
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [videoInput, setVideoInput] = useState('');
+  const [uploadedFilename, setUploadedFilename] = useState<string | null>(null);
+  const [aspectRatio, setAspectRatio] = useState<VideoAspectRatio>('9:16');
+  const [burnSubtitles, setBurnSubtitles] = useState(true);
+  const [targetClipCount, setTargetClipCount] = useState(3);
+  const [showTranscriptBox, setShowTranscriptBox] = useState(false);
+  const [manualTranscript, setManualTranscript] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [barError, setBarError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: FormEvent) => {
+  const handleCryptoSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const val = scanInput.trim();
     if (!val || scanning) return;
-    setScanError(null);
+    setBarError(null);
     try {
       await onManualScan(val);
       setScanInput('');
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Scan failed');
+      setBarError(err instanceof Error ? err.message : 'Scan failed');
+    }
+  };
+
+  const handleVideoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    setBarError(null);
+    try {
+      const storedName = await onUploadVideo(file);
+      setUploadedFilename(storedName);
+      setVideoInput(file.name);
+    } catch (err) {
+      setBarError(err instanceof Error ? err.message : 'Video upload failed');
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleVideoSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const raw = videoInput.trim();
+    if ((!raw && !uploadedFilename) || scanning || uploading) return;
+    setBarError(null);
+    try {
+      const isYoutube = /^https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\//i.test(raw);
+      const sourceType = uploadedFilename
+        ? 'upload'
+        : isYoutube
+          ? 'youtube'
+          : 'local_path';
+      await onCreateVideoJob({
+        sourceType,
+        sourceInput: uploadedFilename ?? raw,
+        title: uploadedFilename ? raw : undefined,
+        manualTranscript: manualTranscript.trim() || undefined,
+        aspectRatio,
+        burnSubtitles,
+        targetClipCount,
+        minClipSec: 20,
+        maxClipSec: 60,
+      });
+      setVideoInput('');
+      setUploadedFilename(null);
+      setManualTranscript('');
+      setShowTranscriptBox(false);
+    } catch (err) {
+      setBarError(err instanceof Error ? err.message : 'Video job failed');
     }
   };
 
@@ -71,7 +146,7 @@ export function TopBar({
           <button
             type="button"
             onClick={onToggleFeedDrawer}
-            aria-label="Toggle signal feed"
+            aria-label="Toggle agent runs feed"
             className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden"
           >
             <PanelLeft className="h-4 w-4" />
@@ -80,61 +155,193 @@ export function TopBar({
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
               <Activity className="h-4 w-4" />
             </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-semibold tracking-tight text-zinc-100">
-                  AgentApp
-                </span>
-                <span
-                  title={wsConnected ? 'Live stream connected' : 'Reconnecting'}
-                  className="inline-flex items-center text-zinc-400"
-                >
-                  {wsConnected ? (
-                    <Wifi className="h-3.5 w-3.5 text-emerald-400" />
-                  ) : (
-                    <WifiOff className="h-3.5 w-3.5 text-amber-400" />
-                  )}
-                </span>
-              </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-semibold tracking-tight text-zinc-100">AgentApp</span>
+              <span
+                title={wsConnected ? 'Live stream connected' : 'Reconnecting'}
+                className="inline-flex items-center text-zinc-400"
+              >
+                {wsConnected ? (
+                  <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <WifiOff className="h-3.5 w-3.5 text-amber-400" />
+                )}
+              </span>
             </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Agent workspace mode"
+            className="ml-1 inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setBarError(null);
+                onModeChange('crypto');
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                mode === 'crypto'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Coins className="h-3.5 w-3.5" />
+              <span>Crypto</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBarError(null);
+                onModeChange('video_clip');
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                mode === 'video_clip'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span>Clipper</span>
+            </button>
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex min-w-[240px] flex-1 items-center gap-1.5">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-            <input
-              type="text"
-              value={scanInput}
-              onChange={(e) => setScanInput(e.target.value)}
-              placeholder="Paste CA (EVM/Solana) or Dexscreener URL..."
-              aria-label="Manual token address or Dexscreener URL"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 py-1.5 pr-3 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={scanning || !scanInput.trim()}
-            className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {scanning ? 'Scanning…' : 'Scan'}
-          </button>
-        </form>
+        {mode === 'crypto' ? (
+          <form onSubmit={handleCryptoSubmit} className="flex min-w-[240px] flex-1 items-center gap-1.5">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={scanInput}
+                onChange={(e) => setScanInput(e.target.value)}
+                placeholder="Paste CA (EVM/Solana) or Dexscreener URL..."
+                aria-label="Manual token address or Dexscreener URL"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 py-1.5 pr-3 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={scanning || !scanInput.trim()}
+              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {scanning ? 'Scanning…' : 'Scan'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleVideoSubmit} className="flex min-w-[280px] flex-1 flex-wrap items-center gap-1.5">
+            <div className="relative min-w-[180px] flex-1">
+              <Film className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={videoInput}
+                onChange={(e) => {
+                  setVideoInput(e.target.value);
+                  setUploadedFilename(null);
+                }}
+                placeholder="YouTube URL or local video path (D:\video.mp4)..."
+                aria-label="YouTube URL or local video path"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 py-1.5 pr-3 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+              />
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700">
+              <Upload className="h-3.5 w-3.5" />
+              <span>{uploading ? 'Uploading…' : 'Upload'}</span>
+              <input
+                type="file"
+                accept="video/*,.mp4,.mov,.mkv,.webm"
+                onChange={handleVideoUpload}
+                className="sr-only"
+              />
+            </label>
+
+            <select
+              value={aspectRatio}
+              onChange={(e) => setAspectRatio(e.target.value as VideoAspectRatio)}
+              aria-label="Clip aspect ratio"
+              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200"
+            >
+              <option value="9:16">9:16 Shorts</option>
+              <option value="original">Original</option>
+            </select>
+
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                checked={burnSubtitles}
+                onChange={(e) => setBurnSubtitles(e.target.checked)}
+              />
+              <span>Subs</span>
+            </label>
+
+            <select
+              value={targetClipCount}
+              onChange={(e) => setTargetClipCount(Number(e.target.value))}
+              aria-label="Number of clips"
+              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200"
+            >
+              {[1, 2, 3, 4, 5, 6].map((n) => (
+                <option key={n} value={n}>
+                  {n} clips
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setShowTranscriptBox((v) => !v)}
+              className={`rounded-lg border px-2 py-1.5 text-xs ${
+                showTranscriptBox || manualTranscript.trim()
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Transcript
+            </button>
+
+            <button
+              type="submit"
+              disabled={scanning || uploading || (!videoInput.trim() && !uploadedFilename)}
+              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {scanning ? 'Finding…' : 'Find Clips'}
+            </button>
+          </form>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onOpenSettings('telegram')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
-          >
-            <span className={`h-2 w-2 rounded-full ${tgDot}`} />
-            <span>
-              TG:{' '}
-              {telegramStatus.state === 'connected'
-                ? `${telegramStatus.watchedCount} ch`
-                : telegramStatus.state}
-            </span>
-          </button>
+          {mode === 'crypto' && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenSettings('telegram')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
+              >
+                <span className={`h-2 w-2 rounded-full ${tgDot}`} />
+                <span>
+                  TG:{' '}
+                  {telegramStatus.state === 'connected'
+                    ? `${telegramStatus.watchedCount} ch`
+                    : telegramStatus.state}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleAutoAnalyze}
+                aria-pressed={autoAnalyze}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  autoAnalyze
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Auto: {autoAnalyze ? 'ON' : 'OFF'}
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -142,7 +349,7 @@ export function TopBar({
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
           >
             <Bot className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="max-w-[140px] truncate">
+            <span className="max-w-[130px] truncate">
               {activeProfile ? activeProfile.model : 'Set LLM Key'}
             </span>
           </button>
@@ -158,20 +365,7 @@ export function TopBar({
 
           <button
             type="button"
-            onClick={onToggleAutoAnalyze}
-            aria-pressed={autoAnalyze}
-            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-              autoAnalyze
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            Auto: {autoAnalyze ? 'ON' : 'OFF'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenSettings('llm')}
+            onClick={() => onOpenSettings(mode === 'video_clip' ? 'media' : 'llm')}
             aria-label="Open Settings"
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
           >
@@ -182,16 +376,33 @@ export function TopBar({
           <button
             type="button"
             onClick={onToggleContextDrawer}
-            aria-label="Toggle token context"
+            aria-label="Toggle context panel"
             className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 xl:hidden"
           >
             <PanelRight className="h-4 w-4" />
           </button>
         </div>
       </div>
-      {scanError && (
+
+      {mode === 'video_clip' && showTranscriptBox && (
+        <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5">
+          <div className="mb-1 text-[11px] text-zinc-400">
+            Optional: Paste SRT/VTT or timestamped lines (<code>00:15 Hook...</code>) to skip
+            Whisper/STT API.
+          </div>
+          <textarea
+            rows={3}
+            value={manualTranscript}
+            onChange={(e) => setManualTranscript(e.target.value)}
+            placeholder="00:00 Intro...&#10;00:42 Main insight..."
+            className="w-full rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-xs text-zinc-200 focus:border-emerald-500/60 focus:outline-none"
+          />
+        </div>
+      )}
+
+      {barError && (
         <p className="mt-1.5 text-xs text-rose-400" role="alert">
-          {scanError}
+          {barError}
         </p>
       )}
     </header>

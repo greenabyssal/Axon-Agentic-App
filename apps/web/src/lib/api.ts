@@ -3,12 +3,15 @@ import type {
   FilterSettings,
   LlmProfileInput,
   LlmProfilePublic,
+  MediaSettings,
+  MediaSettingsPublic,
   SignalRecord,
   SkillRecord,
   SkillSource,
   TelegramDialog,
   TelegramStatus,
   ToolRunRecord,
+  VideoJobInput,
 } from '@agentapp/shared';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -146,4 +149,37 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ dialogIds }),
     }),
+
+  // Media & Video Clipper
+  getMediaSettings: () => request<MediaSettingsPublic>('/api/media/settings'),
+  updateMediaSettings: (input: MediaSettings) =>
+    request<MediaSettingsPublic>('/api/media/settings', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  uploadVideoFile: (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return request<{ filename: string; originalName: string; sizeBytes: number }>(
+      '/api/media/upload',
+      { method: 'POST', body: form }
+    );
+  },
+  createVideoJob: (input: VideoJobInput) =>
+    request<SignalRecord>('/api/video-jobs', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  renderVideoClip: (signalId: string, clipId: string) =>
+    request<SignalRecord>(`/api/video-jobs/${signalId}/clips/${clipId}/render`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  renderAllVideoClips: (signalId: string) =>
+    request<SignalRecord>(`/api/video-jobs/${signalId}/render-all`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  getClipFileUrl: (signalId: string, clipId: string, download = false) =>
+    `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,
 };

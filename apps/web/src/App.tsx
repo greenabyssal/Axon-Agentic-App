@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  AgentType,
   ChatMessageRecord,
   FilterSettings,
   LlmProfilePublic,
+  MediaSettingsPublic,
   SignalRecord,
   SkillRecord,
   TelegramStatus,
   ToolRunRecord,
+  VideoJobInput,
   WsEvent,
 } from '@agentapp/shared';
 import { api } from './lib/api';
@@ -15,6 +18,7 @@ import { TopBar } from './components/TopBar';
 import { SignalFeed } from './components/SignalFeed';
 import { AgentStream } from './components/AgentStream';
 import { TokenContext } from './components/TokenContext';
+import { VideoClipContext } from './components/VideoClipContext';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 
 const DEFAULT_FILTERS: FilterSettings = {
@@ -33,6 +37,7 @@ const DEFAULT_TG_STATUS: TelegramStatus = {
 };
 
 export function App() {
+  const [mode, setMode] = useState<AgentType>('crypto');
   const [signals, setSignals] = useState<SignalRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [toolRuns, setToolRuns] = useState<ToolRunRecord[]>([]);
@@ -41,6 +46,7 @@ export function App() {
 
   const [profiles, setProfiles] = useState<LlmProfilePublic[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [mediaSettings, setMediaSettings] = useState<MediaSettingsPublic | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus>(DEFAULT_TG_STATUS);
   const [filters, setFilters] = useState<FilterSettings>(DEFAULT_FILTERS);
 
@@ -53,18 +59,20 @@ export function App() {
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
 
   const reloadAll = useCallback(async () => {
-    const [sigs, profs, sks, tg, flt] = await Promise.all([
+    const [sigs, profs, sks, tg, flt, media] = await Promise.all([
       api.listSignals(100),
       api.listProfiles(),
       api.listSkills(),
       api.getTelegramStatus(),
       api.getFilters(),
+      api.getMediaSettings().catch(() => null),
     ]);
     setSignals(sigs);
     setProfiles(profs);
     setSkills(sks);
     setTelegramStatus(tg);
     setFilters(flt);
+    if (media) setMediaSettings(media);
     setSelectedId((cur) => cur ?? sigs[0]?.id ?? null);
   }, []);
 
@@ -99,12 +107,12 @@ export function App() {
         return;
       }
       if (event.type === 'signal:created') {
-        setSignals((prev) => [
-          event.payload.signal,
-          ...prev.filter((s) => s.id !== event.payload.signal.id),
-        ]);
+        const created = event.payload.signal;
+        setSignals((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
         setSelectedId((cur) =>
-          event.payload.signal.sourceType === 'manual' ? event.payload.signal.id : cur ?? event.payload.signal.id
+          created.sourceType === 'manual' || created.agentType === 'video_clip'
+            ? created.id
+            : cur ?? created.id
         );
         return;
       }
@@ -202,6 +210,44 @@ export function App() {
     }
   };
 
+  const handleUploadVideo = async (file: File): Promise<string> => {
+    setActionError(null);
+    const res = await api.uploadVideoFile(file);
+    return res.filename;
+  };
+
+  const handleCreateVideoJob = async (input: VideoJobInput) => {
+    setActionError(null);
+    setScanning(true);
+    try {
+      const created = await api.createVideoJob(input);
+      setSignals((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+      setSelectedId(created.id);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleRenderClip = async (signalId: string, clipId: string) => {
+    setActionError(null);
+    try {
+      const updated = await api.renderVideoClip(signalId, clipId);
+      setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Clip render failed');
+    }
+  };
+
+  const handleRenderAllClips = async (signalId: string) => {
+    setActionError(null);
+    try {
+      const updated = await api.renderAllVideoClips(signalId);
+      setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Render all failed');
+    }
+  };
+
   const handleAnalyze = async (signalId: string, force: boolean) => {
     setActionError(null);
     setSelectedId(signalId);
@@ -243,6 +289,8 @@ export function App() {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       <TopBar
+        mode={mode}
+        onModeChange={setMode}
         wsConnected={connected}
         telegramStatus={telegramStatus}
         activeProfile={activeProfile}
@@ -251,6 +299,8 @@ export function App() {
         scanning={scanning}
         onToggleAutoAnalyze={handleToggleAutoAnalyze}
         onManualScan={handleManualScan}
+        onCreateVideoJob={handleCreateVideoJob}
+        onUploadVideo={handleUploadVideo}
         onOpenSettings={(tab) => {
           setSettingsTab(tab);
           setSettingsOpen(true);
@@ -275,7 +325,7 @@ export function App() {
         </div>
       )}
 
-      <div className="relative grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[290px_1fr] xl:grid-cols-[290px_1fr_320px]">
+      <div className="relative grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[290px_1fr] xl:grid-cols-[290px_1fr_340px]">
         <div
           className={`${
             feedDrawerOpen
@@ -308,15 +358,23 @@ export function App() {
         <div
           className={`${
             contextDrawerOpen
-              ? 'fixed inset-y-0 right-0 z-30 w-80 shadow-2xl'
+              ? 'fixed inset-y-0 right-0 z-30 w-84 shadow-2xl'
               : 'hidden'
           } min-h-0 xl:static xl:block xl:w-auto`}
         >
-          <TokenContext
-            signal={selectedSignal}
-            refreshing={refreshing}
-            onRefresh={handleRefresh}
-          />
+          {selectedSignal?.agentType === 'video_clip' ? (
+            <VideoClipContext
+              signal={selectedSignal}
+              onRenderClip={handleRenderClip}
+              onRenderAll={handleRenderAllClips}
+            />
+          ) : (
+            <TokenContext
+              signal={selectedSignal}
+              refreshing={refreshing}
+              onRefresh={handleRefresh}
+            />
+          )}
         </div>
       </div>
 
@@ -327,6 +385,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         profiles={profiles}
         skills={skills}
+        mediaSettings={mediaSettings}
         telegramStatus={telegramStatus}
         filters={filters}
         onReloadAll={reloadAll}

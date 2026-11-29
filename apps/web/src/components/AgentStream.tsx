@@ -33,6 +33,12 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   dexscreener_fetch: 'Fetch Dexscreener Metrics',
   prefilter_check: 'Pre-LLM Filter Check',
   llm_analyze: 'Run BYO LLM Analysis',
+  yt_ingest: 'Ingest YouTube Video & Captions',
+  local_probe: 'Probe Local Video Metadata',
+  subtitle_extract: 'Parse Subtitles / Transcript',
+  audio_transcribe: 'Transcribe Audio (Whisper STT)',
+  llm_clip_detect: 'Detect Viral Clip Timestamps',
+  ffmpeg_render: 'Render MP4 Clip (ffmpeg)',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -172,17 +178,19 @@ export function AgentStream({
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-zinc-900 text-emerald-400 ring-1 ring-zinc-800">
             <Terminal className="h-6 w-6" />
           </div>
-          <h1 className="text-lg font-semibold text-zinc-100">Ready to Analyze Alpha Signals</h1>
+          <h1 className="text-lg font-semibold text-zinc-100">AgentApp — Local AI Agent Studio</h1>
           <p className="text-sm text-zinc-400">
-            Paste any EVM/Solana contract address or Dexscreener link in the top bar to test right
-            away, or open <strong>Settings</strong> to connect your BYO LLM key, custom{' '}
-            <code>SKILL.md</code> playbooks, and Telegram channels.
+            Switch between <strong>Crypto</strong> (Telegram + Dexscreener analyzer) and{' '}
+            <strong>Clipper</strong> (YouTube &amp; local video auto-clipper) in the top bar. Configure
+            your BYO LLM keys, custom <code>SKILL.md</code> playbooks, and tools in{' '}
+            <strong>Settings</strong>.
           </p>
         </div>
       </main>
     );
   }
 
+  const isVideo = signal.agentType === 'video_clip';
   const isStreaming = Boolean(streamingMessageId) || signal.status === 'analyzing';
 
   const submitChat = async () => {
@@ -219,17 +227,22 @@ export function AgentStream({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h1 className="text-sm font-semibold text-zinc-100">
-              {signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
-              <span className="text-emerald-400">
-                {signal.dexscreener ? `$${signal.dexscreener.baseToken.symbol}` : ''}
-              </span>
+              {isVideo
+                ? signal.title ?? 'Video Clip Job'
+                : signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
+              {!isVideo && signal.dexscreener && (
+                <span className="text-emerald-400">${signal.dexscreener.baseToken.symbol}</span>
+              )}
             </h1>
             <p className="text-xs text-zinc-400">
-              Source:{' '}
-              {signal.sourceType === 'telegram'
-                ? `Telegram · ${signal.sourceChannelName ?? signal.sourceChannelId}`
-                : 'Manual Scan'}
-              {signal.filterReason ? ` · Skipped LLM: ${signal.filterReason}` : ''}
+              {isVideo
+                ? `Video Clipper · ${signal.videoJob?.sourceType === 'youtube' ? 'YouTube' : 'Local File'}`
+                : `Source: ${
+                    signal.sourceType === 'telegram'
+                      ? `Telegram · ${signal.sourceChannelName ?? signal.sourceChannelId}`
+                      : 'Manual Scan'
+                  }`}
+              {signal.filterReason ? ` · ${signal.filterReason}` : ''}
             </p>
           </div>
 
@@ -239,7 +252,7 @@ export function AgentStream({
               onClick={() => setShowRaw((v) => !v)}
               className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
             >
-              {showRaw ? 'Hide Source Msg' : 'View Source Msg'}
+              {showRaw ? 'Hide Source' : 'View Source'}
             </button>
 
             {isStreaming ? (
@@ -251,7 +264,7 @@ export function AgentStream({
                 <Square className="h-3 w-3 fill-current" />
                 Stop
               </button>
-            ) : signal.status === 'pending' || signal.status === 'filtered_out' ? (
+            ) : !isVideo && (signal.status === 'pending' || signal.status === 'filtered_out') ? (
               <button
                 type="button"
                 onClick={() => void onAnalyze(signal.id, true)}
@@ -260,7 +273,7 @@ export function AgentStream({
                 <Play className="h-3 w-3 fill-current" />
                 {signal.status === 'filtered_out' ? 'Force Analyze' : 'Analyze'}
               </button>
-            ) : (
+            ) : !isVideo ? (
               <button
                 type="button"
                 onClick={() => void onAnalyze(signal.id, true)}
@@ -269,7 +282,7 @@ export function AgentStream({
                 <RotateCcw className="h-3 w-3" />
                 Re-Analyze
               </button>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -292,11 +305,13 @@ export function AgentStream({
         <section aria-label="Analysis and chat messages" className="space-y-3">
           {chatMessages.length === 0 && !isStreaming && (
             <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-400">
-              {signal.status === 'pending'
-                ? 'Captured with Auto-Analyze OFF (or no active LLM key). Click Analyze above to run AI evaluation.'
-                : signal.status === 'filtered_out'
-                  ? `Filtered out before LLM (${signal.filterReason}). Click Force Analyze to evaluate anyway.`
-                  : 'No analysis messages yet.'}
+              {signal.status === 'error'
+                ? signal.filterReason || 'Run failed. Check tool cards above for details.'
+                : signal.status === 'pending'
+                  ? 'Captured with Auto-Analyze OFF (or no active LLM key). Click Analyze above to run AI evaluation.'
+                  : signal.status === 'filtered_out'
+                    ? `Filtered out before LLM (${signal.filterReason}). Click Force Analyze to evaluate anyway.`
+                    : 'No analysis messages yet.'}
             </div>
           )}
 
@@ -371,7 +386,11 @@ export function AgentStream({
             value={chatInput}
             onChange={(e) => setChatInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)"
+            placeholder={
+              isVideo
+                ? 'Ask follow-up questions about this video or request alternate clip timestamps...'
+                : 'Ask follow-up questions about this token... (Enter to send, Shift+Enter for newline)'
+            }
             aria-label="Follow-up chat input"
             className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
           />
