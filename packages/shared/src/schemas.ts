@@ -327,6 +327,8 @@ export const ToolStepNameSchema = z.enum([
   'ffmpeg_render',
   'audio_mix',
   'chat_tool',
+  'github_skills',
+  'terminal_cmd',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 
@@ -484,3 +486,37 @@ export const UserMemoryRecordSchema = UserMemoryInputSchema.extend({
   updatedAt: z.string(),
 });
 export type UserMemoryRecord = z.infer<typeof UserMemoryRecordSchema>;
+
+export const PendingActionTypeSchema = z.enum(['run_command', 'install_skill']);
+export type PendingActionType = z.infer<typeof PendingActionTypeSchema>;
+
+export const PendingActionStatusSchema = z.enum([
+  'pending',
+  'approved',
+  'rejected',
+  'executed',
+  'failed',
+]);
+export type PendingActionStatus = z.infer<typeof PendingActionStatusSchema>;
+
+export const PendingActionPayloadSchema = z.object({
+  command: z.string().optional(),
+  workingDir: z.string().optional(),
+  skillUrl: z.string().optional(),
+  skillSlug: z.string().optional(),
+});
+export type PendingActionPayload = z.infer<typeof PendingActionPayloadSchema>;
+
+export const PendingActionRecordSchema = z.object({
+  id: z.string(),
+  signalId: z.string(),
+  actionType: PendingActionTypeSchema,
+  title: z.string(),
+  description: z.string(),
+  payload: PendingActionPayloadSchema,
+  status: PendingActionStatusSchema,
+  resultText: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type PendingActionRecord = z.infer<typeof PendingActionRecordSchema>;

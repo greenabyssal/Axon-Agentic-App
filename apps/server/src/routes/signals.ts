@@ -26,6 +26,7 @@ export async function registerSignalsRoutes(
       signal,
       toolRuns: db.listToolRuns(signal.id),
       chatMessages: db.listChatMessages(signal.id),
+      pendingActions: db.listPendingActions(signal.id),
     };
   });
 
@@ -88,6 +89,24 @@ export async function registerSignalsRoutes(
     }
     try {
       return await orchestrator.sendFollowUpChat(req.params.id, parsed.data.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/actions/:id/approve', async (req, reply) => {
+    try {
+      return await orchestrator.approveAction(req.params.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/actions/:id/reject', async (req, reply) => {
+    try {
+      return orchestrator.rejectAction(req.params.id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });

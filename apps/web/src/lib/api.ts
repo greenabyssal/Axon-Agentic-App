@@ -7,6 +7,7 @@ import type {
   MediaSettings,
   MediaSettingsPublic,
   MixClipAudioInput,
+  PendingActionRecord,
   RegisteredToolInput,
   RegisteredToolRecord,
   SignalRecord,
@@ -40,6 +41,7 @@ export interface SignalDetailResponse {
   signal: SignalRecord;
   toolRuns: ToolRunRecord[];
   chatMessages: ChatMessageRecord[];
+  pendingActions?: PendingActionRecord[];
 }
 
 export const api = {
@@ -229,4 +231,10 @@ export const api = {
     }),
   deleteMemory: (id: string) =>
     request<{ ok: boolean }>(`/api/memories/${id}`, { method: 'DELETE' }),
+
+  // Pending Action Approvals (Terminal & Skill Install)
+  approveAction: (id: string) =>
+    request<PendingActionRecord>(`/api/actions/${id}/approve`, { method: 'POST', body: '{}' }),
+  rejectAction: (id: string) =>
+    request<PendingActionRecord>(`/api/actions/${id}/reject`, { method: 'POST', body: '{}' }),
 };

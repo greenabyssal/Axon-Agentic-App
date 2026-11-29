@@ -7,25 +7,37 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   Loader2,
   Play,
   RotateCcw,
   Send,
+  ShieldAlert,
   SkipForward,
+  Sparkles,
   Square,
   Terminal,
+  X,
 } from 'lucide-react';
-import type { ChatMessageRecord, SignalRecord, ToolRunRecord } from '@agentapp/shared';
+import type {
+  ChatMessageRecord,
+  PendingActionRecord,
+  SignalRecord,
+  ToolRunRecord,
+} from '@agentapp/shared';
 
 interface AgentStreamProps {
   signal: SignalRecord | null;
   toolRuns: ToolRunRecord[];
   chatMessages: ChatMessageRecord[];
+  pendingActions: PendingActionRecord[];
   streamingMessageId: string | null;
   onAnalyze: (signalId: string, force: boolean) => Promise<void>;
   onAbort: (signalId: string) => Promise<void>;
   onSendChat: (signalId: string, message: string) => Promise<void>;
   onStartGeneralChat: (message: string) => Promise<void>;
+  onApproveAction: (actionId: string) => Promise<void>;
+  onRejectAction: (actionId: string) => Promise<void>;
 }
 
 const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
@@ -42,6 +54,8 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   ffmpeg_render: 'Render MP4 Clip (ffmpeg)',
   audio_mix: 'Mix BGM & SFX (ffmpeg + Lyria)',
   chat_tool: 'Execute Registered Tool',
+  github_skills: 'Inspect / Install GitHub Skills',
+  terminal_cmd: 'Run Approved Terminal Command',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -159,21 +173,25 @@ export function AgentStream({
   signal,
   toolRuns,
   chatMessages,
+  pendingActions,
   streamingMessageId,
   onAnalyze,
   onAbort,
   onSendChat,
   onStartGeneralChat,
+  onApproveAction,
+  onRejectAction,
 }: AgentStreamProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [showRaw, setShowRaw] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatMessages.length, streamingMessageId, chatMessages.at(-1)?.content]);
+  }, [chatMessages.length, pendingActions.length, streamingMessageId, chatMessages.at(-1)?.content]);
 
   const isChat = signal?.agentType === 'chat';
   const isVideo = signal?.agentType === 'video_clip';
@@ -433,6 +451,122 @@ export function AgentStream({
             );
           })}
         </section>
+
+        {pendingActions.length > 0 && (
+          <section aria-label="Approval actions" className="space-y-2.5">
+            {pendingActions.map((act) => {
+              const isRunCmd = act.actionType === 'run_command';
+              const isBusy = busyActionId === act.id || act.status === 'approved';
+              return (
+                <div
+                  key={act.id}
+                  className="rounded-xl border border-amber-500/35 bg-zinc-900/90 p-3.5 text-xs shadow-lg"
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-zinc-100">
+                      {isRunCmd ? (
+                        <ShieldAlert className="h-4 w-4 text-amber-400" />
+                      ) : (
+                        <Sparkles className="h-4 w-4 text-emerald-400" />
+                      )}
+                      <span>{act.title}</span>
+                    </div>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                        act.status === 'executed'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : act.status === 'failed'
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : act.status === 'rejected'
+                              ? 'bg-zinc-800 text-zinc-400'
+                              : 'bg-amber-500/20 text-amber-300'
+                      }`}
+                    >
+                      {act.status}
+                    </span>
+                  </div>
+
+                  <p className="mb-2 text-zinc-400">{act.description}</p>
+
+                  {isRunCmd && act.payload.command && (
+                    <pre className="mb-2.5 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-[11px] text-emerald-300">
+                      {`> ${act.payload.command}`}
+                    </pre>
+                  )}
+                  {!isRunCmd && act.payload.skillUrl && (
+                    <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
+                      {act.payload.skillUrl}
+                    </div>
+                  )}
+
+                  {act.status === 'pending' || act.status === 'approved' ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setBusyActionId(act.id);
+                          try {
+                            await onApproveAction(act.id);
+                          } finally {
+                            setBusyActionId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+                      >
+                        {isBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : isRunCmd ? (
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        {isBusy
+                          ? isRunCmd
+                            ? 'Running…'
+                            : 'Installing…'
+                          : isRunCmd
+                            ? 'Approve & Run'
+                            : 'Approve & Install'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void onRejectAction(act.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        Reject
+                      </button>
+                    </div>
+                  ) : act.resultText ? (
+                    <div className="space-y-2">
+                      <pre className="max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
+                        {act.resultText}
+                      </pre>
+                      {(act.status === 'executed' || act.status === 'failed') && (
+                        <button
+                          type="button"
+                          disabled={sending || isStreaming}
+                          onClick={() =>
+                            void submitChat(
+                              `Hasil eksekusi "${act.title}" (${act.status}):\n${act.resultText}\n\nTolong review dan lanjutkan.`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                        >
+                          <Send className="h-3 w-3" />
+                          Send Result to Chat
+                        </button>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </section>
+        )}
+
         <div ref={bottomRef} />
       </div>
 

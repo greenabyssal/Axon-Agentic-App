@@ -7,6 +7,7 @@ import type {
   LlmProfilePublic,
   MediaSettingsPublic,
   MixClipAudioInput,
+  PendingActionRecord,
   RegisteredToolRecord,
   SignalRecord,
   SkillRecord,
@@ -47,6 +48,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [toolRuns, setToolRuns] = useState<ToolRunRecord[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessageRecord[]>([]);
+  const [pendingActions, setPendingActions] = useState<PendingActionRecord[]>([]);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
 
   const [profiles, setProfiles] = useState<LlmProfilePublic[]>([]);
@@ -97,6 +99,7 @@ export function App() {
     if (!selectedId) {
       setToolRuns([]);
       setChatMessages([]);
+      setPendingActions([]);
       return;
     }
     let cancelled = false;
@@ -106,6 +109,7 @@ export function App() {
         if (cancelled) return;
         setToolRuns(detail.toolRuns);
         setChatMessages(detail.chatMessages);
+        setPendingActions(detail.pendingActions ?? []);
       })
       .catch(() => {});
     return () => {
@@ -193,6 +197,18 @@ export function App() {
               : m
           )
         );
+        return;
+      }
+      if (event.type === 'action:updated') {
+        const act = event.payload.action;
+        if (act.signalId !== selectedId) return;
+        setPendingActions((prev) => {
+          const idx = prev.findIndex((a) => a.id === act.id);
+          if (idx === -1) return [...prev, act];
+          const copy = [...prev];
+          copy[idx] = act;
+          return copy;
+        });
       }
     },
     [selectedId]
@@ -317,9 +333,31 @@ export function App() {
     setSelectedId(null);
     setToolRuns([]);
     setChatMessages([]);
+    setPendingActions([]);
     setStreamingMessageId(null);
     setMode('chat');
     setFeedDrawerOpen(false);
+  };
+
+  const handleApproveAction = async (actionId: string) => {
+    setActionError(null);
+    try {
+      const updated = await api.approveAction(actionId);
+      setPendingActions((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      void reloadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Action execution failed');
+    }
+  };
+
+  const handleRejectAction = async (actionId: string) => {
+    setActionError(null);
+    try {
+      const updated = await api.rejectAction(actionId);
+      setPendingActions((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to reject action');
+    }
   };
 
   const handleStartGeneralChat = async (message: string) => {
@@ -420,11 +458,14 @@ export function App() {
               signal={selectedSignal}
               toolRuns={toolRuns}
               chatMessages={chatMessages}
+              pendingActions={pendingActions}
               streamingMessageId={streamingMessageId}
               onAnalyze={handleAnalyze}
               onAbort={handleAbort}
               onSendChat={handleSendChat}
               onStartGeneralChat={handleStartGeneralChat}
+              onApproveAction={handleApproveAction}
+              onRejectAction={handleRejectAction}
             />
           </div>
 

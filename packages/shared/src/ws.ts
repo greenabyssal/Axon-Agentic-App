@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   ChatMessageRecordSchema,
+  PendingActionRecordSchema,
   SignalRecordSchema,
   SignalVerdictSchema,
   TelegramStatusSchema,
@@ -52,6 +53,10 @@ export const WsEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('telegram:status'),
     payload: TelegramStatusSchema,
+  }),
+  z.object({
+    type: z.literal('action:updated'),
+    payload: z.object({ action: PendingActionRecordSchema }),
   }),
 ]);
 

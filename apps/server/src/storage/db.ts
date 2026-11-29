@@ -13,6 +13,10 @@ import {
   type LlmProviderType,
   type MediaSettings,
   type MemoryCategory,
+  type PendingActionPayload,
+  type PendingActionRecord,
+  type PendingActionStatus,
+  type PendingActionType,
   type RegisteredToolInput,
   type RegisteredToolRecord,
   type SignalRecord,
@@ -184,6 +188,19 @@ export class AppDatabase {
         category TEXT NOT NULL DEFAULT 'preference',
         content TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'auto',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_actions (
+        id TEXT PRIMARY KEY,
+        signal_id TEXT NOT NULL REFERENCES signals(id) ON DELETE CASCADE,
+        action_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        result_text TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -948,5 +965,84 @@ export class AppDatabase {
   deleteMemory(id: string): boolean {
     const res = this.db.prepare('DELETE FROM user_memories WHERE id = ?').run(id);
     return res.changes > 0;
+  }
+
+  // --- Pending Approval Actions ---
+
+  private rowToAction(row: Record<string, unknown>): PendingActionRecord {
+    let payload: PendingActionPayload = {};
+    try {
+      payload = JSON.parse(String(row.payload_json ?? '{}')) as PendingActionPayload;
+    } catch {
+      payload = {};
+    }
+    return {
+      id: String(row.id),
+      signalId: String(row.signal_id),
+      actionType: row.action_type as PendingActionType,
+      title: String(row.title),
+      description: String(row.description),
+      payload,
+      status: row.status as PendingActionStatus,
+      resultText: row.result_text === null ? null : String(row.result_text),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listPendingActions(signalId: string): PendingActionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM pending_actions WHERE signal_id = ? ORDER BY created_at ASC')
+      .all(signalId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToAction(r));
+  }
+
+  getPendingAction(id: string): PendingActionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM pending_actions WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToAction(row) : null;
+  }
+
+  createPendingAction(input: {
+    signalId: string;
+    actionType: PendingActionType;
+    title: string;
+    description: string;
+    payload: PendingActionPayload;
+  }): PendingActionRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pending_actions (
+          id, signal_id, action_type, title, description, payload_json, status, result_text, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`
+      )
+      .run(
+        id,
+        input.signalId,
+        input.actionType,
+        input.title,
+        input.description,
+        JSON.stringify(input.payload),
+        now,
+        now
+      );
+    return this.getPendingAction(id)!;
+  }
+
+  updatePendingAction(
+    id: string,
+    patch: { status: PendingActionStatus; resultText?: string | null }
+  ): PendingActionRecord | null {
+    const existing = this.getPendingAction(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextResult = patch.resultText !== undefined ? patch.resultText : existing.resultText;
+    this.db
+      .prepare('UPDATE pending_actions SET status = ?, result_text = ?, updated_at = ? WHERE id = ?')
+      .run(patch.status, nextResult, now, id);
+    return this.getPendingAction(id);
   }
 }

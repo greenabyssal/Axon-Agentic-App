@@ -3,6 +3,7 @@ import {
   type ChatMessageRecord,
   type DexscreenerSnapshot,
   type FilterSettings,
+  type PendingActionRecord,
   type SignalRecord,
   type SignalVerdict,
   type ToolRunRecord,
@@ -20,6 +21,11 @@ import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm } from '../media/clipOrchestrator.js';
 import { executeRegisteredTool } from '../tools/executor.js';
 import {
+  browseGithubSkills,
+  parseGithubSkillsTarget,
+  runApprovedShellCommand,
+} from '../tools/builtinChatTools.js';
+import {
   adviseOnError,
   buildCapabilityGuidance,
   collectCapabilitySnapshot,
@@ -31,7 +37,11 @@ import {
   resolveAiAssistantName,
 } from './memory.js';
 
-export function parseToolCallFromLlm(text: string): { name: string; args: string[] } | null {
+export function parseToolCallDetails(text: string): {
+  name: string;
+  args: string[];
+  params: Record<string, string>;
+} | null {
   let candidate: string | null = null;
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
   if (fenced) {
@@ -46,16 +56,30 @@ export function parseToolCallFromLlm(text: string): { name: string; args: string
 
   try {
     const parsed = JSON.parse(candidate) as {
-      toolCall?: { name?: unknown; args?: unknown };
+      toolCall?: Record<string, unknown>;
     };
-    const name = parsed?.toolCall?.name;
+    const tc = parsed?.toolCall;
+    if (!tc || typeof tc !== 'object') return null;
+    const name = tc.name;
     if (typeof name !== 'string' || !name.trim()) return null;
-    const rawArgs = parsed.toolCall?.args;
+    const rawArgs = tc.args;
     const args = Array.isArray(rawArgs) ? rawArgs.map((a) => String(a)) : [];
-    return { name: name.trim(), args };
+    const params: Record<string, string> = {};
+    for (const [k, v] of Object.entries(tc)) {
+      if (k !== 'name' && k !== 'args' && v !== undefined && v !== null) {
+        params[k] = String(v);
+      }
+    }
+    return { name: name.trim(), args, params };
   } catch {
     return null;
   }
+}
+
+export function parseToolCallFromLlm(text: string): { name: string; args: string[] } | null {
+  const details = parseToolCallDetails(text);
+  if (!details) return null;
+  return { name: details.name, args: details.args };
 }
 
 export function parseVerdict(text: string): SignalVerdict {
@@ -672,15 +696,25 @@ export class AnalysisOrchestrator {
     }).catch(() => null);
     const capGuidance = cap ? `\n\n${buildCapabilityGuidance(cap)}` : '';
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
-    const toolCallingProtocol =
+    const builtinChatToolsDoc =
+      signal.agentType === 'chat'
+        ? `\n\nBUILT-IN CHAT TOOLS (call via \`\`\`json\\n{"toolCall": ...}\\n\`\`\` only when user asks):
+- browse_github_skills: Inspect SKILL.md files in a GitHub repo/folder URL (read-only). Format: {"toolCall":{"name":"browse_github_skills","url":"https://github.com/owner/repo"}}
+- propose_install_skill: Propose installing a specific SKILL.md HTTPS raw URL with user approval button. Format: {"toolCall":{"name":"propose_install_skill","url":"https://raw.githubusercontent.com/...","slug":"skill-slug","reason":"why it fits"}}
+- propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}`
+        : '';
+
+    const registeredToolsDoc =
       enabledTools.length > 0
-        ? `\n\nEXTERNAL TOOL CALLING PROTOCOL:
-When calling one of the registered external tools is genuinely needed to answer the user, respond ONLY with a fenced \`\`\`json\`\`\` block in this exact schema (no extra text):
+        ? `\n\nREGISTERED EXTERNAL TOOLS PROTOCOL:
+To run one of the registered external tools above, respond ONLY with a fenced \`\`\`json\`\`\` block:
 \`\`\`json
 { "toolCall": { "name": "<registered_tool_name>", "args": ["arg1", "arg2"] } }
 \`\`\`
-After the tool output is returned, summarize the result clearly for the user.`
+After output returns, summarize cleanly for the user.`
         : '';
+
+    const toolCallingProtocol = `${builtinChatToolsDoc}${registeredToolsDoc}`;
 
     const looksLikeCryptoTemplate =
       /VERDICT\s*:\s*BULLISH/i.test(profile.systemPrompt) ||
@@ -736,7 +770,8 @@ Reply conversationally in the user's language: greet casually on simple greeting
       let finalFullText = '';
 
       for (let step = 0; step <= MAX_TOOL_STEPS; step++) {
-        const canCallTool = enabledTools.length > 0 && step < MAX_TOOL_STEPS;
+        const canCallTool =
+          (enabledTools.length > 0 || signal.agentType === 'chat') && step < MAX_TOOL_STEPS;
         let turnBuffer = '';
         let flushed = !canCallTool;
 
@@ -773,74 +808,138 @@ Reply conversationally in the user's language: greet casually on simple greeting
           fetchImpl: this.fetchImpl,
         });
 
-        const toolCall = canCallTool ? parseToolCallFromLlm(fullText) : null;
+        const toolCall = canCallTool ? parseToolCallDetails(fullText) : null;
         if (toolCall && !controller.signal.aborted) {
           const startedAt = Date.now();
-          this.recordToolStep({
-            signalId,
-            stepName: 'chat_tool',
-            status: 'running',
-            inputObj: { tool: toolCall.name, args: toolCall.args },
-          });
-
-          const registered = this.db.getToolByName(toolCall.name);
           let observation = '';
-          if (!registered || !registered.enabled) {
-            const errMsg = adviseOnError(
-              registered
-                ? `Registered tool "${toolCall.name}" is disabled.`
-                : `Tool "${toolCall.name}" is not registered in Axon.`,
-              cap ?? undefined
-            );
-            toolHistory.push({
-              tool: toolCall.name,
-              args: toolCall.args,
-              status: 'error',
-              durationMs: Date.now() - startedAt,
-            });
+
+          if (toolCall.name === 'browse_github_skills') {
+            const url = toolCall.params.url || toolCall.args[0] || '';
             this.recordToolStep({
               signalId,
-              stepName: 'chat_tool',
-              status: 'error',
-              inputObj: { tool: toolCall.name, args: toolCall.args },
-              outputObj: { history: toolHistory },
-              errorMessage: errMsg,
-              durationMs: Date.now() - startedAt,
+              stepName: 'github_skills',
+              status: 'running',
+              inputObj: { url },
             });
-            observation = `Tool "${toolCall.name}" could not run:\n${errMsg}`;
-          } else {
             try {
-              const execRes = await executeRegisteredTool({
-                tool: registered,
-                callArgs: toolCall.args,
-                knownSecrets: this.vault.getAllKnownSecrets(),
+              const found = await browseGithubSkills({
+                url,
+                fetchImpl: this.fetchImpl,
                 signal: controller.signal,
-              });
-              toolHistory.push({
-                tool: toolCall.name,
-                args: toolCall.args,
-                status: 'success',
-                durationMs: execRes.durationMs,
               });
               this.recordToolStep({
                 signalId,
-                stepName: 'chat_tool',
+                stepName: 'github_skills',
                 status: 'success',
-                inputObj: { tool: toolCall.name, args: execRes.args },
+                inputObj: { url },
                 outputObj: {
-                  stdout: execRes.stdout.slice(0, 1500),
-                  stderr: execRes.stderr.slice(0, 500),
-                  history: toolHistory,
+                  repo: found.repoLabel,
+                  count: found.skills.length,
+                  names: found.skills.map((s) => s.name),
                 },
-                durationMs: execRes.durationMs,
+                durationMs: Date.now() - startedAt,
               });
-              observation = `Tool "${toolCall.name}" executed successfully (${execRes.durationMs}ms):\nSTDOUT:\n${execRes.stdout || '(empty)'}${execRes.stderr ? `\nSTDERR:\n${execRes.stderr}` : ''}`;
-            } catch (toolErr) {
-              const rawErr = redactSecrets(
-                toolErr instanceof Error ? toolErr.message : String(toolErr),
-                this.vault.getAllKnownSecrets()
+              observation =
+                found.skills.length === 0
+                  ? `Inspected ${found.repoLabel} — no SKILL.md files found.`
+                  : `Found ${found.skills.length} skill(s) in ${found.repoLabel}:\n` +
+                    found.skills
+                      .map(
+                        (s, idx) =>
+                          `${idx + 1}. **${s.name}** (${s.path})\n   - Description: ${s.description}\n   - Raw URL: ${s.rawUrl}\n   - Excerpt: ${s.preview.replace(/\s+/g, ' ').slice(0, 180)}`
+                      )
+                      .join('\n') +
+                    `\n\nRecommend which skill(s) fit best. If the user wants to install one (or asked you to prepare one), you may call propose_install_skill with its rawUrl or wait for their pick.`;
+            } catch (ghErr) {
+              const errMsg = adviseOnError(
+                ghErr instanceof Error ? ghErr.message : String(ghErr),
+                cap ?? undefined
               );
-              const advisedToolErr = adviseOnError(rawErr, cap ?? undefined);
+              this.recordToolStep({
+                signalId,
+                stepName: 'github_skills',
+                status: 'error',
+                inputObj: { url },
+                errorMessage: errMsg,
+                durationMs: Date.now() - startedAt,
+              });
+              observation = `Failed to inspect GitHub skills at "${url}":\n${errMsg}`;
+            }
+          } else if (toolCall.name === 'propose_install_skill') {
+            const rawUrl = toolCall.params.url || toolCall.args[0] || '';
+            const slug = toolCall.params.slug || toolCall.args[1] || '';
+            const reason = toolCall.params.reason || 'Install skill from GitHub/HTTPS URL';
+            try {
+              const target = parseGithubSkillsTarget(rawUrl);
+              const installUrl = target.kind === 'raw' ? target.rawUrl : rawUrl.trim();
+              const action = this.db.createPendingAction({
+                signalId,
+                actionType: 'install_skill',
+                title: `Install Skill${slug ? `: ${slug}` : ''}`,
+                description: reason,
+                payload: { skillUrl: installUrl, skillSlug: slug || undefined },
+              });
+              this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
+              this.recordToolStep({
+                signalId,
+                stepName: 'github_skills',
+                status: 'success',
+                inputObj: { action: 'propose_install_skill', skillUrl: installUrl },
+                outputObj: { actionId: action.id, status: 'pending_approval' },
+                durationMs: Date.now() - startedAt,
+              });
+              observation = `Created an interactive Approval Card ("${action.title}") for URL ${installUrl}. Tell the user clearly to review and click "Approve & Install" on the card below.`;
+            } catch (propErr) {
+              const errMsg = adviseOnError(
+                propErr instanceof Error ? propErr.message : String(propErr),
+                cap ?? undefined
+              );
+              observation = `Could not create skill install proposal:\n${errMsg}`;
+            }
+          } else if (toolCall.name === 'propose_run_command') {
+            const command = toolCall.params.command || toolCall.args[0] || '';
+            const workingDir = toolCall.params.workingDir || toolCall.args[1] || '';
+            const reason = toolCall.params.reason || 'Run terminal command in local PowerShell';
+            if (!command.trim()) {
+              observation = 'Cannot propose an empty terminal command.';
+            } else {
+              const action = this.db.createPendingAction({
+                signalId,
+                actionType: 'run_command',
+                title: `Run Terminal Command`,
+                description: reason,
+                payload: {
+                  command: command.trim(),
+                  workingDir: workingDir.trim() || undefined,
+                },
+              });
+              this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
+              this.recordToolStep({
+                signalId,
+                stepName: 'terminal_cmd',
+                status: 'success',
+                inputObj: { command: command.trim(), workingDir: workingDir.trim() || undefined },
+                outputObj: { actionId: action.id, status: 'pending_approval' },
+                durationMs: Date.now() - startedAt,
+              });
+              observation = `Created a Terminal Approval Card for command: \`${command.trim()}\`. Tell the user to review the command and click "Approve & Run" on the card below before execution.`;
+            }
+          } else {
+            this.recordToolStep({
+              signalId,
+              stepName: 'chat_tool',
+              status: 'running',
+              inputObj: { tool: toolCall.name, args: toolCall.args },
+            });
+
+            const registered = this.db.getToolByName(toolCall.name);
+            if (!registered || !registered.enabled) {
+              const errMsg = adviseOnError(
+                registered
+                  ? `Registered tool "${toolCall.name}" is disabled.`
+                  : `Tool "${toolCall.name}" is not registered in Axon.`,
+                cap ?? undefined
+              );
               toolHistory.push({
                 tool: toolCall.name,
                 args: toolCall.args,
@@ -853,10 +952,60 @@ Reply conversationally in the user's language: greet casually on simple greeting
                 status: 'error',
                 inputObj: { tool: toolCall.name, args: toolCall.args },
                 outputObj: { history: toolHistory },
-                errorMessage: advisedToolErr,
+                errorMessage: errMsg,
                 durationMs: Date.now() - startedAt,
               });
-              observation = `Tool "${toolCall.name}" failed:\n${advisedToolErr}`;
+              observation = `Tool "${toolCall.name}" could not run:\n${errMsg}`;
+            } else {
+              try {
+                const execRes = await executeRegisteredTool({
+                  tool: registered,
+                  callArgs: toolCall.args,
+                  knownSecrets: this.vault.getAllKnownSecrets(),
+                  signal: controller.signal,
+                });
+                toolHistory.push({
+                  tool: toolCall.name,
+                  args: toolCall.args,
+                  status: 'success',
+                  durationMs: execRes.durationMs,
+                });
+                this.recordToolStep({
+                  signalId,
+                  stepName: 'chat_tool',
+                  status: 'success',
+                  inputObj: { tool: toolCall.name, args: execRes.args },
+                  outputObj: {
+                    stdout: execRes.stdout.slice(0, 1500),
+                    stderr: execRes.stderr.slice(0, 500),
+                    history: toolHistory,
+                  },
+                  durationMs: execRes.durationMs,
+                });
+                observation = `Tool "${toolCall.name}" executed successfully (${execRes.durationMs}ms):\nSTDOUT:\n${execRes.stdout || '(empty)'}${execRes.stderr ? `\nSTDERR:\n${execRes.stderr}` : ''}`;
+              } catch (toolErr) {
+                const rawErr = redactSecrets(
+                  toolErr instanceof Error ? toolErr.message : String(toolErr),
+                  this.vault.getAllKnownSecrets()
+                );
+                const advisedToolErr = adviseOnError(rawErr, cap ?? undefined);
+                toolHistory.push({
+                  tool: toolCall.name,
+                  args: toolCall.args,
+                  status: 'error',
+                  durationMs: Date.now() - startedAt,
+                });
+                this.recordToolStep({
+                  signalId,
+                  stepName: 'chat_tool',
+                  status: 'error',
+                  inputObj: { tool: toolCall.name, args: toolCall.args },
+                  outputObj: { history: toolHistory },
+                  errorMessage: advisedToolErr,
+                  durationMs: Date.now() - startedAt,
+                });
+                observation = `Tool "${toolCall.name}" failed:\n${advisedToolErr}`;
+              }
             }
           }
 
@@ -947,5 +1096,106 @@ Reply conversationally in the user's language: greet casually on simple greeting
         this.activeAborts.delete(signalId);
       }
     }
+  }
+
+  async approveAction(actionId: string): Promise<PendingActionRecord> {
+    const existing = this.db.getPendingAction(actionId);
+    if (!existing) throw new Error('Pending action not found');
+    if (existing.status !== 'pending') return existing;
+
+    let current = this.db.updatePendingAction(actionId, { status: 'approved' })!;
+    this.wsHub.broadcast({ type: 'action:updated', payload: { action: current } });
+
+    const started = Date.now();
+    try {
+      if (existing.actionType === 'install_skill') {
+        const url = existing.payload.skillUrl ?? '';
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'github_skills',
+          status: 'running',
+          inputObj: { url },
+        });
+        const imported = await this.skillsManager.importFromUrl(url, this.fetchImpl);
+        const resultText = `Installed skill "${imported.name}" (${imported.slug})`;
+        current = this.db.updatePendingAction(actionId, {
+          status: 'executed',
+          resultText,
+        })!;
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'github_skills',
+          status: 'success',
+          inputObj: { url },
+          outputObj: { slug: imported.slug, name: imported.name },
+          durationMs: Date.now() - started,
+        });
+      } else {
+        const command = existing.payload.command ?? '';
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'terminal_cmd',
+          status: 'running',
+          inputObj: { command, workingDir: existing.payload.workingDir },
+        });
+        const res = await runApprovedShellCommand({
+          command,
+          workingDir: existing.payload.workingDir,
+          knownSecrets: this.vault.getAllKnownSecrets(),
+        });
+        const resultText =
+          [
+            res.stdout ? `STDOUT:\n${res.stdout}` : '',
+            res.stderr ? `STDERR:\n${res.stderr}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n') || `(Completed with no output in ${res.durationMs}ms)`;
+        current = this.db.updatePendingAction(actionId, {
+          status: 'executed',
+          resultText,
+        })!;
+        this.recordToolStep({
+          signalId: existing.signalId,
+          stepName: 'terminal_cmd',
+          status: 'success',
+          inputObj: { command },
+          outputObj: { preview: resultText.slice(0, 1000) },
+          durationMs: res.durationMs,
+        });
+      }
+      this.wsHub.broadcast({ type: 'action:updated', payload: { action: current } });
+      return current;
+    } catch (err) {
+      const rawErr = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.vault.getAllKnownSecrets()
+      );
+      const advised = adviseOnError(rawErr);
+      current = this.db.updatePendingAction(actionId, {
+        status: 'failed',
+        resultText: advised,
+      })!;
+      this.recordToolStep({
+        signalId: existing.signalId,
+        stepName: existing.actionType === 'install_skill' ? 'github_skills' : 'terminal_cmd',
+        status: 'error',
+        errorMessage: advised,
+        durationMs: Date.now() - started,
+      });
+      this.wsHub.broadcast({ type: 'action:updated', payload: { action: current } });
+      return current;
+    }
+  }
+
+  rejectAction(actionId: string): PendingActionRecord {
+    const existing = this.db.getPendingAction(actionId);
+    if (!existing) throw new Error('Pending action not found');
+    if (existing.status !== 'pending') return existing;
+    const updated = this.db.updatePendingAction(actionId, {
+      status: 'rejected',
+      resultText: 'Rejected by user',
+    })!;
+    this.wsHub.broadcast({ type: 'action:updated', payload: { action: updated } });
+    return updated;
   }
 }

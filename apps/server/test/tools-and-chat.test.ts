@@ -13,6 +13,7 @@ import {
   extractAndStripMemoryTags,
   extractDirectMemoryFromUserMessage,
 } from '../src/pipeline/memory.js';
+import { parseGithubSkillsTarget } from '../src/tools/builtinChatTools.js';
 import { buildApp } from '../src/app.js';
 
 function makeTempDir(): string {
@@ -46,6 +47,17 @@ test('parseToolCallFromLlm extracts valid toolCall payloads and ignores normal t
   assert.equal(tagParsed.cleanText, 'Oke siap!');
   assert.equal(tagParsed.extracted.length, 1);
   assert.equal(tagParsed.extracted[0].content, 'Gunakan bahasa santai');
+
+  const repoTarget = parseGithubSkillsTarget('https://github.com/octo/skills-repo/tree/main/skills');
+  assert.deepEqual(repoTarget, {
+    kind: 'repo',
+    owner: 'octo',
+    repo: 'skills-repo',
+    branch: 'main',
+    subpath: 'skills',
+  });
+  assert.throws(() => parseGithubSkillsTarget('http://github.com/octo/skills-repo'));
+  assert.throws(() => parseGithubSkillsTarget('https://evil.example.com/a/b'));
 });
 
 test('Tools registry routes and General Chat can execute whitelisted external Node scripts', async () => {
@@ -231,6 +243,164 @@ test('Tools registry routes and General Chat can execute whitelisted external No
       url: `/api/memories/${memories[0].id}`,
     });
     assert.equal(delMemRes.statusCode, 200);
+  } finally {
+    await app.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('General Chat supports browse_github_skills, propose_install_skill, and approval-gated terminal commands', async () => {
+  const dir = makeTempDir();
+  const db = new AppDatabase(path.join(dir, 'agentapp.db'));
+  db.migrate();
+  const vault = new SecretVault(dir);
+  const wsHub = new WsHub();
+
+  let step = 0;
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('api.github.com/repos/octo/my-skills/git/trees/')) {
+      return new Response(
+        JSON.stringify({
+          tree: [
+            { path: 'skills/video-hook/SKILL.md', type: 'blob', size: 180 },
+            { path: 'README.md', type: 'blob', size: 120 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('api.github.com/repos/octo/my-skills')) {
+      return new Response(JSON.stringify({ default_branch: 'main' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('raw.githubusercontent.com/octo/my-skills/main/skills/video-hook/SKILL.md')) {
+      return new Response(
+        '---\nname: Video Hook Master\ndescription: Craft ultra-catchy 3s video hooks\n---\n\nAlways open with a curiosity gap.',
+        { status: 200, headers: { 'Content-Type': 'text/plain' } }
+      );
+    }
+
+    step += 1;
+    if (step === 1) {
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"```json\\n{\\"toolCall\\":{\\"name\\":\\"browse_github_skills\\",\\"url\\":\\"https://github.com/octo/my-skills\\"}}\\n```"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    if (step === 2) {
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"```json\\n{\\"toolCall\\":{\\"name\\":\\"propose_install_skill\\",\\"url\\":\\"https://raw.githubusercontent.com/octo/my-skills/main/skills/video-hook/SKILL.md\\",\\"slug\\":\\"video-hook\\",\\"reason\\":\\"Matches Clipper workflow\\"}}\\n```"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    if (step === 3) {
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Skill Video Hook Master siap di-install—klik Approve & Install di kartu."}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    if (step === 4) {
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"```json\\n{\\"toolCall\\":{\\"name\\":\\"propose_run_command\\",\\"command\\":\\"node -e \\\\\\"console.log(\x27TERMINAL_OK\x27)\\\\\\"\\",\\"reason\\":\\"Check Node runtime\\"}}\\n```"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"Klik Approve & Run di kartu terminal untuk menjalankan command."}}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+    );
+  };
+
+  const skillsManager = new SkillsManager({
+    skillsDir: path.join(dir, 'skills'),
+    db,
+    vault,
+    fetchImpl: mockFetch,
+  });
+  skillsManager.seedDefaults();
+
+  const orchestrator = new AnalysisOrchestrator({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    fetchImpl: mockFetch,
+  });
+
+  const app = await buildApp({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    orchestrator,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    const prof = db.createProfile({
+      name: 'OpenAI',
+      providerType: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      systemPrompt: 'Helpful',
+      temperature: 0.2,
+      maxTokens: 1200,
+      isActive: true,
+    });
+    vault.setLlmKey(prof.id, 'sk-secret-gh');
+
+    // 1. Inspect GitHub repo & propose skill install
+    const ghChat = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { message: 'Cek https://github.com/octo/my-skills dan ajukan skill yang cocok' },
+    });
+    assert.equal(ghChat.statusCode, 201);
+    const signalId = ghChat.json().signal.id;
+
+    const detail1 = await app.inject({ method: 'GET', url: `/api/signals/${signalId}` });
+    const actions1 = detail1.json().pendingActions;
+    assert.equal(actions1.length, 1);
+    assert.equal(actions1[0].actionType, 'install_skill');
+    assert.equal(actions1[0].status, 'pending');
+
+    // Skill is NOT installed until user approves
+    assert.equal(skillsManager.listSkills().some((s) => s.slug === 'video-hook-master'), false);
+
+    const approveSkill = await app.inject({
+      method: 'POST',
+      url: `/api/actions/${actions1[0].id}/approve`,
+    });
+    assert.equal(approveSkill.statusCode, 200);
+    assert.equal(approveSkill.json().status, 'executed');
+    assert.ok(skillsManager.listSkills().some((s) => s.slug === 'video-hook-master'));
+
+    // 2. Propose terminal command & approve execution
+    const termChat = await app.inject({
+      method: 'POST',
+      url: `/api/signals/${signalId}/chat`,
+      payload: { message: 'Cek node runtime lewat terminal' },
+    });
+    assert.equal(termChat.statusCode, 200);
+
+    const detail2 = await app.inject({ method: 'GET', url: `/api/signals/${signalId}` });
+    const actions2 = detail2.json().pendingActions;
+    assert.equal(actions2.length, 2);
+    const cmdAction = actions2[1];
+    assert.equal(cmdAction.actionType, 'run_command');
+    assert.equal(cmdAction.status, 'pending');
+
+    const approveCmd = await app.inject({
+      method: 'POST',
+      url: `/api/actions/${cmdAction.id}/approve`,
+    });
+    assert.equal(approveCmd.statusCode, 200);
+    assert.equal(approveCmd.json().status, 'executed');
+    assert.ok(approveCmd.json().resultText.includes('TERMINAL_OK'));
   } finally {
     await app.close();
     db.close();
