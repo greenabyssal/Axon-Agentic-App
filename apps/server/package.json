@@ -11,6 +11,10 @@
     "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@agentapp/shared": "*"
+    "@agentapp/shared": "*",
+    "@fastify/multipart": "^10.1.9",
+    "@fastify/static": "^11.0.0",
+    "@fastify/websocket": "^11.3.7",
+    "fastify": "^5.12.8"
   }
 }

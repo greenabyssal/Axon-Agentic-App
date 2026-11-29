@@ -1,0 +1,45 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AppDatabase } from './storage/db.js';
+import { SecretVault } from './storage/vault.js';
+import { WsHub } from './ws/hub.js';
+import { buildApp } from './app.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..', '..', '..');
+
+const envPath = path.join(repoRoot, '.env');
+if (fs.existsSync(envPath) && typeof process.loadEnvFile === 'function') {
+  process.loadEnvFile(envPath);
+}
+
+const host = process.env.HOST || '127.0.0.1';
+const port = Number(process.env.PORT || 3456);
+const dataDir = path.resolve(repoRoot, process.env.DATA_DIR || './data');
+const webDistDir = path.join(repoRoot, 'apps', 'web', 'dist');
+
+async function main(): Promise<void> {
+  const db = new AppDatabase(path.join(dataDir, 'agentapp.db'));
+  db.migrate();
+  const vault = new SecretVault(dataDir);
+  const wsHub = new WsHub();
+
+  const app = await buildApp({ db, vault, wsHub, webDistDir });
+
+  const shutdown = async () => {
+    await app.close();
+    db.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await app.listen({ host, port });
+  console.log(`AgentApp running at http://${host}:${port}`);
+}
+
+main().catch((err) => {
+  console.error('Failed to start AgentApp:', err);
+  process.exit(1);
+});
