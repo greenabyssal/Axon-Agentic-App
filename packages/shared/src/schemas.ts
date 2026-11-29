@@ -132,7 +132,100 @@ export const DexscreenerSnapshotSchema = z.object({
 });
 export type DexscreenerSnapshot = z.infer<typeof DexscreenerSnapshotSchema>;
 
-export const SignalSourceTypeSchema = z.enum(['telegram', 'manual']);
+export const AgentTypeSchema = z.enum(['crypto', 'video_clip']);
+export type AgentType = z.infer<typeof AgentTypeSchema>;
+
+export const VideoSourceTypeSchema = z.enum(['youtube', 'local_path', 'upload']);
+export type VideoSourceType = z.infer<typeof VideoSourceTypeSchema>;
+
+export const VideoAspectRatioSchema = z.enum(['9:16', 'original']);
+export type VideoAspectRatio = z.infer<typeof VideoAspectRatioSchema>;
+
+export const TranscriptSegmentSchema = z.object({
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  text: z.string(),
+});
+export type TranscriptSegment = z.infer<typeof TranscriptSegmentSchema>;
+
+export const VideoClipCandidateSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  hookReason: z.string(),
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  score: z.number().min(0).max(100),
+  status: z.enum(['suggested', 'rendering', 'ready', 'error']),
+  outputFilename: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+});
+export type VideoClipCandidate = z.infer<typeof VideoClipCandidateSchema>;
+
+export const VideoJobSnapshotSchema = z.object({
+  sourceType: VideoSourceTypeSchema,
+  sourceInput: z.string(),
+  sourceVideoPath: z.string().nullable(),
+  durationSec: z.number().nullable(),
+  width: z.number().nullable(),
+  height: z.number().nullable(),
+  aspectRatio: VideoAspectRatioSchema,
+  burnSubtitles: z.boolean(),
+  targetClipCount: z.number().int().min(1).max(10),
+  minClipSec: z.number().int().min(5).max(300),
+  maxClipSec: z.number().int().min(10).max(600),
+  transcriptSource: z.enum(['youtube_subs', 'whisper_stt', 'manual_transcript', 'none']),
+  transcriptSegments: z.array(TranscriptSegmentSchema),
+  clips: z.array(VideoClipCandidateSchema),
+});
+export type VideoJobSnapshot = z.infer<typeof VideoJobSnapshotSchema>;
+
+export const VideoJobInputSchema = z.object({
+  sourceType: VideoSourceTypeSchema,
+  sourceInput: z.string().trim().min(1),
+  title: z.string().trim().optional(),
+  manualTranscript: z.string().optional(),
+  aspectRatio: VideoAspectRatioSchema.default('9:16'),
+  burnSubtitles: z.boolean().default(true),
+  targetClipCount: z.number().int().min(1).max(10).default(3),
+  minClipSec: z.number().int().min(5).max(300).default(20),
+  maxClipSec: z.number().int().min(10).max(600).default(60),
+});
+export type VideoJobInput = z.infer<typeof VideoJobInputSchema>;
+
+export const MediaSettingsSchema = z.object({
+  sttBaseUrl: z.string().trim().default('https://api.openai.com/v1'),
+  sttModel: z.string().trim().min(1).default('whisper-1'),
+  sttApiKey: z.string().trim().optional(),
+  ffmpegPath: z.string().trim().min(1).default('ffmpeg'),
+  ffprobePath: z.string().trim().min(1).default('ffprobe'),
+  ytDlpPath: z.string().trim().min(1).default('yt-dlp'),
+});
+export type MediaSettings = z.infer<typeof MediaSettingsSchema>;
+
+export const BinaryStatusSchema = z.object({
+  available: z.boolean(),
+  path: z.string(),
+  version: z.string().nullable(),
+});
+export type BinaryStatus = z.infer<typeof BinaryStatusSchema>;
+
+export const MediaSettingsPublicSchema = z.object({
+  sttBaseUrl: z.string(),
+  sttModel: z.string(),
+  ffmpegPath: z.string(),
+  ffprobePath: z.string(),
+  ytDlpPath: z.string(),
+  hasSttApiKey: z.boolean(),
+  sttApiKeyPreview: z.string().nullable(),
+  binaries: z.object({
+    ffmpeg: BinaryStatusSchema,
+    ffprobe: BinaryStatusSchema,
+    ytDlp: BinaryStatusSchema,
+  }),
+});
+export type MediaSettingsPublic = z.infer<typeof MediaSettingsPublicSchema>;
+
+export const SignalSourceTypeSchema = z.enum(['telegram', 'manual', 'video']);
 export type SignalSourceType = z.infer<typeof SignalSourceTypeSchema>;
 
 export const SignalStatusSchema = z.enum([
@@ -154,6 +247,8 @@ export type SignalVerdict = z.infer<typeof SignalVerdictSchema>;
 
 export const SignalRecordSchema = z.object({
   id: z.string(),
+  agentType: AgentTypeSchema.default('crypto'),
+  title: z.string().nullable().default(null),
   sourceType: SignalSourceTypeSchema,
   sourceChannelId: z.string().nullable(),
   sourceChannelName: z.string().nullable(),
@@ -164,6 +259,7 @@ export const SignalRecordSchema = z.object({
   status: SignalStatusSchema,
   verdict: SignalVerdictSchema,
   dexscreener: DexscreenerSnapshotSchema.nullable(),
+  videoJob: VideoJobSnapshotSchema.nullable().default(null),
   filterReason: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -176,6 +272,12 @@ export const ToolStepNameSchema = z.enum([
   'dexscreener_fetch',
   'prefilter_check',
   'llm_analyze',
+  'yt_ingest',
+  'local_probe',
+  'subtitle_extract',
+  'audio_transcribe',
+  'llm_clip_detect',
+  'ffmpeg_render',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 
