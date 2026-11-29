@@ -263,6 +263,20 @@ export const BinaryStatusSchema = z.object({
 });
 export type BinaryStatus = z.infer<typeof BinaryStatusSchema>;
 
+export const WebSearchSettingsInputSchema = z.object({
+  /** Empty string removes the saved key; omitted leaves it unchanged. */
+  braveApiKey: z.string().trim().max(200).optional(),
+  tavilyApiKey: z.string().trim().max(200).optional(),
+});
+export type WebSearchSettingsInput = z.infer<typeof WebSearchSettingsInputSchema>;
+
+export const WebSearchSettingsPublicSchema = z.object({
+  activeProvider: z.enum(['brave', 'tavily', 'duckduckgo']),
+  braveKeyMasked: z.string().nullable(),
+  tavilyKeyMasked: z.string().nullable(),
+});
+export type WebSearchSettingsPublic = z.infer<typeof WebSearchSettingsPublicSchema>;
+
 export const MediaSettingsPublicSchema = z.object({
   sttBaseUrl: z.string(),
   sttModel: z.string(),
@@ -341,6 +355,8 @@ export const ToolStepNameSchema = z.enum([
   'mcp_tool',
   'video_job',
   'skill_use',
+  'web_search',
+  'web_fetch',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 

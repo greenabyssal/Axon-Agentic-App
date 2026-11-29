@@ -24,6 +24,8 @@ import type {
   UserMemoryInput,
   UserMemoryRecord,
   VideoJobInput,
+  WebSearchSettingsInput,
+  WebSearchSettingsPublic,
 } from '@agentapp/shared';
 
 export type McpServerView = McpServerRecord & { status: McpServerStatus };
@@ -204,6 +206,12 @@ export const api = {
     }),
 
   // Media & Video Clipper
+  getWebSearchSettings: () => request<WebSearchSettingsPublic>('/api/web-search/settings'),
+  updateWebSearchSettings: (input: WebSearchSettingsInput) =>
+    request<WebSearchSettingsPublic>('/api/web-search/settings', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
   getMediaSettings: () => request<MediaSettingsPublic>('/api/media/settings'),
   updateMediaSettings: (input: MediaSettings) =>
     request<MediaSettingsPublic>('/api/media/settings', {

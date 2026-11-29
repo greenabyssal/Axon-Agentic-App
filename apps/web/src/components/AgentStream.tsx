@@ -76,6 +76,8 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   mcp_tool: 'Call MCP Tool',
   video_job: 'Start Clipper Job',
   skill_use: 'Load Skill',
+  web_search: 'Search the Web',
+  web_fetch: 'Read Web Page',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {

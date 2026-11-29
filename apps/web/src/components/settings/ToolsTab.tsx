@@ -1,11 +1,101 @@
-import { useState, type FormEvent } from 'react';
-import { Play, Plus, Trash2, Wrench } from 'lucide-react';
-import type { RegisteredToolRecord, ToolRunnerType } from '@agentapp/shared';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Globe, Play, Plus, Trash2, Wrench } from 'lucide-react';
+import type { RegisteredToolRecord, ToolRunnerType, WebSearchSettingsPublic } from '@agentapp/shared';
 import { api } from '../../lib/api';
 
 interface ToolsTabProps {
   tools: RegisteredToolRecord[];
   onChanged: () => Promise<void>;
+}
+
+function WebSearchSection() {
+  const [settings, setSettings] = useState<WebSearchSettingsPublic | null>(null);
+  const [braveKey, setBraveKey] = useState('');
+  const [tavilyKey, setTavilyKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .getWebSearchSettings()
+      .then(setSettings)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load web search settings'));
+  }, []);
+
+  const save = async (input: { braveApiKey?: string; tavilyApiKey?: string }) => {
+    setBusy(true);
+    setError(null);
+    try {
+      setSettings(await api.updateWebSearchSettings(input));
+      setBraveKey('');
+      setTavilyKey('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save web search settings');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const row = (
+    label: string,
+    masked: string | null | undefined,
+    value: string,
+    setValue: (v: string) => void,
+    field: 'braveApiKey' | 'tavilyApiKey'
+  ) => (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="w-24 shrink-0 text-zinc-400">{label}</span>
+      <input
+        type="password"
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        placeholder={masked ? `Saved (${masked}) — paste to replace` : 'Optional API key'}
+        aria-label={`${label} API key`}
+        className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+      />
+      <button
+        type="button"
+        disabled={busy || !value.trim()}
+        onClick={() => void save({ [field]: value })}
+        className="rounded-lg bg-emerald-500 px-2.5 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+      >
+        Save
+      </button>
+      {masked && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void save({ [field]: '' })}
+          className="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40"
+        >
+          Remove
+        </button>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+      <div className="flex items-center gap-2">
+        <Globe className="h-3.5 w-3.5 text-emerald-400" />
+        <h3 className="font-semibold tracking-wide text-zinc-300 uppercase">Web Search</h3>
+        {settings && (
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+            using {settings.activeProvider === 'duckduckgo' ? 'DuckDuckGo (free)' : settings.activeProvider}
+          </span>
+        )}
+      </div>
+      <p className="text-zinc-500">
+        Every chat can search the web and read pages (<code>web_search</code>, <code>fetch_url</code>). It works
+        without a key through DuckDuckGo, but some ISPs block DuckDuckGo and it sometimes refuses automated
+        searches. A Tavily key (free tier) or a Brave Search key is more reliable; it stays in the encrypted vault and
+        is never shown to the model.
+      </p>
+      {row('Brave Search', settings?.braveKeyMasked, braveKey, setBraveKey, 'braveApiKey')}
+      {row('Tavily', settings?.tavilyKeyMasked, tavilyKey, setTavilyKey, 'tavilyApiKey')}
+      {error && <p className="text-rose-400" role="alert">{error}</p>}
+    </div>
+  );
 }
 
 export function ToolsTab({ tools, onChanged }: ToolsTabProps) {
@@ -111,6 +201,8 @@ export function ToolsTab({ tools, onChanged }: ToolsTabProps) {
         Register local scripts or CLIs from any project folder so Axon&apos;s General Chat can call
         them safely via whitelist (<code>execFile</code>, no shell injection).
       </div>
+
+      <WebSearchSection />
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">

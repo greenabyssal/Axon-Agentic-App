@@ -114,6 +114,7 @@ export function buildCapabilityGuidance(cap: CapabilitySnapshot): string {
 - Built-in Axon Workspaces (ALREADY BUILT & WIRED — never claim these pipelines are missing!):
   * Clipper Mode (top bar -> "Clipper"): End-to-end auto-clipper with YouTube yt-dlp download + auto-subtitles, local video upload/path, manual Transcript input, Whisper STT fallback, automatic LLM viral highlight/hook/timestamp detection (plus custom job prompt & chat-driven clip edits), single & batch "Render All" (9:16 crop or original + .srt subtitle burn-in via ffmpeg), and "Mix BGM + SFX" (Gemini Lyria BGM + free local procedural SFX + voice ducking).
   * Crypto Mode (top bar -> "Crypto"): Live Telegram channel monitor + Dexscreener metrics + pre-LLM filters + AI token analysis.
+  * Every mode: web_search + fetch_url for current info (news, new releases, docs).
   * General Chat: start_video_clip_job (clip a YouTube link or local video straight from chat; opens as a linked Clipper session), self-learning memory, /compact & /handoff, GitHub skill search/browse/install, propose_save_skill, approval-gated PowerShell terminal, and registered external tools.
 - Ready: ${ready.join('; ') || 'none'}
 - Missing / Limited: ${missing.join('; ') || 'none'}

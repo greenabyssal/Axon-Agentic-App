@@ -1,5 +1,11 @@
 import type { FastifyInstance } from 'fastify';
-import { RegisteredToolInputSchema, UserMemoryInputSchema } from '@agentapp/shared';
+import {
+  RegisteredToolInputSchema,
+  UserMemoryInputSchema,
+  WebSearchSettingsInputSchema,
+  type WebSearchSettingsPublic,
+} from '@agentapp/shared';
+import { maskSecret } from '../storage/vault.js';
 import type { AppDatabase } from '../storage/db.js';
 import type { SecretVault } from '../storage/vault.js';
 import type { SkillsManager } from '../skills/manager.js';
@@ -19,6 +25,26 @@ export async function registerToolsRoutes(
   }
 ): Promise<void> {
   const { db, vault, skillsManager, mediaRunner, telegramService } = deps;
+
+  const webSearchPublic = (): WebSearchSettingsPublic => {
+    const keys = vault.getWebSearchKeys();
+    return {
+      activeProvider: keys.brave ? 'brave' : keys.tavily ? 'tavily' : 'duckduckgo',
+      braveKeyMasked: maskSecret(keys.brave),
+      tavilyKeyMasked: maskSecret(keys.tavily),
+    };
+  };
+
+  app.get('/api/web-search/settings', async () => webSearchPublic());
+
+  app.put('/api/web-search/settings', async (req, reply) => {
+    const parsed = WebSearchSettingsInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid web search settings' });
+    }
+    vault.setWebSearchKeys({ brave: parsed.data.braveApiKey, tavily: parsed.data.tavilyApiKey });
+    return webSearchPublic();
+  });
 
   app.get('/api/tools', async () => {
     return db.listTools();

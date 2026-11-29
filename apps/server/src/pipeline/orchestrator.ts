@@ -27,6 +27,8 @@ import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrch
 import { buildClipperTools } from '../tools/clipperTools.js';
 import { buildVideoJobBridgeTools } from '../tools/videoJobBridge.js';
 import { buildSkillTools, parseSlashSkill, renderSkillForModel } from '../tools/skillTools.js';
+import { buildWebTools, WebProvenance } from '../tools/webTools.js';
+import type { WebClient } from '../web/safeHttp.js';
 import { buildChatStateBlock, buildClipperStateBlock } from './groundTruth.js';
 import { runApprovedShellCommand } from '../tools/builtinChatTools.js';
 import {
@@ -55,6 +57,7 @@ import {
 } from './memory.js';
 import {
   GROUNDING_RULES,
+  buildDateContext,
   RESPONSE_STYLE_RULES,
   VERSATILE_ASSISTANT_ROLE,
 } from './responseStyle.js';
@@ -282,6 +285,8 @@ export class AnalysisOrchestrator {
   private readonly fetchImpl?: typeof fetch;
   private readonly mcpManager?: McpManager;
   private readonly videoOrchestrator?: VideoClipOrchestrator;
+  private readonly webClient?: WebClient;
+  private readonly webProvenance = new WebProvenance();
   private readonly activeAborts = new Map<string, AbortController>();
 
   constructor(deps: {
@@ -293,6 +298,8 @@ export class AnalysisOrchestrator {
     fetchImpl?: typeof fetch;
     mcpManager?: McpManager;
     videoOrchestrator?: VideoClipOrchestrator;
+    /** Overrides the guarded HTTP client used by web_search / fetch_url (tests). */
+    webClient?: WebClient;
   }) {
     this.db = deps.db;
     this.vault = deps.vault;
@@ -302,6 +309,7 @@ export class AnalysisOrchestrator {
     this.fetchImpl = deps.fetchImpl;
     this.mcpManager = deps.mcpManager;
     this.videoOrchestrator = deps.videoOrchestrator;
+    this.webClient = deps.webClient;
   }
 
   private recordToolStep(input: {
@@ -546,7 +554,7 @@ export class AnalysisOrchestrator {
     const apiKey = this.vault.getLlmKey(profile.id) ?? '';
     const memPrompt = formatMemoriesForPrompt(this.db.listMemories(15));
     const systemPrompt = this.skillsManager.buildSystemPrompt(
-      `${profile.systemPrompt}\n\n${RESPONSE_STYLE_RULES}${memPrompt}`,
+      `${profile.systemPrompt}\n\n${RESPONSE_STYLE_RULES}\n\n${buildDateContext(new Date()).replace(/ When the user mentions[\s\S]*$/, '')}${memPrompt}`,
       {
         excludeSlugs: new Set(['youtube-viral-clipper', 'bgm-sfx-generator']),
       }
@@ -853,6 +861,7 @@ export class AnalysisOrchestrator {
       ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
         ? buildClipperTools(this.videoOrchestrator)
         : []),
+      ...buildWebTools({ provenance: this.webProvenance, client: this.webClient }),
       ...enabledTools.map(registeredToolHandler),
       ...(this.mcpManager
         ? buildMcpToolHandlers({ db: this.db, manager: this.mcpManager, mode: signal.agentType })
@@ -919,7 +928,7 @@ export class AnalysisOrchestrator {
         ? `\n\nADAPTIVE SELF-LEARNING RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. When the user gives you a correction, praises a specific style/result, teaches a recurring rule, or confirms a winning workflow, append [[MEMORY:lesson|<concise actionable takeaway>]], [[MEMORY:workflow|<reusable workflow rule>]], [[MEMORY:preference|<preference>]], or [[MEMORY:persona|AI assistant name is <Name>]] at the very end. If a reusable multi-step playbook emerges and the user wants to keep it permanently, call propose_save_skill to create/update a SKILL.md.`
         : '';
 
-    const languageLockRule = `\n\nLANGUAGE RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}\n\n${GROUNDING_RULES}`;
+    const languageLockRule = `\n\nLANGUAGE RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prefer answering from what you already know over extra terminal verification.\n\n${RESPONSE_STYLE_RULES}\n\n${GROUNDING_RULES}\n\n${buildDateContext(new Date())}`;
 
     const chatPersonaPrompt = looksLikeCryptoTemplate
       ? `${VERSATILE_ASSISTANT_ROLE(aiName)}
