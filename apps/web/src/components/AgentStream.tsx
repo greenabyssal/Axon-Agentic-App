@@ -66,6 +66,7 @@ const STEP_LABELS: Record<ToolRunRecord['stepName'], string> = {
   chat_tool: 'Execute Registered Tool',
   github_skills: 'Inspect / Install GitHub Skills',
   terminal_cmd: 'Run Approved Terminal Command',
+  mcp_tool: 'Call MCP Tool',
 };
 
 function summarizeJson(raw: string | null): Array<[string, string]> {
@@ -203,8 +204,11 @@ function ActionApprovalCard({
   const isRunCmd = act.actionType === 'run_command';
   const isSaveSkill = act.actionType === 'save_skill';
   const isSaveMemory = act.actionType === 'save_memory';
+  const isMcp = act.actionType === 'mcp_tool_call';
   const isBusy = busyActionId === act.id || act.status === 'approved';
-  const summaryTarget = isRunCmd
+  const summaryTarget = isMcp
+    ? `${act.payload.mcpServerName ?? ''}/${act.payload.mcpTool ?? ''}`
+    : isRunCmd
     ? act.payload.command
     : isSaveSkill
       ? act.payload.skillSlug
@@ -231,7 +235,7 @@ function ActionApprovalCard({
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
           )}
-          {isRunCmd ? (
+          {isRunCmd || isMcp ? (
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           ) : (
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -278,12 +282,22 @@ function ActionApprovalCard({
               {`> ${act.payload.command}`}
             </pre>
           )}
+          {isMcp && (
+            <div className="mb-2.5 space-y-1.5">
+              <div className="font-mono text-[11px] text-emerald-300">
+                {act.payload.mcpServerName} → {act.payload.mcpTool}
+              </div>
+              <pre className="max-h-48 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-300">
+                {JSON.stringify(act.payload.mcpArguments ?? {}, null, 2)}
+              </pre>
+            </div>
+          )}
           {isSaveMemory && act.payload.memoryContent && (
             <div className="mb-2.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[11px] whitespace-pre-wrap text-zinc-200">
               {act.payload.memoryContent}
             </div>
           )}
-          {!isRunCmd && !isSaveSkill && !isSaveMemory && act.payload.skillUrl && (
+          {!isRunCmd && !isSaveSkill && !isSaveMemory && !isMcp && act.payload.skillUrl && (
             <div className="mb-2.5 truncate rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-300">
               {act.payload.skillUrl}
             </div>
@@ -313,7 +327,7 @@ function ActionApprovalCard({
               >
                 {isBusy ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : isRunCmd ? (
+                ) : isRunCmd || isMcp ? (
                   <Play className="h-3.5 w-3.5 fill-current" />
                 ) : isSaveSkill || isSaveMemory ? (
                   <Sparkles className="h-3.5 w-3.5" />
@@ -321,12 +335,12 @@ function ActionApprovalCard({
                   <Download className="h-3.5 w-3.5" />
                 )}
                 {isBusy
-                  ? isRunCmd
+                  ? isRunCmd || isMcp
                     ? 'Running…'
                     : isSaveSkill || isSaveMemory
                       ? 'Saving…'
                       : 'Installing…'
-                  : isRunCmd
+                  : isRunCmd || isMcp
                     ? 'Approve & Run'
                     : isSaveSkill
                       ? 'Approve & Save Skill'

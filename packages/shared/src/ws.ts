@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   ChatMessageRecordSchema,
+  McpServerStatusSchema,
   PendingActionRecordSchema,
   SignalRecordSchema,
   SignalVerdictSchema,
@@ -57,6 +58,10 @@ export const WsEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('action:updated'),
     payload: z.object({ action: PendingActionRecordSchema }),
+  }),
+  z.object({
+    type: z.literal('mcp:status'),
+    payload: z.object({ status: McpServerStatusSchema }),
   }),
 ]);
 

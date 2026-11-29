@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Bot, Film, Filter, Send, Sparkles, Wrench, X } from 'lucide-react';
+import { Bot, Film, Filter, Plug, Send, Sparkles, Wrench, X } from 'lucide-react';
 import type {
   FilterSettings,
   LlmProfilePublic,
@@ -14,8 +14,9 @@ import { TelegramTab } from './settings/TelegramTab';
 import { FiltersTab } from './settings/FiltersTab';
 import { MediaTab } from './settings/MediaTab';
 import { ToolsTab } from './settings/ToolsTab';
+import { McpTab } from './settings/McpTab';
 
-export type SettingsTab = 'llm' | 'skills' | 'tools' | 'media' | 'telegram' | 'filters';
+export type SettingsTab = 'llm' | 'skills' | 'tools' | 'mcp' | 'media' | 'telegram' | 'filters';
 
 interface SettingsModalProps {
   open: boolean;
@@ -109,6 +110,7 @@ export function SettingsModal({
             ['llm', 'LLM Providers', Bot],
             ['skills', 'Skills (SKILL.md)', Sparkles],
             ['tools', 'External Tools', Wrench],
+            ['mcp', 'MCP Servers', Plug],
             ['media', 'Media & Audio', Film],
             ['telegram', 'Telegram Monitor', Send],
             ['filters', 'Crypto Filters', Filter],
@@ -134,6 +136,7 @@ export function SettingsModal({
         {tab === 'llm' && <LlmTab profiles={profiles} onChanged={onReloadAll} />}
         {tab === 'skills' && <SkillsTab skills={skills} onChanged={onReloadAll} />}
         {tab === 'tools' && <ToolsTab tools={tools} onChanged={onReloadAll} />}
+        {tab === 'mcp' && <McpTab />}
         {tab === 'media' && <MediaTab mediaSettings={mediaSettings} onChanged={onReloadAll} />}
         {tab === 'telegram' && <TelegramTab status={telegramStatus} onChanged={onReloadAll} />}
         {tab === 'filters' && <FiltersTab filters={filters} onChanged={onReloadAll} />}

@@ -4,6 +4,11 @@ import type {
   FilterSettings,
   LlmProfileInput,
   LlmProfilePublic,
+  McpServerInput,
+  McpServerRecord,
+  McpServerStatus,
+  McpToolInfo,
+  McpToolSettingsInput,
   MediaSettings,
   MediaSettingsPublic,
   MixClipAudioInput,
@@ -20,6 +25,8 @@ import type {
   UserMemoryRecord,
   VideoJobInput,
 } from '@agentapp/shared';
+
+export type McpServerView = McpServerRecord & { status: McpServerStatus };
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 let sessionTokenPromise: Promise<string> | null = null;
@@ -235,6 +242,27 @@ export const api = {
     `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,
 
   // Registered External Tools & Capabilities
+  // MCP servers
+  listMcpServers: () => request<McpServerView[]>('/api/mcp/servers'),
+  createMcpServer: (input: McpServerInput) =>
+    request<McpServerView>('/api/mcp/servers', { method: 'POST', body: JSON.stringify(input) }),
+  updateMcpServer: (id: string, patch: Partial<McpServerInput>) =>
+    request<McpServerView>(`/api/mcp/servers/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  deleteMcpServer: (id: string) =>
+    request<{ ok: boolean }>(`/api/mcp/servers/${id}`, { method: 'DELETE' }),
+  connectMcpServer: (id: string) =>
+    request<McpServerView & { tools: McpToolInfo[] }>(`/api/mcp/servers/${id}/connect`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  disconnectMcpServer: (id: string) =>
+    request<McpServerView>(`/api/mcp/servers/${id}/disconnect`, { method: 'POST', body: '{}' }),
+  setMcpToolSettings: (id: string, input: McpToolSettingsInput) =>
+    request<McpServerView>(`/api/mcp/servers/${id}/tools`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+
   listTools: () => request<RegisteredToolRecord[]>('/api/tools'),
   createTool: (input: RegisteredToolInput) =>
     request<RegisteredToolRecord>('/api/tools', {

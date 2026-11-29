@@ -336,6 +336,7 @@ export const ToolStepNameSchema = z.enum([
   'chat_tool',
   'github_skills',
   'terminal_cmd',
+  'mcp_tool',
 ]);
 export type ToolStepName = z.infer<typeof ToolStepNameSchema>;
 
@@ -448,6 +449,62 @@ export const RegisteredToolRecordSchema = RegisteredToolInputSchema.extend({
 });
 export type RegisteredToolRecord = z.infer<typeof RegisteredToolRecordSchema>;
 
+// --- MCP servers ---------------------------------------------------------------
+
+export const McpServerInputSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(32)
+    .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, 'Use lowercase letters, numbers, underscores, or hyphens'),
+  command: z.string().trim().min(1).max(500),
+  args: z.array(z.string().max(1000)).max(48).default([]),
+  cwd: z.string().trim().max(500).default(''),
+  /** Write-only: stored encrypted in the vault, never returned by the API. */
+  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(4000)).optional(),
+  enabled: z.boolean().default(true),
+  modes: z.array(AgentTypeSchema).min(1).default(['chat']),
+});
+export type McpServerInput = z.infer<typeof McpServerInputSchema>;
+
+export const McpToolInfoSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  inputSchema: z.record(z.string(), z.unknown()),
+  /** Hint published by the server itself; shown as a label, never trusted for auto-run. */
+  readOnlyHint: z.boolean().optional(),
+});
+export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
+
+export const McpServerRecordSchema = McpServerInputSchema.omit({ env: true }).extend({
+  id: z.string(),
+  envKeys: z.array(z.string()),
+  autoRunTools: z.array(z.string()),
+  pinnedTools: z.array(z.string()),
+  /** Tool list from the last successful connect (lets pinned tools work without spawning). */
+  toolsCache: z.array(McpToolInfoSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type McpServerRecord = z.infer<typeof McpServerRecordSchema>;
+
+export const McpConnectionStateSchema = z.enum(['stopped', 'starting', 'running', 'error']);
+export type McpConnectionState = z.infer<typeof McpConnectionStateSchema>;
+
+export const McpServerStatusSchema = z.object({
+  serverId: z.string(),
+  state: McpConnectionStateSchema,
+  error: z.string().nullable(),
+});
+export type McpServerStatus = z.infer<typeof McpServerStatusSchema>;
+
+export const McpToolSettingsInputSchema = z.object({
+  autoRunTools: z.array(z.string().max(128)).max(200),
+  pinnedTools: z.array(z.string().max(128)).max(8),
+});
+export type McpToolSettingsInput = z.infer<typeof McpToolSettingsInputSchema>;
+
 export const CapabilitySummarySchema = z.object({
   activeProfile: z
     .object({
@@ -499,6 +556,7 @@ export const PendingActionTypeSchema = z.enum([
   'install_skill',
   'save_skill',
   'save_memory',
+  'mcp_tool_call',
 ]);
 export type PendingActionType = z.infer<typeof PendingActionTypeSchema>;
 
@@ -521,6 +579,10 @@ export const PendingActionPayloadSchema = z.object({
   skillMarkdown: z.string().optional(),
   memoryCategory: MemoryCategorySchema.optional(),
   memoryContent: z.string().optional(),
+  mcpServerId: z.string().optional(),
+  mcpServerName: z.string().optional(),
+  mcpTool: z.string().optional(),
+  mcpArguments: z.record(z.string(), z.unknown()).optional(),
 });
 export type PendingActionPayload = z.infer<typeof PendingActionPayloadSchema>;
 
