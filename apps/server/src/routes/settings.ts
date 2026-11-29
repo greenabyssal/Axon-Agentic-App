@@ -6,6 +6,7 @@ import {
 } from '@agentapp/shared';
 import type { AppDatabase, LlmProfileRow } from '../storage/db.js';
 import { maskSecret, type SecretVault } from '../storage/vault.js';
+import { testLlmConnection } from '../llm/client.js';
 
 export function toPublicProfile(row: LlmProfileRow, vault: SecretVault): LlmProfilePublic {
   const key = vault.getLlmKey(row.id);
@@ -28,9 +29,9 @@ export function toPublicProfile(row: LlmProfileRow, vault: SecretVault): LlmProf
 
 export async function registerSettingsRoutes(
   app: FastifyInstance,
-  deps: { db: AppDatabase; vault: SecretVault }
+  deps: { db: AppDatabase; vault: SecretVault; fetchImpl?: typeof fetch }
 ): Promise<void> {
-  const { db, vault } = deps;
+  const { db, vault, fetchImpl } = deps;
 
   app.get('/api/llm-profiles', async () => {
     return db.listProfiles().map((p) => toPublicProfile(p, vault));
@@ -75,6 +76,15 @@ export async function registerSettingsRoutes(
       return reply.code(404).send({ error: 'Profile not found' });
     }
     return toPublicProfile(activated, vault);
+  });
+
+  app.post<{ Params: { id: string } }>('/api/llm-profiles/:id/test', async (req, reply) => {
+    const profile = db.getProfile(req.params.id);
+    if (!profile) {
+      return reply.code(404).send({ error: 'Profile not found' });
+    }
+    const apiKey = vault.getLlmKey(profile.id) ?? '';
+    return testLlmConnection({ profile, apiKey, fetchImpl });
   });
 
   app.delete<{ Params: { id: string } }>('/api/llm-profiles/:id', async (req, reply) => {

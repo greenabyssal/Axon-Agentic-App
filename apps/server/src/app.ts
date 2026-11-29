@@ -14,6 +14,7 @@ export interface AppDependencies {
   vault: SecretVault;
   wsHub: WsHub;
   webDistDir?: string;
+  fetchImpl?: typeof fetch;
 }
 
 export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> {
@@ -28,7 +29,11 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     deps.wsHub.register(socket);
   });
 
-  await registerSettingsRoutes(app, { db: deps.db, vault: deps.vault });
+  await registerSettingsRoutes(app, {
+    db: deps.db,
+    vault: deps.vault,
+    fetchImpl: deps.fetchImpl,
+  });
 
   if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {
     await app.register(fastifyStatic, {

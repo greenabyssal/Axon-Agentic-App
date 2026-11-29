@@ -1,0 +1,149 @@
+import type { LlmProviderType } from '@agentapp/shared';
+import {
+  normalizeAnthropicBaseUrl,
+  normalizeGeminiBaseUrl,
+  normalizeOpenAiBaseUrl,
+} from './normalize.js';
+
+export interface LlmChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AdapterRequestSpec {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  parseSseData: (jsonText: string) => string;
+}
+
+export function buildAdapterRequest(params: {
+  providerType: LlmProviderType;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  systemPrompt: string;
+  messages: LlmChatMessage[];
+  temperature: number;
+  maxTokens: number;
+}): AdapterRequestSpec {
+  const { providerType, baseUrl, model, apiKey, systemPrompt, messages, temperature, maxTokens } =
+    params;
+
+  if (providerType === 'anthropic') {
+    return {
+      url: normalizeAnthropicBaseUrl(baseUrl),
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        system: systemPrompt,
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+        stream: true,
+      }),
+      parseSseData: (jsonText) => {
+        const parsed = JSON.parse(jsonText) as {
+          type?: string;
+          delta?: { type?: string; text?: string };
+        };
+        if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
+          return parsed.delta.text;
+        }
+        return '';
+      },
+    };
+  }
+
+  if (providerType === 'google-gemini') {
+    return {
+      url: normalizeGeminiBaseUrl(baseUrl, model),
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: messages.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        })),
+        generationConfig: {
+          temperature,
+          maxOutputTokens: maxTokens,
+        },
+      }),
+      parseSseData: (jsonText) => {
+        const parsed = JSON.parse(jsonText) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const parts = parsed.candidates?.[0]?.content?.parts ?? [];
+        return parts.map((p) => p.text ?? '').join('');
+      },
+    };
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return {
+    url: normalizeOpenAiBaseUrl(baseUrl),
+    headers,
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+      temperature,
+      max_tokens: maxTokens,
+      stream: true,
+    }),
+    parseSseData: (jsonText) => {
+      const parsed = JSON.parse(jsonText) as {
+        choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+      };
+      return (
+        parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? ''
+      );
+    },
+  };
+}
+
+export async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onDataPayload: (payload: string) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const flushLine = (rawLine: string) => {
+    const line = rawLine.replace(/\r$/, '');
+    if (!line.startsWith('data:')) return;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') return;
+    onDataPayload(data);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nlIdx = buffer.indexOf('\n');
+    while (nlIdx !== -1) {
+      const line = buffer.slice(0, nlIdx);
+      buffer = buffer.slice(nlIdx + 1);
+      flushLine(line);
+      nlIdx = buffer.indexOf('\n');
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    flushLine(buffer);
+  }
+}
