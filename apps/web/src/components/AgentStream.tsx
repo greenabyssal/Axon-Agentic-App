@@ -12,6 +12,7 @@ import {
   Download,
   Loader2,
   Minimize2,
+  Pencil,
   Play,
   RotateCcw,
   Send,
@@ -44,6 +45,7 @@ interface AgentStreamProps {
   onRejectAction: (actionId: string) => Promise<void>;
   onDismissAction: (actionId: string) => Promise<void>;
   onDeleteSession: (signalId: string) => Promise<void>;
+  onRenameSession: (signalId: string, title: string) => Promise<void>;
   onCompactSession: (signalId: string) => Promise<void>;
   onHandoffSession: (signalId: string) => Promise<void>;
 }
@@ -374,6 +376,7 @@ export function AgentStream({
   onRejectAction,
   onDismissAction,
   onDeleteSession,
+  onRenameSession,
   onCompactSession,
   onHandoffSession,
 }: AgentStreamProps) {
@@ -381,9 +384,15 @@ export function AgentStream({
   const [sending, setSending] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [sessionOp, setSessionOp] = useState<'compact' | 'handoff' | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
   const [chatError, setChatError] = useState<string | null>(null);
   const [showRaw, setShowRaw] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setEditingTitle(false);
+  }, [signal?.id]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -498,17 +507,86 @@ export function AgentStream({
     <main className="flex h-full min-w-0 flex-col bg-zinc-950/35 backdrop-blur-[1px]">
       <div className="border-b border-zinc-800/80 bg-zinc-950/75 px-4 py-3 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h1 className="text-sm font-semibold text-zinc-100">
-              {isChat
-                ? signal.title ?? 'General Chat'
-                : isVideo
-                  ? signal.title ?? 'Video Clip Job'
-                  : signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
-              {!isVideo && !isChat && signal.dexscreener && (
-                <span className="text-emerald-400">${signal.dexscreener.baseToken.symbol}</span>
-              )}
-            </h1>
+          <div className="min-w-0">
+            {editingTitle ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const next = titleDraft.trim();
+                  setEditingTitle(false);
+                  if (next && next !== (signal.title ?? '')) {
+                    await onRenameSession(signal.id, next);
+                  }
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={120}
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setEditingTitle(false);
+                  }}
+                  onBlur={async () => {
+                    const next = titleDraft.trim();
+                    setEditingTitle(false);
+                    if (next && next !== (signal.title ?? '')) {
+                      await onRenameSession(signal.id, next);
+                    }
+                  }}
+                  aria-label="Session title"
+                  className="w-60 rounded border border-emerald-500/60 bg-zinc-900 px-2 py-0.5 text-sm font-semibold text-zinc-100 focus:outline-none"
+                />
+              </form>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <h1
+                  onDoubleClick={() => {
+                    setTitleDraft(
+                      signal.title ??
+                        (isChat
+                          ? 'General Chat'
+                          : isVideo
+                            ? 'Video Clip Job'
+                            : signal.dexscreener?.baseToken.name ?? 'Token Signal')
+                    );
+                    setEditingTitle(true);
+                  }}
+                  title="Double-click or click pencil to rename session"
+                  className="truncate text-sm font-semibold text-zinc-100"
+                >
+                  {isChat
+                    ? signal.title ?? 'General Chat'
+                    : isVideo
+                      ? signal.title ?? 'Video Clip Job'
+                      : signal.title ?? signal.dexscreener?.baseToken.name ?? 'Token Signal'}{' '}
+                  {!isVideo && !isChat && signal.dexscreener && (
+                    <span className="text-emerald-400">${signal.dexscreener.baseToken.symbol}</span>
+                  )}
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTitleDraft(
+                      signal.title ??
+                        (isChat
+                          ? 'General Chat'
+                          : isVideo
+                            ? 'Video Clip Job'
+                            : signal.dexscreener?.baseToken.name ?? 'Token Signal')
+                    );
+                    setEditingTitle(true);
+                  }}
+                  aria-label="Rename session"
+                  title="Rename session"
+                  className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-emerald-300"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+              </div>
+            )}
             <p className="text-xs text-zinc-400">
               {isChat
                 ? 'General Chat · Active Skills & Registered Tools'

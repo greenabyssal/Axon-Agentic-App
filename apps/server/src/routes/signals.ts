@@ -135,6 +135,18 @@ export async function registerSignalsRoutes(
     }
   });
 
+  app.patch<{ Params: { id: string } }>('/api/signals/:id', async (req, reply) => {
+    const parsed = z
+      .object({ title: z.string().trim().min(1, 'Title cannot be empty').max(120) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid title' });
+    }
+    const updated = db.updateSignal(req.params.id, { title: parsed.data.title });
+    if (!updated) return reply.code(404).send({ error: 'Session not found' });
+    return updated;
+  });
+
   app.delete<{ Params: { id: string } }>('/api/signals/:id', async (req, reply) => {
     orchestrator.abortSignal(req.params.id);
     videoOrchestrator?.abortJob(req.params.id);

@@ -387,6 +387,16 @@ export function App() {
     }
   };
 
+  const handleRenameSignal = async (signalId: string, title: string) => {
+    setActionError(null);
+    try {
+      const updated = await api.renameSignal(signalId, title);
+      setSignals((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to rename session');
+    }
+  };
+
   const handleStartGeneralChat = async (message: string) => {
     setActionError(null);
     const res = await api.startGeneralChat(message);
@@ -505,6 +515,7 @@ export function App() {
               }}
               onNewChat={handleNewChat}
               onDelete={handleDeleteSignal}
+              onRename={handleRenameSignal}
             />
           </div>
 
@@ -523,6 +534,7 @@ export function App() {
               onRejectAction={handleRejectAction}
               onDismissAction={handleDismissAction}
               onDeleteSession={handleDeleteSignal}
+              onRenameSession={handleRenameSignal}
               onCompactSession={handleCompactSession}
               onHandoffSession={handleHandoffSession}
             />

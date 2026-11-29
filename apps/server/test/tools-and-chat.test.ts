@@ -662,6 +662,15 @@ test('self-learning memory extracts lessons, deduplicates near-duplicates, ranks
     assert.equal(spawnedDetail.statusCode, 200);
     assert.equal(spawnedDetail.json().chatMessages.length, 1);
     assert.ok(spawnedDetail.json().chatMessages[0].content.includes('Session Handoff'));
+
+    // Rename session
+    const renameRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/signals/${spawnedId}`,
+      payload: { title: 'Podcast Clipper Sprint' },
+    });
+    assert.equal(renameRes.statusCode, 200);
+    assert.equal(renameRes.json().title, 'Podcast Clipper Sprint');
   } finally {
     await app.close();
     db.close();

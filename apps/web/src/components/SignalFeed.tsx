@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Coins, Film, Layers, MessageSquare, Plus, Search, Trash2 } from 'lucide-react';
+import { Coins, Film, Layers, MessageSquare, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import type { SignalRecord, SignalVerdict } from '@agentapp/shared';
 import { formatDurationSec, formatRelativeTime, formatUsd, shortAddress } from '../lib/format';
 
@@ -9,6 +9,7 @@ interface SignalFeedProps {
   onSelect: (id: string) => void;
   onNewChat: () => void;
   onDelete: (id: string) => Promise<void>;
+  onRename: (id: string, title: string) => Promise<void>;
 }
 
 type FilterChip = 'all' | 'chat' | 'crypto' | 'video_clip' | 'pending' | 'filtered_out';
@@ -20,9 +21,18 @@ const VERDICT_BADGE: Record<SignalVerdict, string> = {
   UNKNOWN: 'bg-zinc-800 text-zinc-400 border-zinc-700',
 };
 
-export function SignalFeed({ signals, selectedId, onSelect, onNewChat, onDelete }: SignalFeedProps) {
+export function SignalFeed({
+  signals,
+  selectedId,
+  onSelect,
+  onNewChat,
+  onDelete,
+  onRename,
+}: SignalFeedProps) {
   const [query, setQuery] = useState('');
   const [chip, setChip] = useState<FilterChip>('all');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState('');
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -140,13 +150,48 @@ export function SignalFeed({ signals, selectedId, onSelect, onNewChat, onDelete 
                         ) : (
                           <Coins className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                         )}
-                        <span className="truncate text-sm font-semibold text-zinc-100">
-                          {isChat
-                            ? sig.title || 'General Chat'
-                            : isVideo
-                              ? sig.title || 'Video Clip Job'
-                              : `$${symbol}`}
-                        </span>
+                        {editingId === sig.id ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            maxLength={120}
+                            value={draftTitle}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setDraftTitle(e.target.value)}
+                            onKeyDown={async (e) => {
+                              e.stopPropagation();
+                              if (e.key === 'Escape') {
+                                setEditingId(null);
+                              } else if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const next = draftTitle.trim();
+                                setEditingId(null);
+                                if (next && next !== (sig.title ?? '')) {
+                                  await onRename(sig.id, next);
+                                }
+                              }
+                            }}
+                            onBlur={async () => {
+                              const next = draftTitle.trim();
+                              setEditingId(null);
+                              if (next && next !== (sig.title ?? '')) {
+                                await onRename(sig.id, next);
+                              }
+                            }}
+                            aria-label="Rename session title"
+                            className="w-full min-w-0 rounded border border-emerald-500/60 bg-zinc-950 px-1.5 py-0.5 text-xs font-semibold text-zinc-100 focus:outline-none"
+                          />
+                        ) : (
+                          <span className="truncate text-sm font-semibold text-zinc-100">
+                            {sig.title
+                              ? sig.title
+                              : isChat
+                                ? 'General Chat'
+                                : isVideo
+                                  ? 'Video Clip Job'
+                                  : `$${symbol}`}
+                          </span>
+                        )}
                         {!isChat && (
                           <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 uppercase">
                             {isVideo ? sig.videoJob?.aspectRatio ?? '9:16' : chain}
@@ -211,22 +256,42 @@ export function SignalFeed({ signals, selectedId, onSelect, onNewChat, onDelete 
                       </div>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void onDelete(sig.id);
-                    }}
-                    aria-label="Delete session"
-                    title="Close / delete session"
-                    className={`absolute right-1.5 bottom-2 rounded p-1 text-zinc-500 transition hover:bg-rose-950/70 hover:text-rose-300 ${
+                  <div
+                    className={`absolute right-1.5 bottom-2 flex items-center gap-0.5 transition ${
                       active
                         ? 'opacity-80 hover:opacity-100'
-                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                        : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                     }`}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDraftTitle(
+                          sig.title ??
+                            (isChat ? 'General Chat' : isVideo ? 'Video Clip Job' : `$${symbol}`)
+                        );
+                        setEditingId(sig.id);
+                      }}
+                      aria-label="Rename session"
+                      title="Rename session"
+                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-emerald-300"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDelete(sig.id);
+                      }}
+                      aria-label="Delete session"
+                      title="Close / delete session"
+                      className="rounded p-1 text-zinc-500 hover:bg-rose-950/70 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </li>
               );
             })}

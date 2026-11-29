@@ -243,6 +243,11 @@ export const api = {
     request<{ ok: boolean }>(`/api/actions/${id}`, { method: 'DELETE' }),
   deleteSignal: (id: string) =>
     request<{ ok: boolean }>(`/api/signals/${id}`, { method: 'DELETE' }),
+  renameSignal: (id: string, title: string) =>
+    request<SignalRecord>(`/api/signals/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
   compactSession: (id: string) =>
     request<{ ok: boolean; message: ChatMessageRecord; removedCount: number }>(
       `/api/signals/${id}/compact`,

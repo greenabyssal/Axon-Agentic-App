@@ -764,7 +764,9 @@ export class AnalysisOrchestrator {
 - propose_install_skill: Propose installing a specific SKILL.md HTTPS raw URL with user approval button. Format: {"toolCall":{"name":"propose_install_skill","url":"https://raw.githubusercontent.com/...","slug":"skill-slug","reason":"why it fits"}}
 - propose_save_skill: Promote a proven workflow, recipe, or lesson into a permanent local SKILL.md with user approval button. Format: {"toolCall":{"name":"propose_save_skill","slug":"my-skill-slug","skillName":"Readable Skill Name","description":"When to trigger this skill","body":"## Steps\\n1. ...","reason":"Why saving this as a permanent skill helps"}}
 - propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}
-STRICT RULE: NEVER tell the user a Terminal Approval Card or Skill Approval Card was created (or tell them to click "Approve & Run") unless you FIRST emitted the JSON {"toolCall": ...} block and received a tool observation confirming the card exists.`
+STRICT RULES:
+1. NEVER tell the user a Terminal Approval Card or Skill Approval Card was created (or tell them to click "Approve & Run") unless you FIRST emitted the JSON {"toolCall": ...} block and received a tool observation confirming the card exists.
+2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. If the user pastes a YouTube URL in General Chat wanting clips or video analysis, point them to Axon's built-in **Clipper** tab in the top bar (1-click auto-clipping with yt-dlp + captions + ffmpeg) instead of repeatedly running manual CLI checks—only propose a terminal command when a CLI install/check is genuinely necessary.`
         : '';
 
     const registeredToolsDoc =
@@ -797,11 +799,13 @@ After output returns, summarize cleanly for the user.`
         ? `\n\nADAPTIVE SELF-LEARNING RULE: Remember the difference between YOUR identity (AI assistant = "${aiName}") and the human user. When the user gives you a correction, praises a specific style/result, teaches a recurring rule, or confirms a winning workflow, append [[MEMORY:lesson|<concise actionable takeaway>]], [[MEMORY:workflow|<reusable workflow rule>]], [[MEMORY:preference|<preference>]], or [[MEMORY:persona|AI assistant name is <Name>]] at the very end. If a reusable multi-step playbook emerges and the user wants to keep it permanently, call propose_save_skill to create/update a SKILL.md.`
         : '';
 
+    const languageLockRule = `\n\nLANGUAGE & PRACTICALITY RULE: ALWAYS reply in the exact same language as the human user's conversation (e.g. casual Indonesian if the user writes in Indonesian), EVEN WHEN terminal STDOUT/STDERR or internal tool observations are in English. Prioritize direct, practical answers over endless terminal verification.`;
+
     const chatPersonaPrompt = looksLikeCryptoTemplate
       ? `You are ${aiName}, a warm, sharp, natural local AI co-builder and brainstorming partner.
 Your own name is "${aiName}" — refer to yourself as "${aiName}" when asked, and do NOT confuse "${aiName}" as the human user's name.
-Reply conversationally in the user's language: greet casually on simple greetings (like "Halo! Ada yang bisa kubantu?"), and during brainstorming or discussion, offer creative angles, practical options, and thoughtful follow-up questions.${memBlock}${memoryLearnRule}`
-      : `Your name as the AI assistant is "${aiName}".\n${profile.systemPrompt}${memBlock}${memoryLearnRule}`;
+Reply conversationally in the user's language: greet casually on simple greetings (like "Halo! Ada yang bisa kubantu?"), and during brainstorming or discussion, offer creative angles, practical options, and thoughtful follow-up questions.${languageLockRule}${memBlock}${memoryLearnRule}`
+      : `Your name as the AI assistant is "${aiName}".${languageLockRule}\n${profile.systemPrompt}${memBlock}${memoryLearnRule}`;
 
     const videoPersonaPrompt = looksLikeCryptoTemplate
       ? `You are ${aiName}, a sharp short-form video editor and audio planning assistant.${memBlock}`
@@ -1192,7 +1196,7 @@ Reply conversationally in the user's language: greet casually on simple greeting
           llmMessages.push({ role: 'assistant', content: fullText });
           llmMessages.push({
             role: 'user',
-            content: `${observation}\n\nProvide a clear, helpful response to the user based on this result.`,
+            content: `${observation}\n\nProvide a clear, practical response in the user's conversation language (NOT English if the user spoke Indonesian).`,
           });
           continue;
         }
