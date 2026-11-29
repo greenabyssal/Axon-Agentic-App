@@ -17,6 +17,15 @@ export interface DiscoveredGithubSkill {
   preview: string;
 }
 
+export interface GithubRepoSearchResult {
+  fullName: string;
+  url: string;
+  description: string;
+  stars: number;
+  language: string | null;
+  topics: string[];
+}
+
 export type GithubSkillsTarget =
   | { kind: 'raw'; rawUrl: string }
   | { kind: 'repo'; owner: string; repo: string; branch?: string; subpath?: string };
@@ -174,6 +183,60 @@ export async function browseGithubSkills(opts: {
     repoLabel: `${owner}/${repo}@${branch}`,
     skills,
   };
+}
+
+export async function searchGithubSkills(opts: {
+  query: string;
+  limit?: number;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<{ query: string; repos: GithubRepoSearchResult[] }> {
+  const cleanQuery = opts.query.trim().slice(0, 120);
+  if (!cleanQuery) {
+    throw new Error('Search query cannot be empty');
+  }
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const limit = Math.min(Math.max(opts.limit ?? 6, 1), 10);
+
+  const runSearch = async (q: string): Promise<GithubRepoSearchResult[]> => {
+    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=${limit}`;
+    const res = await fetchFn(url, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Axon-Agent-Studio' },
+      signal: opts.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`GitHub search failed (HTTP ${res.status})`);
+    }
+    const json = (await res.json()) as {
+      items?: Array<{
+        full_name?: string;
+        html_url?: string;
+        description?: string | null;
+        stargazers_count?: number;
+        language?: string | null;
+        topics?: string[];
+      }>;
+    };
+    return (json.items ?? [])
+      .filter((item) => item.full_name && item.html_url)
+      .slice(0, limit)
+      .map((item) => ({
+        fullName: item.full_name!,
+        url: item.html_url!,
+        description: (item.description ?? '').trim().slice(0, 220),
+        stars: Number(item.stargazers_count ?? 0),
+        language: item.language ?? null,
+        topics: Array.isArray(item.topics) ? item.topics.slice(0, 6) : [],
+      }));
+  };
+
+  // First try skill-focused repos; if none found, broaden to general repos/tools matching the keyword
+  const skillFocusedQuery = `${cleanQuery} (SKILL.md OR "agent skill" OR "claude skill" OR "ai skill")`;
+  let repos = await runSearch(skillFocusedQuery);
+  if (repos.length === 0) {
+    repos = await runSearch(cleanQuery);
+  }
+  return { query: cleanQuery, repos };
 }
 
 export async function runApprovedShellCommand(opts: {

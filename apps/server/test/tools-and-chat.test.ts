@@ -8,12 +8,20 @@ import { SecretVault } from '../src/storage/vault.js';
 import { WsHub } from '../src/ws/hub.js';
 import { SkillsManager } from '../src/skills/manager.js';
 import { MediaRunner } from '../src/media/runner.js';
-import { AnalysisOrchestrator, parseToolCallFromLlm } from '../src/pipeline/orchestrator.js';
+import {
+  AnalysisOrchestrator,
+  parseToolCallDetails,
+  parseToolCallFromLlm,
+  sanitizeLeakedToolCallText,
+} from '../src/pipeline/orchestrator.js';
 import {
   extractAndStripMemoryTags,
   extractDirectMemoryFromUserMessage,
 } from '../src/pipeline/memory.js';
-import { parseGithubSkillsTarget } from '../src/tools/builtinChatTools.js';
+import {
+  parseGithubSkillsTarget,
+  searchGithubSkills,
+} from '../src/tools/builtinChatTools.js';
 import { buildApp } from '../src/app.js';
 
 function makeTempDir(): string {
@@ -423,4 +431,61 @@ test('General Chat supports browse_github_skills, propose_install_skill, and app
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('searchGithubSkills searches skill repos and falls back to general keyword search', async () => {
+  const seenUrls: string[] = [];
+  const fakeFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (seenUrls.length === 1) {
+      return new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        items: [
+          {
+            full_name: 'WyattBlue/auto-editor',
+            html_url: 'https://github.com/WyattBlue/auto-editor',
+            description: 'Command line application for automatically editing video and audio.',
+            stargazers_count: 3400,
+            language: 'Python',
+            topics: ['ffmpeg', 'video-editing'],
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const res = await searchGithubSkills({ query: 'video editing ffmpeg', fetchImpl: fakeFetch });
+  assert.equal(seenUrls.length, 2);
+  assert.ok(seenUrls[0].includes('SKILL.md'));
+  assert.equal(res.repos.length, 1);
+  assert.equal(res.repos[0].fullName, 'WyattBlue/auto-editor');
+  assert.equal(res.repos[0].stars, 3400);
+});
+
+test('parseToolCallDetails and sanitizeLeakedToolCallText handle MiniMax/XML tool_call wrappers', () => {
+  const wrapped =
+    ']<>]minimax[>][<tool_call>\n{"toolCall":{"name":"search_github_skills","query":"video clip"}}';
+  const parsed = parseToolCallDetails(wrapped);
+  assert.deepEqual(parsed, {
+    name: 'search_github_skills',
+    args: [],
+    params: { query: 'video clip' },
+  });
+
+  const truncated = ']<>]minimax[>][<tool_call>\n```json\n{"toolCall":{"name';
+  assert.equal(parseToolCallDetails(truncated), null);
+  const sanitized = sanitizeLeakedToolCallText(truncated);
+  assert.equal(sanitized.hadTruncatedToolCall, true);
+  assert.equal(sanitized.cleaned, '');
+
+  const normal = sanitizeLeakedToolCallText('Halo, ini saran tool buat video clip.');
+  assert.equal(normal.hadTruncatedToolCall, false);
+  assert.equal(normal.cleaned, 'Halo, ini saran tool buat video clip.');
 });

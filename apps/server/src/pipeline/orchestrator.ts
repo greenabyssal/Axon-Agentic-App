@@ -24,6 +24,7 @@ import {
   browseGithubSkills,
   parseGithubSkillsTarget,
   runApprovedShellCommand,
+  searchGithubSkills,
 } from '../tools/builtinChatTools.js';
 import {
   adviseOnError,
@@ -36,6 +37,27 @@ import {
   formatMemoriesForPrompt,
   resolveAiAssistantName,
 } from './memory.js';
+
+export function sanitizeLeakedToolCallText(text: string): {
+  cleaned: string;
+  hadTruncatedToolCall: boolean;
+} {
+  const raw = text ?? '';
+  const hasLeakedTag =
+    /\]<>\]\s*minimax|\[\s*<tool_call>|<\s*\/?\s*tool_call\s*>|<\|tool_call/i.test(raw) ||
+    /^\s*(?:```(?:json)?\s*)?\{\s*"toolCall"\s*:/i.test(raw);
+  if (!hasLeakedTag) {
+    return { cleaned: raw, hadTruncatedToolCall: false };
+  }
+  const stripped = raw
+    .replace(/\]<>\]\s*minimax[\s\S]*?(?=\n|$)/gi, '')
+    .replace(/\[?\s*<\s*\/?\s*tool_call\s*>\s*\]?/gi, '')
+    .replace(/<\|tool_call[^|]*\|>/gi, '')
+    .replace(/```(?:json)?\s*\{\s*"toolCall"[\s\S]*?(?:```|$)/gi, '')
+    .replace(/\{\s*"toolCall"[\s\S]*$/i, '')
+    .trim();
+  return { cleaned: stripped, hadTruncatedToolCall: true };
+}
 
 export function parseToolCallDetails(text: string): {
   name: string;
@@ -50,6 +72,12 @@ export function parseToolCallDetails(text: string): {
     const trimmed = text.trim();
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
       candidate = trimmed;
+    } else {
+      const startIdx = text.search(/\{\s*"toolCall"\s*:/);
+      const endIdx = text.lastIndexOf('}');
+      if (startIdx >= 0 && endIdx > startIdx) {
+        candidate = text.slice(startIdx, endIdx + 1).trim();
+      }
     }
   }
   if (!candidate) return null;
@@ -698,8 +726,9 @@ export class AnalysisOrchestrator {
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
     const builtinChatToolsDoc =
       signal.agentType === 'chat'
-        ? `\n\nBUILT-IN CHAT TOOLS (call via \`\`\`json\\n{"toolCall": ...}\\n\`\`\` only when user asks):
-- browse_github_skills: Inspect SKILL.md files in a GitHub repo/folder URL (read-only). Format: {"toolCall":{"name":"browse_github_skills","url":"https://github.com/owner/repo"}}
+        ? `\n\nBUILT-IN CHAT TOOLS (call ONLY via plain \`\`\`json\\n{"toolCall": ...}\\n\`\`\` with NO XML/model tags):
+- search_github_skills: Search GitHub repositories for agent SKILL.md packs or useful CLI tools by keyword (read-only). Format: {"toolCall":{"name":"search_github_skills","query":"video editing ffmpeg"}}
+- browse_github_skills: Inspect SKILL.md files inside a specific GitHub repo/folder URL (read-only). Format: {"toolCall":{"name":"browse_github_skills","url":"https://github.com/owner/repo"}}
 - propose_install_skill: Propose installing a specific SKILL.md HTTPS raw URL with user approval button. Format: {"toolCall":{"name":"propose_install_skill","url":"https://raw.githubusercontent.com/...","slug":"skill-slug","reason":"why it fits"}}
 - propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}`
         : '';
@@ -760,7 +789,7 @@ Reply conversationally in the user's language: greet casually on simple greeting
     let streamedText = '';
 
     try {
-      const MAX_TOOL_STEPS = 3;
+      const MAX_TOOL_STEPS = 4;
       const toolHistory: Array<{
         tool: string;
         args: string[];
@@ -786,9 +815,14 @@ Reply conversationally in the user's language: greet casually on simple greeting
             if (!flushed) {
               const trimmedStart = turnBuffer.trimStart();
               if (!trimmedStart) return;
-              const looksLikeJsonStart =
-                trimmedStart.startsWith('{') || trimmedStart.startsWith('```');
-              if (!looksLikeJsonStart || (trimmedStart.length >= 60 && !/toolCall/i.test(trimmedStart))) {
+              const looksLikeToolStart =
+                trimmedStart.startsWith('{') ||
+                trimmedStart.startsWith('```') ||
+                trimmedStart.startsWith(']<>]') ||
+                trimmedStart.startsWith('<tool_call') ||
+                trimmedStart.startsWith('<|tool') ||
+                /^\[\s*<tool_call/i.test(trimmedStart);
+              if (!looksLikeToolStart || (trimmedStart.length >= 120 && !/toolCall|tool_call|minimax/i.test(trimmedStart))) {
                 flushed = true;
                 streamedText += turnBuffer;
                 this.wsHub.broadcast({
@@ -813,7 +847,58 @@ Reply conversationally in the user's language: greet casually on simple greeting
           const startedAt = Date.now();
           let observation = '';
 
-          if (toolCall.name === 'browse_github_skills') {
+          if (toolCall.name === 'search_github_skills') {
+            const query = toolCall.params.query || toolCall.args[0] || '';
+            this.recordToolStep({
+              signalId,
+              stepName: 'github_skills',
+              status: 'running',
+              inputObj: { action: 'search_github_skills', query },
+            });
+            try {
+              const found = await searchGithubSkills({
+                query,
+                fetchImpl: this.fetchImpl,
+                signal: controller.signal,
+              });
+              this.recordToolStep({
+                signalId,
+                stepName: 'github_skills',
+                status: 'success',
+                inputObj: { action: 'search_github_skills', query },
+                outputObj: {
+                  count: found.repos.length,
+                  repos: found.repos.map((r) => r.fullName),
+                },
+                durationMs: Date.now() - startedAt,
+              });
+              observation =
+                found.repos.length === 0
+                  ? `Searched GitHub for "${found.query}" — no matching repositories found.`
+                  : `Found ${found.repos.length} GitHub repositories for "${found.query}":\n` +
+                    found.repos
+                      .map(
+                        (r, idx) =>
+                          `${idx + 1}. **${r.fullName}** (★ ${r.stars}${r.language ? `, ${r.language}` : ''})\n   - URL: ${r.url}\n   - Description: ${r.description || '(no description)'}${r.topics.length ? `\n   - Topics: ${r.topics.join(', ')}` : ''}`
+                      )
+                      .join('\n') +
+                    `\n\nIf a repo likely contains SKILL.md files, you may call browse_github_skills on its URL to inspect them, or recommend the best options clearly to the user.`;
+            } catch (ghErr) {
+              const errMsg = adviseOnError(
+                ghErr instanceof Error ? ghErr.message : String(ghErr),
+                cap ?? undefined
+              );
+              this.recordToolStep({
+                signalId,
+                stepName: 'github_skills',
+                status: 'error',
+                inputObj: { action: 'search_github_skills', query },
+                errorMessage: errMsg,
+                durationMs: Date.now() - startedAt,
+              });
+              observation = `Failed to search GitHub skills for "${query}":\n${errMsg}`;
+            }
+          } else if (toolCall.name === 'browse_github_skills') {
             const url = toolCall.params.url || toolCall.args[0] || '';
             this.recordToolStep({
               signalId,
@@ -1017,14 +1102,20 @@ Reply conversationally in the user's language: greet casually on simple greeting
           continue;
         }
 
-        if (!flushed && turnBuffer) {
-          streamedText += turnBuffer;
+        const sanitized = sanitizeLeakedToolCallText(fullText);
+        const safeText = sanitized.hadTruncatedToolCall
+          ? sanitized.cleaned ||
+            `Model \`${profile.model}\` memotong respons tool-call sebelum selesai (output terpotong di tengah JSON).\n\n**Solusi:**\n- Kirim ulang pertanyaanmu sekali lagi, atau\n- Ganti ke model spesifik (non-\`auto\`) yang stabil untuk tool-calling di **Settings → LLM Providers**.`
+          : fullText;
+
+        if (!flushed && safeText) {
+          streamedText += safeText;
           this.wsHub.broadcast({
             type: 'chat:chunk',
-            payload: { signalId, messageId: assistantMsg.id, chunk: turnBuffer },
+            payload: { signalId, messageId: assistantMsg.id, chunk: safeText },
           });
         }
-        finalFullText = fullText;
+        finalFullText = safeText;
         break;
       }
 
