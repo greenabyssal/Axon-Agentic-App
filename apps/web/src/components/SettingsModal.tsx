@@ -1,6 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { X } from 'lucide-react';
+import { Bot, Filter, Send, Sparkles, X } from 'lucide-react';
 import type { FilterSettings, LlmProfilePublic, SkillRecord, TelegramStatus } from '@agentapp/shared';
+import { LlmTab } from './settings/LlmTab';
+import { SkillsTab } from './settings/SkillsTab';
+import { TelegramTab } from './settings/TelegramTab';
+import { FiltersTab } from './settings/FiltersTab';
 
 export type SettingsTab = 'llm' | 'skills' | 'telegram' | 'filters';
 
@@ -21,6 +25,11 @@ export function SettingsModal({
   tab,
   onTabChange,
   onClose,
+  profiles,
+  skills,
+  telegramStatus,
+  filters,
+  onReloadAll,
 }: SettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -34,42 +43,84 @@ export function SettingsModal({
     }
   }, [open]);
 
+  // Fallback light-dismiss for browsers without HTMLDialogElement closedby support
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+
+    let pressedOutside = false;
+    const onDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) dialog.close();
+    };
+    dialog.addEventListener('pointerdown', onDown);
+    dialog.addEventListener('pointerup', onUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onDown);
+      dialog.removeEventListener('pointerup', onUp);
+    };
+  }, []);
+
   return (
     <dialog
       ref={dialogRef}
       {...({ closedby: 'any' } as Record<string, string>)}
       onClose={onClose}
       aria-labelledby="settings-title"
-      className="m-auto w-full max-w-3xl rounded-2xl border border-zinc-800 bg-zinc-950 p-0 text-zinc-100 shadow-2xl"
+      className="m-auto max-h-[88dvh] w-[min(94vw,52rem)] flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 p-0 text-zinc-100 shadow-2xl open:flex"
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
-        <h1 id="settings-title" className="text-base font-semibold">
-          Settings ({tab})
+        <h1 id="settings-title" className="text-base font-semibold text-zinc-100">
+          AgentApp Settings
         </h1>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close settings"
-          className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
-      <div className="flex gap-2 border-b border-zinc-800 px-5 py-2 text-xs">
-        {(['llm', 'skills', 'telegram', 'filters'] as const).map((t) => (
+
+      <nav className="flex flex-wrap gap-1.5 border-b border-zinc-800 bg-zinc-950 px-5 py-2.5 text-xs">
+        {(
+          [
+            ['llm', 'LLM Providers', Bot],
+            ['skills', 'Skills (SKILL.md)', Sparkles],
+            ['telegram', 'Telegram Monitor', Send],
+            ['filters', 'Filters & Safety', Filter],
+          ] as const
+        ).map(([id, label, Icon]) => (
           <button
-            key={t}
+            key={id}
             type="button"
-            onClick={() => onTabChange(t)}
-            className={`rounded-md px-3 py-1.5 capitalize ${
-              tab === t ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'
+            onClick={() => onTabChange(id)}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              tab === id
+                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
             }`}
           >
-            {t}
+            <Icon className="h-3.5 w-3.5" />
+            {label}
           </button>
         ))}
+      </nav>
+
+      <div className="flex-1 overflow-y-auto p-5">
+        {tab === 'llm' && <LlmTab profiles={profiles} onChanged={onReloadAll} />}
+        {tab === 'skills' && <SkillsTab skills={skills} onChanged={onReloadAll} />}
+        {tab === 'telegram' && <TelegramTab status={telegramStatus} onChanged={onReloadAll} />}
+        {tab === 'filters' && <FiltersTab filters={filters} onChanged={onReloadAll} />}
       </div>
-      <div className="p-5 text-xs text-zinc-400">Settings panels loading in next step.</div>
     </dialog>
   );
 }
