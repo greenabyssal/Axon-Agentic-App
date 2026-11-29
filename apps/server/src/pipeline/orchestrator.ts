@@ -60,6 +60,18 @@ export function sanitizeLeakedToolCallText(text: string): {
   return { cleaned: stripped, hadTruncatedToolCall: true };
 }
 
+export function extractFallbackTerminalCommand(text: string): string | null {
+  const mentionsApproval =
+    /approve\s*&\s*run|terminal\s+approval|kartu\s+terminal/i.test(text);
+  if (!mentionsApproval) return null;
+  const match =
+    /```(?:powershell|pwsh|ps1|bash|sh|cmd|shell)?\s*\r?\n([\s\S]*?)```/i.exec(text);
+  if (!match) return null;
+  const cmd = match[1].trim();
+  if (!cmd || cmd.startsWith('{')) return null;
+  return cmd.slice(0, 4000);
+}
+
 export function parseToolCallDetails(text: string): {
   name: string;
   args: string[];
@@ -751,7 +763,8 @@ export class AnalysisOrchestrator {
 - browse_github_skills: Inspect SKILL.md files inside a specific GitHub repo/folder URL (read-only). Format: {"toolCall":{"name":"browse_github_skills","url":"https://github.com/owner/repo"}}
 - propose_install_skill: Propose installing a specific SKILL.md HTTPS raw URL with user approval button. Format: {"toolCall":{"name":"propose_install_skill","url":"https://raw.githubusercontent.com/...","slug":"skill-slug","reason":"why it fits"}}
 - propose_save_skill: Promote a proven workflow, recipe, or lesson into a permanent local SKILL.md with user approval button. Format: {"toolCall":{"name":"propose_save_skill","slug":"my-skill-slug","skillName":"Readable Skill Name","description":"When to trigger this skill","body":"## Steps\\n1. ...","reason":"Why saving this as a permanent skill helps"}}
-- propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}`
+- propose_run_command: Propose a PowerShell terminal command with user approval button (e.g. installing yt-dlp or running checks). Format: {"toolCall":{"name":"propose_run_command","command":"winget install yt-dlp","reason":"Install yt-dlp for YouTube downloads"}}
+STRICT RULE: NEVER tell the user a Terminal Approval Card or Skill Approval Card was created (or tell them to click "Approve & Run") unless you FIRST emitted the JSON {"toolCall": ...} block and received a tool observation confirming the card exists.`
         : '';
 
     const registeredToolsDoc =
@@ -817,6 +830,7 @@ Reply conversationally in the user's language: greet casually on simple greeting
 
     try {
       const MAX_TOOL_STEPS = 4;
+      let createdActionThisTurn = false;
       const toolHistory: Array<{
         tool: string;
         args: string[];
@@ -1079,6 +1093,7 @@ Reply conversationally in the user's language: greet casually on simple greeting
                 },
               });
               this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
+              createdActionThisTurn = true;
               this.recordToolStep({
                 signalId,
                 stepName: 'terminal_cmd',
@@ -1206,6 +1221,27 @@ Reply conversationally in the user's language: greet casually on simple greeting
       finalFullText = cleanText || finalFullText;
 
       this.db.updateChatMessageContent(assistantMsg.id, finalFullText);
+      if (signal.agentType === 'chat' && !createdActionThisTurn) {
+        const fallbackCmd = extractFallbackTerminalCommand(finalFullText);
+        if (fallbackCmd) {
+          const action = this.db.createPendingAction({
+            signalId,
+            actionType: 'run_command',
+            title: 'Run Terminal Command',
+            description: 'Extracted from assistant message for your review & approval',
+            payload: { command: fallbackCmd },
+          });
+          this.wsHub.broadcast({ type: 'action:updated', payload: { action } });
+          this.recordToolStep({
+            signalId,
+            stepName: 'terminal_cmd',
+            status: 'success',
+            inputObj: { command: fallbackCmd, fallbackExtracted: true },
+            outputObj: { actionId: action.id, status: 'pending_approval' },
+            durationMs: 0,
+          });
+        }
+      }
       if (signal.agentType === 'video_clip' && signal.videoJob) {
         const parsedClips = parseClipsFromLlm(finalFullText, signal.videoJob.durationSec);
         if (parsedClips.length > 0) {

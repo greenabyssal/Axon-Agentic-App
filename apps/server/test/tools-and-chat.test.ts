@@ -10,6 +10,7 @@ import { SkillsManager } from '../src/skills/manager.js';
 import { MediaRunner } from '../src/media/runner.js';
 import {
   AnalysisOrchestrator,
+  extractFallbackTerminalCommand,
   parseToolCallDetails,
   parseToolCallFromLlm,
   sanitizeLeakedToolCallText,
@@ -490,6 +491,17 @@ test('parseToolCallDetails and sanitizeLeakedToolCallText handle MiniMax/XML too
   const normal = sanitizeLeakedToolCallText('Halo, ini saran tool buat video clip.');
   assert.equal(normal.hadTruncatedToolCall, false);
   assert.equal(normal.cleaned, 'Halo, ini saran tool buat video clip.');
+
+  const hallucinatedCard =
+    'Command sudah disiapkan di kartu Terminal Approval:\n```powershell\nyt-dlp --version\nffmpeg -version\n```\nKlik "Approve & Run".';
+  assert.equal(
+    extractFallbackTerminalCommand(hallucinatedCard),
+    'yt-dlp --version\nffmpeg -version'
+  );
+  assert.equal(
+    extractFallbackTerminalCommand('Contoh kode biasa:\n```powershell\nGet-Date\n```'),
+    null
+  );
 });
 
 test('self-learning memory extracts lessons, deduplicates near-duplicates, ranks by relevance, and promotes to SKILL.md', async () => {
