@@ -55,6 +55,35 @@ export function evaluatePrefilters(
 }
 
 function formatSignalContext(signal: SignalRecord): string {
+  if (signal.agentType === 'video_clip' && signal.videoJob) {
+    const vj = signal.videoJob;
+    const clipsJson = JSON.stringify(
+      vj.clips.map((c) => ({
+        title: c.title,
+        startSec: c.startSec,
+        endSec: c.endSec,
+        score: c.score,
+        hookReason: c.hookReason,
+        status: c.status,
+      })),
+      null,
+      2
+    );
+    const transcriptExcerpt = vj.transcriptSegments
+      .slice(0, 120)
+      .map((s) => `[${Math.floor(s.startSec)}s-${Math.floor(s.endSec)}s] ${s.text}`)
+      .join('\n');
+    return `Video Clip Job: ${signal.title ?? vj.sourceInput}
+Source: ${vj.sourceType} (${vj.sourceInput})
+Duration: ${vj.durationSec ?? 'unknown'}s | Aspect Ratio: ${vj.aspectRatio} | Transcript Source: ${vj.transcriptSource}
+
+Current Suggested Clips:
+${clipsJson}
+
+Transcript Excerpt:
+${transcriptExcerpt}`;
+  }
+
   const sourceDesc =
     signal.sourceType === 'telegram'
       ? `Telegram channel: ${signal.sourceChannelName ?? signal.sourceChannelId ?? 'Unknown'}`

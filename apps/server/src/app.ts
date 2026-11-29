@@ -10,10 +10,13 @@ import type { WsHub } from './ws/hub.js';
 import type { SkillsManager } from './skills/manager.js';
 import type { AnalysisOrchestrator } from './pipeline/orchestrator.js';
 import type { TelegramService } from './telegram/service.js';
+import type { MediaRunner } from './media/runner.js';
+import type { VideoClipOrchestrator } from './media/clipOrchestrator.js';
 import { registerSettingsRoutes } from './routes/settings.js';
 import { registerSkillsRoutes } from './routes/skills.js';
 import { registerSignalsRoutes } from './routes/signals.js';
 import { registerTelegramRoutes } from './routes/telegram.js';
+import { registerMediaRoutes } from './routes/media.js';
 
 export interface AppDependencies {
   db: AppDatabase;
@@ -22,6 +25,9 @@ export interface AppDependencies {
   skillsManager?: SkillsManager;
   orchestrator?: AnalysisOrchestrator;
   telegramService?: TelegramService;
+  videoOrchestrator?: VideoClipOrchestrator;
+  mediaRunner?: MediaRunner;
+  mediaDir?: string;
   webDistDir?: string;
   fetchImpl?: typeof fetch;
 }
@@ -30,7 +36,7 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
   const app = Fastify({ logger: false });
 
   await app.register(websocket);
-  await app.register(multipart, { limits: { fileSize: 200 * 1024 } });
+  await app.register(multipart, { limits: { fileSize: 500 * 1024 * 1024 } });
 
   app.get('/api/health', async () => ({ ok: true }));
 
@@ -49,11 +55,25 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
   }
 
   if (deps.orchestrator) {
-    await registerSignalsRoutes(app, { db: deps.db, orchestrator: deps.orchestrator });
+    await registerSignalsRoutes(app, {
+      db: deps.db,
+      orchestrator: deps.orchestrator,
+      videoOrchestrator: deps.videoOrchestrator,
+    });
   }
 
   if (deps.telegramService) {
     await registerTelegramRoutes(app, deps.telegramService);
+  }
+
+  if (deps.videoOrchestrator && deps.mediaRunner && deps.mediaDir) {
+    await registerMediaRoutes(app, {
+      db: deps.db,
+      vault: deps.vault,
+      runner: deps.mediaRunner,
+      videoOrchestrator: deps.videoOrchestrator,
+      mediaDir: deps.mediaDir,
+    });
   }
 
   if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {

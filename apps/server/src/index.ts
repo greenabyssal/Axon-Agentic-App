@@ -7,6 +7,8 @@ import { WsHub } from './ws/hub.js';
 import { SkillsManager } from './skills/manager.js';
 import { AnalysisOrchestrator } from './pipeline/orchestrator.js';
 import { TelegramService } from './telegram/service.js';
+import { MediaRunner } from './media/runner.js';
+import { VideoClipOrchestrator } from './media/clipOrchestrator.js';
 import { buildApp } from './app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -35,6 +37,16 @@ async function main(): Promise<void> {
   skillsManager.seedDefaults();
   const orchestrator = new AnalysisOrchestrator({ db, vault, wsHub, skillsManager });
   const telegramService = new TelegramService({ db, vault, wsHub, orchestrator });
+  const mediaDir = path.join(dataDir, 'media');
+  const mediaRunner = new MediaRunner();
+  const videoOrchestrator = new VideoClipOrchestrator({
+    db,
+    vault,
+    wsHub,
+    skillsManager,
+    runner: mediaRunner,
+    mediaDir,
+  });
 
   const app = await buildApp({
     db,
@@ -43,6 +55,9 @@ async function main(): Promise<void> {
     skillsManager,
     orchestrator,
     telegramService,
+    videoOrchestrator,
+    mediaRunner,
+    mediaDir,
     webDistDir,
   });
 

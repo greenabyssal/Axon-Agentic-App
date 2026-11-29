@@ -1,0 +1,651 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  SignalRecord,
+  ToolRunRecord,
+  ToolStepName,
+  ToolStepStatus,
+  TranscriptSegment,
+  VideoClipCandidate,
+  VideoJobInput,
+  VideoJobSnapshot,
+} from '@agentapp/shared';
+import type { AppDatabase } from '../storage/db.js';
+import { redactSecrets, type SecretVault } from '../storage/vault.js';
+import type { WsHub } from '../ws/hub.js';
+import type { SkillsManager } from '../skills/manager.js';
+import { streamCompletion } from '../llm/client.js';
+import { MediaRunner } from './runner.js';
+import {
+  formatTranscriptForLlm,
+  parsePlainTranscript,
+  parseSubtitles,
+  segmentsToSrt,
+} from './subtitles.js';
+import { transcribeAudioWithStt } from './stt.js';
+
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
+
+export function parseClipsFromLlm(
+  text: string,
+  durationSec: number | null
+): VideoClipCandidate[] {
+  let jsonCandidate: string | null = null;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) {
+    jsonCandidate = fenced[1].trim();
+  } else {
+    const arrMatch = /\[\s*\{[\s\S]*?\}\s*\]/.exec(text);
+    if (arrMatch) jsonCandidate = arrMatch[0];
+  }
+  if (!jsonCandidate) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonCandidate);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+
+  const clips: VideoClipCandidate[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const startSec = Number(obj.startSec ?? obj.start);
+    let endSec = Number(obj.endSec ?? obj.end);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0) continue;
+    if (durationSec && durationSec > 0) {
+      endSec = Math.min(endSec, durationSec);
+    }
+    if (endSec <= startSec) continue;
+
+    const scoreRaw = Number(obj.score ?? 80);
+    clips.push({
+      id: crypto.randomUUID(),
+      title: String(obj.title || `Clip ${clips.length + 1}`).slice(0, 100),
+      hookReason: String(obj.hookReason || obj.reason || 'Strong segment').slice(0, 300),
+      startSec: Number(startSec.toFixed(2)),
+      endSec: Number(endSec.toFixed(2)),
+      score: Number.isFinite(scoreRaw) ? Math.min(100, Math.max(0, Math.round(scoreRaw))) : 80,
+      status: 'suggested',
+      outputFilename: null,
+      errorMessage: null,
+    });
+  }
+
+  return clips.sort((a, b) => b.score - a.score);
+}
+
+export class VideoClipOrchestrator {
+  private readonly db: AppDatabase;
+  private readonly vault: SecretVault;
+  private readonly wsHub: WsHub;
+  private readonly skillsManager: SkillsManager;
+  private readonly runner: MediaRunner;
+  private readonly mediaDir: string;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly activeAborts = new Map<string, AbortController>();
+
+  constructor(deps: {
+    db: AppDatabase;
+    vault: SecretVault;
+    wsHub: WsHub;
+    skillsManager: SkillsManager;
+    runner: MediaRunner;
+    mediaDir: string;
+    fetchImpl?: typeof fetch;
+  }) {
+    this.db = deps.db;
+    this.vault = deps.vault;
+    this.wsHub = deps.wsHub;
+    this.skillsManager = deps.skillsManager;
+    this.runner = deps.runner;
+    this.mediaDir = path.resolve(deps.mediaDir);
+    this.fetchImpl = deps.fetchImpl;
+    fs.mkdirSync(path.join(this.mediaDir, 'uploads'), { recursive: true });
+    fs.mkdirSync(path.join(this.mediaDir, 'jobs'), { recursive: true });
+    fs.mkdirSync(path.join(this.mediaDir, 'clips'), { recursive: true });
+  }
+
+  abortJob(signalId: string): boolean {
+    const ctrl = this.activeAborts.get(signalId);
+    if (!ctrl) return false;
+    ctrl.abort();
+    return true;
+  }
+
+  private recordToolStep(input: {
+    signalId: string;
+    stepName: ToolStepName;
+    status: ToolStepStatus;
+    inputObj?: unknown;
+    outputObj?: unknown;
+    errorMessage?: string | null;
+    durationMs?: number | null;
+  }): ToolRunRecord {
+    const toolRun = this.db.upsertToolRun({
+      signalId: input.signalId,
+      stepName: input.stepName,
+      status: input.status,
+      inputJson: input.inputObj !== undefined ? JSON.stringify(input.inputObj) : null,
+      outputJson: input.outputObj !== undefined ? JSON.stringify(input.outputObj) : null,
+      errorMessage: input.errorMessage ?? null,
+      durationMs: input.durationMs ?? null,
+    });
+    this.wsHub.broadcast({ type: 'tool:step', payload: { toolRun } });
+    return toolRun;
+  }
+
+  private resolveLocalSource(input: VideoJobInput): string {
+    if (input.sourceType === 'upload') {
+      const uploadsDir = path.join(this.mediaDir, 'uploads');
+      const resolved = path.resolve(uploadsDir, path.basename(input.sourceInput));
+      if (!fs.existsSync(resolved)) {
+        throw new Error('Uploaded video file not found');
+      }
+      if (!VIDEO_EXTS.has(path.extname(resolved).toLowerCase())) {
+        throw new Error('Unsupported uploaded video format');
+      }
+      return resolved;
+    }
+
+    const resolved = path.resolve(input.sourceInput);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Local video file not found: ${resolved}`);
+    }
+    if (!VIDEO_EXTS.has(path.extname(resolved).toLowerCase())) {
+      throw new Error(
+        `Unsupported video file extension. Supported: ${[...VIDEO_EXTS].join(', ')}`
+      );
+    }
+    return resolved;
+  }
+
+  async startVideoJob(input: VideoJobInput): Promise<SignalRecord> {
+    const profile = this.db.getActiveProfile();
+    if (!profile) {
+      throw new Error('Configure and activate an LLM profile in Settings first');
+    }
+
+    let sourceVideoPath: string | null = null;
+    if (input.sourceType !== 'youtube') {
+      sourceVideoPath = this.resolveLocalSource(input);
+    } else {
+      // Validate URL early before creating signal
+      const u = new URL(input.sourceInput);
+      if (u.protocol !== 'https:' || !/(?:^|\.)(youtube\.com|youtu\.be)$/i.test(u.hostname)) {
+        throw new Error('Only HTTPS youtube.com / youtu.be URLs are supported');
+      }
+    }
+
+    const initialTitle =
+      input.title ||
+      (input.sourceType === 'youtube'
+        ? 'YouTube Clip Job'
+        : path.basename(input.sourceInput));
+
+    const initialJob: VideoJobSnapshot = {
+      sourceType: input.sourceType,
+      sourceInput: input.sourceInput,
+      sourceVideoPath,
+      durationSec: null,
+      width: null,
+      height: null,
+      aspectRatio: input.aspectRatio,
+      burnSubtitles: input.burnSubtitles,
+      targetClipCount: input.targetClipCount,
+      minClipSec: input.minClipSec,
+      maxClipSec: input.maxClipSec,
+      transcriptSource: 'none',
+      transcriptSegments: [],
+      clips: [],
+    };
+
+    let signal = this.db.createSignal({
+      agentType: 'video_clip',
+      title: initialTitle,
+      sourceType: 'video',
+      sourceChannelId: null,
+      sourceChannelName: input.sourceType === 'youtube' ? 'YouTube' : 'Local Video',
+      sourceMessageId: null,
+      rawText: input.sourceInput,
+      extractedAddress: `video:${crypto.randomUUID().slice(0, 8)}`,
+      chainHint: input.aspectRatio,
+      status: 'analyzing',
+      verdict: 'NEUTRAL',
+      videoJob: initialJob,
+    });
+    this.wsHub.broadcast({ type: 'signal:created', payload: { signal } });
+
+    const mediaCfg = this.db.getMediaSettings();
+    const jobWorkDir = path.join(this.mediaDir, 'jobs', signal.id);
+    fs.mkdirSync(jobWorkDir, { recursive: true });
+
+    let currentJob = initialJob;
+    let subtitleFile: string | null = null;
+
+    try {
+      // 1. Ingest / Probe
+      const ingestStep: ToolStepName =
+        input.sourceType === 'youtube' ? 'yt_ingest' : 'local_probe';
+      const t0 = Date.now();
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: ingestStep,
+        status: 'running',
+        inputObj: { sourceType: input.sourceType, source: path.basename(input.sourceInput) },
+      });
+
+      if (input.sourceType === 'youtube') {
+        const ytInfo = await this.runner.fetchYoutubeInfoAndSubs(
+          mediaCfg.ytDlpPath,
+          input.sourceInput,
+          jobWorkDir
+        );
+        subtitleFile = ytInfo.subtitleFile;
+        currentJob = {
+          ...currentJob,
+          durationSec: ytInfo.durationSec,
+        };
+        signal = this.db.updateSignal(signal.id, {
+          title: input.title || ytInfo.title,
+          videoJob: currentJob,
+        })!;
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: ingestStep,
+          status: 'success',
+          inputObj: { url: input.sourceInput },
+          outputObj: {
+            title: ytInfo.title,
+            durationSec: ytInfo.durationSec,
+            hasSubtitles: Boolean(subtitleFile),
+          },
+          durationMs: Date.now() - t0,
+        });
+      } else {
+        const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, sourceVideoPath!);
+        currentJob = {
+          ...currentJob,
+          durationSec: probe.durationSec,
+          width: probe.width,
+          height: probe.height,
+        };
+        signal = this.db.updateSignal(signal.id, { videoJob: currentJob })!;
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: ingestStep,
+          status: 'success',
+          inputObj: { file: path.basename(sourceVideoPath!) },
+          outputObj: probe,
+          durationMs: Date.now() - t0,
+        });
+      }
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+
+      // 2. Transcript extraction
+      let segments: TranscriptSegment[] = [];
+      let transcriptSource: VideoJobSnapshot['transcriptSource'] = 'none';
+
+      if (input.manualTranscript?.trim()) {
+        const t1 = Date.now();
+        segments = parsePlainTranscript(
+          input.manualTranscript,
+          currentJob.durationSec ?? 120
+        );
+        transcriptSource = 'manual_transcript';
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: 'subtitle_extract',
+          status: 'success',
+          outputObj: { source: 'manual_transcript', segments: segments.length },
+          durationMs: Date.now() - t1,
+        });
+      } else if (subtitleFile && fs.existsSync(subtitleFile)) {
+        const t1 = Date.now();
+        segments = parseSubtitles(fs.readFileSync(subtitleFile, 'utf8'));
+        transcriptSource = 'youtube_subs';
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: 'subtitle_extract',
+          status: 'success',
+          outputObj: { source: 'youtube_subs', segments: segments.length },
+          durationMs: Date.now() - t1,
+        });
+      } else {
+        const sttKey = this.vault.getSttKey() ?? '';
+        if (!mediaCfg.sttBaseUrl) {
+          throw new Error(
+            'No subtitles found. Configure a Whisper/STT endpoint in Settings -> Media & STT or paste a transcript.'
+          );
+        }
+        const t1 = Date.now();
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: 'audio_transcribe',
+          status: 'running',
+          inputObj: { model: mediaCfg.sttModel },
+        });
+        if (input.sourceType === 'youtube' && !currentJob.sourceVideoPath) {
+          const downloaded = await this.runner.downloadYoutubeVideo(
+            mediaCfg.ytDlpPath,
+            input.sourceInput,
+            jobWorkDir
+          );
+          const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, downloaded);
+          currentJob = {
+            ...currentJob,
+            sourceVideoPath: downloaded,
+            durationSec: probe.durationSec ?? currentJob.durationSec,
+            width: probe.width,
+            height: probe.height,
+          };
+        }
+        const audioPath = path.join(jobWorkDir, 'audio.mp3');
+        await this.runner.extractAudio(
+          mediaCfg.ffmpegPath,
+          currentJob.sourceVideoPath!,
+          audioPath
+        );
+        segments = await transcribeAudioWithStt({
+          audioPath,
+          baseUrl: mediaCfg.sttBaseUrl,
+          model: mediaCfg.sttModel,
+          apiKey: sttKey,
+          fetchImpl: this.fetchImpl,
+        });
+        transcriptSource = 'whisper_stt';
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: 'audio_transcribe',
+          status: 'success',
+          inputObj: { model: mediaCfg.sttModel },
+          outputObj: { segments: segments.length },
+          durationMs: Date.now() - t1,
+        });
+      }
+
+      if (segments.length === 0) {
+        throw new Error('Transcript is empty; cannot detect clip timestamps.');
+      }
+
+      currentJob = {
+        ...currentJob,
+        transcriptSource,
+        transcriptSegments: segments,
+      };
+      signal = this.db.updateSignal(signal.id, { videoJob: currentJob })!;
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+
+      // 3. LLM Clip Detection
+      const t2 = Date.now();
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: 'llm_clip_detect',
+        status: 'running',
+        inputObj: {
+          profile: profile.name,
+          model: profile.model,
+          targetClipCount: input.targetClipCount,
+        },
+      });
+
+      const assistantMsg = this.db.createChatMessage({
+        signalId: signal.id,
+        role: 'assistant',
+        content: '',
+        modelUsed: profile.model,
+      });
+      this.wsHub.broadcast({ type: 'chat:start', payload: { message: assistantMsg } });
+
+      const controller = new AbortController();
+      this.activeAborts.set(signal.id, controller);
+      let streamedText = '';
+
+      const systemPrompt = this.skillsManager.buildSystemPrompt(
+        `${profile.systemPrompt}\n\nYou are also acting as a short-form video editor selecting viral clip timestamps.`
+      );
+      const userPrompt = `Select the top ${input.targetClipCount} short-form clip segments (each between ${input.minClipSec}s and ${input.maxClipSec}s) from this transcript.
+Video title: ${signal.title ?? initialTitle}
+Duration: ${currentJob.durationSec ?? 'unknown'} seconds
+Aspect ratio target: ${currentJob.aspectRatio}
+
+Return a fenced \`\`\`json\`\`\` array FIRST with exact schema:
+[
+  {
+    "title": "Punchy hook title under 60 chars",
+    "startSec": 12.5,
+    "endSec": 48.0,
+    "score": 92,
+    "hookReason": "Why this moment grabs attention"
+  }
+]
+
+After the JSON block, add a concise markdown summary explaining why each clip works.
+
+Timestamped transcript:
+${formatTranscriptForLlm(segments)}`;
+
+      const apiKey = this.vault.getLlmKey(profile.id) ?? '';
+      try {
+        const { fullText } = await streamCompletion({
+          profile,
+          apiKey,
+          systemPrompt,
+          messages: [{ role: 'user', content: userPrompt }],
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            streamedText += chunk;
+            this.wsHub.broadcast({
+              type: 'chat:chunk',
+              payload: { signalId: signal.id, messageId: assistantMsg.id, chunk },
+            });
+          },
+          fetchImpl: this.fetchImpl,
+        });
+
+        const clips = parseClipsFromLlm(fullText, currentJob.durationSec);
+        currentJob = { ...currentJob, clips };
+        this.db.updateChatMessageContent(assistantMsg.id, fullText);
+        this.recordToolStep({
+          signalId: signal.id,
+          stepName: 'llm_clip_detect',
+          status: 'success',
+          outputObj: { clipsFound: clips.length },
+          durationMs: Date.now() - t2,
+        });
+
+        signal = this.db.updateSignal(signal.id, {
+          status: 'completed',
+          verdict: clips.length > 0 ? 'BULLISH' : 'NEUTRAL',
+          videoJob: currentJob,
+        })!;
+        this.wsHub.broadcast({
+          type: 'chat:done',
+          payload: { signalId: signal.id, messageId: assistantMsg.id, content: fullText },
+        });
+        this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+        return signal;
+      } catch (err) {
+        if (controller.signal.aborted) {
+          const partial = streamedText.trim()
+            ? `${streamedText}\n\n_[Stopped by user]_`
+            : '_[Stopped by user]_';
+          const clips = parseClipsFromLlm(streamedText, currentJob.durationSec);
+          currentJob = { ...currentJob, clips };
+          this.db.updateChatMessageContent(assistantMsg.id, partial);
+          this.recordToolStep({
+            signalId: signal.id,
+            stepName: 'llm_clip_detect',
+            status: 'skipped',
+            outputObj: { reason: 'Stopped by user', clipsFound: clips.length },
+            durationMs: Date.now() - t2,
+          });
+          signal = this.db.updateSignal(signal.id, {
+            status: clips.length > 0 ? 'completed' : 'pending',
+            videoJob: currentJob,
+          })!;
+          this.wsHub.broadcast({
+            type: 'chat:done',
+            payload: { signalId: signal.id, messageId: assistantMsg.id, content: partial },
+          });
+          this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+          return signal;
+        }
+        throw err;
+      } finally {
+        if (this.activeAborts.get(signal.id) === controller) {
+          this.activeAborts.delete(signal.id);
+        }
+      }
+    } catch (err) {
+      const safeError = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.vault.getAllKnownSecrets()
+      );
+      this.recordToolStep({
+        signalId: signal.id,
+        stepName: 'llm_clip_detect',
+        status: 'error',
+        errorMessage: safeError,
+      });
+      signal = this.db.updateSignal(signal.id, {
+        status: 'error',
+        filterReason: safeError,
+      })!;
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+      return signal;
+    }
+  }
+
+  async renderClip(signalId: string, clipId: string): Promise<SignalRecord> {
+    let signal = this.db.getSignal(signalId);
+    if (!signal || signal.agentType !== 'video_clip' || !signal.videoJob) {
+      throw new Error('Video clip job not found');
+    }
+    let job = signal.videoJob;
+    const clipIdx = job.clips.findIndex((c) => c.id === clipId);
+    if (clipIdx === -1) {
+      throw new Error('Clip candidate not found');
+    }
+
+    const mediaCfg = this.db.getMediaSettings();
+    const jobWorkDir = path.join(this.mediaDir, 'jobs', signal.id);
+    const clipsOutDir = path.join(this.mediaDir, 'clips', signal.id);
+    fs.mkdirSync(clipsOutDir, { recursive: true });
+
+    const setClipState = (patch: Partial<VideoClipCandidate>) => {
+      const clips = [...job.clips];
+      clips[clipIdx] = { ...clips[clipIdx], ...patch };
+      job = { ...job, clips };
+      signal = this.db.updateSignal(signalId, { videoJob: job })!;
+      this.wsHub.broadcast({ type: 'signal:updated', payload: { signal } });
+    };
+
+    setClipState({ status: 'rendering', errorMessage: null });
+
+    const started = Date.now();
+    this.recordToolStep({
+      signalId,
+      stepName: 'ffmpeg_render',
+      status: 'running',
+      inputObj: { clip: job.clips[clipIdx].title, aspectRatio: job.aspectRatio },
+    });
+
+    try {
+      if (!job.sourceVideoPath) {
+        if (job.sourceType !== 'youtube') {
+          throw new Error('Source video file is missing');
+        }
+        const downloaded = await this.runner.downloadYoutubeVideo(
+          mediaCfg.ytDlpPath,
+          job.sourceInput,
+          jobWorkDir
+        );
+        const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, downloaded);
+        job = {
+          ...job,
+          sourceVideoPath: downloaded,
+          durationSec: probe.durationSec ?? job.durationSec,
+          width: probe.width,
+          height: probe.height,
+        };
+      }
+
+      const clip = job.clips[clipIdx];
+      let srtPath: string | null = null;
+      if (job.burnSubtitles && job.transcriptSegments.length > 0) {
+        const srtContent = segmentsToSrt(job.transcriptSegments, clip.startSec, clip.endSec);
+        if (srtContent.trim()) {
+          srtPath = path.join(clipsOutDir, `${clip.id}.srt`);
+          fs.writeFileSync(srtPath, srtContent, 'utf8');
+        }
+      }
+
+      const sourceVideoPath = job.sourceVideoPath;
+      if (!sourceVideoPath) {
+        throw new Error('Source video file is unavailable');
+      }
+
+      const outputFilename = `${clip.id}.mp4`;
+      const outPath = path.join(clipsOutDir, outputFilename);
+      await this.runner.renderClip(mediaCfg.ffmpegPath, {
+        sourceVideoPath,
+        outPath,
+        startSec: clip.startSec,
+        endSec: clip.endSec,
+        aspectRatio: job.aspectRatio,
+        srtPath,
+      });
+
+      setClipState({ status: 'ready', outputFilename, errorMessage: null });
+      this.recordToolStep({
+        signalId,
+        stepName: 'ffmpeg_render',
+        status: 'success',
+        inputObj: { clip: clip.title },
+        outputObj: { outputFilename, aspectRatio: job.aspectRatio },
+        durationMs: Date.now() - started,
+      });
+      return signal;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setClipState({ status: 'error', errorMessage: msg });
+      this.recordToolStep({
+        signalId,
+        stepName: 'ffmpeg_render',
+        status: 'error',
+        errorMessage: msg,
+        durationMs: Date.now() - started,
+      });
+      throw err;
+    }
+  }
+
+  async renderAllClips(signalId: string): Promise<SignalRecord> {
+    const signal = this.db.getSignal(signalId);
+    if (!signal || !signal.videoJob) {
+      throw new Error('Video clip job not found');
+    }
+    let latest = signal;
+    for (const clip of signal.videoJob.clips) {
+      if (clip.status !== 'ready') {
+        latest = await this.renderClip(signalId, clip.id);
+      }
+    }
+    return latest;
+  }
+
+  getClipFilePath(signalId: string, clipId: string): { filePath: string; title: string } {
+    const signal = this.db.getSignal(signalId);
+    if (!signal || !signal.videoJob) throw new Error('Video job not found');
+    const clip = signal.videoJob.clips.find((c) => c.id === clipId);
+    if (!clip || !clip.outputFilename) throw new Error('Rendered clip not found');
+    const clipsOutDir = path.resolve(this.mediaDir, 'clips', signalId);
+    const filePath = path.resolve(clipsOutDir, path.basename(clip.outputFilename));
+    if (!fs.existsSync(filePath)) throw new Error('Clip file missing on disk');
+    return { filePath, title: clip.title };
+  }
+}

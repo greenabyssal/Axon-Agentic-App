@@ -2,12 +2,17 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppDatabase } from '../storage/db.js';
 import type { AnalysisOrchestrator } from '../pipeline/orchestrator.js';
+import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 
 export async function registerSignalsRoutes(
   app: FastifyInstance,
-  deps: { db: AppDatabase; orchestrator: AnalysisOrchestrator }
+  deps: {
+    db: AppDatabase;
+    orchestrator: AnalysisOrchestrator;
+    videoOrchestrator?: VideoClipOrchestrator;
+  }
 ): Promise<void> {
-  const { db, orchestrator } = deps;
+  const { db, orchestrator, videoOrchestrator } = deps;
 
   app.get<{ Querystring: { limit?: string } }>('/api/signals', async (req) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
@@ -57,7 +62,10 @@ export async function registerSignalsRoutes(
   });
 
   app.post<{ Params: { id: string } }>('/api/signals/:id/abort', async (req) => {
-    return { aborted: orchestrator.abortSignal(req.params.id) };
+    const aborted =
+      orchestrator.abortSignal(req.params.id) ||
+      Boolean(videoOrchestrator?.abortJob(req.params.id));
+    return { aborted };
   });
 
   app.post<{ Params: { id: string } }>('/api/signals/:id/chat', async (req, reply) => {

@@ -1,0 +1,171 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import type { FastifyInstance } from 'fastify';
+import {
+  MediaSettingsSchema,
+  VideoJobInputSchema,
+  type MediaSettingsPublic,
+} from '@agentapp/shared';
+import type { AppDatabase } from '../storage/db.js';
+import { maskSecret, type SecretVault } from '../storage/vault.js';
+import type { MediaRunner } from '../media/runner.js';
+import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
+
+const UPLOAD_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
+
+async function toPublicMediaSettings(
+  db: AppDatabase,
+  vault: SecretVault,
+  runner: MediaRunner
+): Promise<MediaSettingsPublic> {
+  const cfg = db.getMediaSettings();
+  const key = vault.getSttKey();
+  const [ffmpeg, ffprobe, ytDlp] = await Promise.all([
+    runner.checkBinary(cfg.ffmpegPath, ['-version']),
+    runner.checkBinary(cfg.ffprobePath, ['-version']),
+    runner.checkBinary(cfg.ytDlpPath, ['--version']),
+  ]);
+  return {
+    ...cfg,
+    hasSttApiKey: Boolean(key),
+    sttApiKeyPreview: maskSecret(key),
+    binaries: { ffmpeg, ffprobe, ytDlp },
+  };
+}
+
+export async function registerMediaRoutes(
+  app: FastifyInstance,
+  deps: {
+    db: AppDatabase;
+    vault: SecretVault;
+    runner: MediaRunner;
+    videoOrchestrator: VideoClipOrchestrator;
+    mediaDir: string;
+  }
+): Promise<void> {
+  const { db, vault, runner, videoOrchestrator, mediaDir } = deps;
+
+  app.get('/api/media/settings', async () => {
+    return toPublicMediaSettings(db, vault, runner);
+  });
+
+  app.put('/api/media/settings', async (req, reply) => {
+    const parsed = MediaSettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid media settings' });
+    }
+    const { sttApiKey, ...rest } = parsed.data;
+    db.updateMediaSettings(rest);
+    if (sttApiKey) {
+      vault.setSttKey(sttApiKey);
+    }
+    return toPublicMediaSettings(db, vault, runner);
+  });
+
+  app.post('/api/media/upload', async (req, reply) => {
+    if (!req.isMultipart()) {
+      return reply.code(400).send({ error: 'Multipart file upload required' });
+    }
+    const file = await req.file();
+    if (!file) {
+      return reply.code(400).send({ error: 'No video file uploaded' });
+    }
+    const ext = path.extname(file.filename || '').toLowerCase();
+    if (!UPLOAD_EXTS.has(ext)) {
+      return reply.code(400).send({
+        error: `Unsupported video extension. Allowed: ${[...UPLOAD_EXTS].join(', ')}`,
+      });
+    }
+    const safeStem =
+      path
+        .basename(file.filename, ext)
+        .replace(/[^a-zA-Z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || 'video';
+    const storedName = `${crypto.randomUUID().slice(0, 8)}-${safeStem}${ext}`;
+    const uploadsDir = path.join(path.resolve(mediaDir), 'uploads');
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    const dest = path.join(uploadsDir, storedName);
+    await pipeline(file.file, fs.createWriteStream(dest));
+    const stat = fs.statSync(dest);
+    return reply.code(201).send({
+      filename: storedName,
+      originalName: file.filename,
+      sizeBytes: stat.size,
+    });
+  });
+
+  app.post('/api/video-jobs', async (req, reply) => {
+    const parsed = VideoJobInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid video job' });
+    }
+    try {
+      const job = await videoOrchestrator.startVideoJob(parsed.data);
+      return reply.code(201).send(job);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { id: string; clipId: string } }>(
+    '/api/video-jobs/:id/clips/:clipId/render',
+    async (req, reply) => {
+      try {
+        return await videoOrchestrator.renderClip(req.params.id, req.params.clipId);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  app.post<{ Params: { id: string } }>('/api/video-jobs/:id/render-all', async (req, reply) => {
+    try {
+      return await videoOrchestrator.renderAllClips(req.params.id);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get<{ Params: { id: string; clipId: string }; Querystring: { download?: string } }>(
+    '/api/video-jobs/:id/clips/:clipId/file',
+    async (req, reply) => {
+      try {
+        const { filePath, title } = videoOrchestrator.getClipFilePath(
+          req.params.id,
+          req.params.clipId
+        );
+        const stat = fs.statSync(filePath);
+        const safeName = `${title.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 48) || 'clip'}.mp4`;
+
+        reply.header('Accept-Ranges', 'bytes');
+        reply.header('Content-Type', 'video/mp4');
+        if (req.query.download === '1') {
+          reply.header('Content-Disposition', `attachment; filename="${safeName}"`);
+        }
+
+        const range = req.headers.range;
+        if (range) {
+          const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+          if (match) {
+            const start = match[1] ? Number(match[1]) : 0;
+            const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+            if (start <= end && start < stat.size) {
+              reply.code(206);
+              reply.header('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+              reply.header('Content-Length', end - start + 1);
+              return reply.send(fs.createReadStream(filePath, { start, end }));
+            }
+          }
+        }
+
+        reply.header('Content-Length', stat.size);
+        return reply.send(fs.createReadStream(filePath));
+      } catch (err) {
+        return reply.code(404).send({ error: err instanceof Error ? err.message : 'Clip not found' });
+      }
+    }
+  );
+}
