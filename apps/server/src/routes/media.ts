@@ -15,7 +15,11 @@ import type { MediaRunner } from '../media/runner.js';
 import { resolveGeminiAudioKey } from '../media/audioGenerator.js';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 
-const UPLOAD_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
+// Videos for Clipper jobs, and music / sound files sent in chat for clip audio mixing.
+const UPLOAD_EXTS = new Set([
+  '.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi',
+  '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac',
+]);
 
 async function toPublicMediaSettings(
   db: AppDatabase,
@@ -78,12 +82,12 @@ export async function registerMediaRoutes(
     }
     const file = await req.file();
     if (!file) {
-      return reply.code(400).send({ error: 'No video file uploaded' });
+      return reply.code(400).send({ error: 'No file uploaded' });
     }
     const ext = path.extname(file.filename || '').toLowerCase();
     if (!UPLOAD_EXTS.has(ext)) {
       return reply.code(400).send({
-        error: `Unsupported video extension. Allowed: ${[...UPLOAD_EXTS].join(', ')}`,
+        error: `Unsupported file type. Allowed: ${[...UPLOAD_EXTS].join(', ')}`,
       });
     }
     const safeStem =

@@ -304,6 +304,7 @@ export class AnalysisOrchestrator {
   private readonly videoOrchestrator?: VideoClipOrchestrator;
   private readonly webClient?: WebClient;
   private readonly videoSearchRoots?: string[];
+  private readonly audioSearchRoots?: string[];
   private readonly attachments?: AttachmentStore;
   private readonly mcpDiscoveryEnv?: DiscoveryEnv;
   private readonly chatAudio?: ChatAudioDeps;
@@ -324,6 +325,8 @@ export class AnalysisOrchestrator {
     webClient?: WebClient;
     /** Folders find_local_videos scans (default: Downloads, Videos, Desktop, Axon media). */
     videoSearchRoots?: string[];
+    /** Folders find_local_audio scans (default: Music, Downloads, Desktop, Axon audio). */
+    audioSearchRoots?: string[];
     /** Chat image storage; without it, image attachments are refused. */
     attachments?: AttachmentStore;
     /** Overrides where find_mcp_configs looks (tests). */
@@ -341,6 +344,7 @@ export class AnalysisOrchestrator {
     this.videoOrchestrator = deps.videoOrchestrator;
     this.webClient = deps.webClient;
     this.videoSearchRoots = deps.videoSearchRoots;
+    this.audioSearchRoots = deps.audioSearchRoots;
     this.attachments = deps.attachments;
     this.mcpDiscoveryEnv = deps.mcpDiscoveryEnv;
     this.chatAudio = deps.chatAudio;
@@ -947,12 +951,13 @@ export class AnalysisOrchestrator {
               video: this.videoOrchestrator,
               provenance: this.localVideoProvenance,
               roots: this.videoSearchRoots,
+              audioRoots: this.audioSearchRoots,
             }),
           ]
         : []),
       ...(signal.agentType === 'chat' && this.chatAudio ? buildChatAudioTools(this.chatAudio) : []),
       ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
-        ? buildClipperTools(this.videoOrchestrator)
+        ? buildClipperTools(this.videoOrchestrator, this.localVideoProvenance)
         : []),
       ...buildWebTools({ provenance: this.webProvenance, client: this.webClient }),
       ...enabledTools.map(registeredToolHandler),
@@ -1009,7 +1014,8 @@ export class AnalysisOrchestrator {
 4. To change clips use the tools, not the JSON array: edit_clip (start/end/title), add_clip, remove_clip. Find real timestamps with search_transcript first; never invent them.
 5. For the look of a clip ("bikin kayak Shorts gaming", "facecam di atas", "caption per kata", "kasih judul", "zoom") call set_clip_style. split_facecam needs the facecam box: call preview_frame, ask the user which grid cells hold the facecam (unless they already said), then set facecam. After style or timing changes, call render_clips when the user wants the video.
 6. To clip a different video from here, call start_video_clip_job with the link, the "📎 Video:" path, or a path from find_local_videos; it opens as its own Clipper session. Find a video file the user names with find_local_videos (never say you cannot see their folders), and download/study a reference YouTube video with download_youtube_video.
-7. Only claim abilities your tools have. You cannot add B-roll, stickers, transitions, speed ramps or merge clips yet: say so plainly instead of promising them.`
+7. For the user's OWN music or sound effects ("pakai lagu di folder Music", "pakai sfx boom.wav", a "📎 Audio:" attachment) call find_local_audio when you need the path, then mix_clip_audio with bgmFile / sfxFiles (atSec counted from the clip start). Never generate Lyria BGM when they gave their own song. Each mix starts from the clean render, so include every sound the clip should keep.
+8. Only claim abilities your tools have. You cannot add B-roll, stickers, transitions, speed ramps or merge clips yet: say so plainly instead of promising them.`
           : '';
     let useNativeTools = toolHandlers.length > 0 && profile.toolMode !== 'text';
     const toolProtocolFor = (native: boolean) =>

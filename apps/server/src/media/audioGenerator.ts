@@ -34,8 +34,10 @@ export interface MixVideoAudioInput {
   outPath: string;
   bgmPath?: string;
   bgmVolumeDb?: number;
+  /** Start the BGM file at this second (skip a song intro). */
+  bgmStartSec?: number;
   duckVoice?: boolean;
-  sfxEvents?: Array<{ atSec: number; path: string }>;
+  sfxEvents?: Array<{ atSec: number; path: string; volumeDb?: number }>;
   ffmpegPath?: string;
   ffprobePath?: string;
 }
@@ -117,12 +119,13 @@ export class AudioGeneratorBridge {
     const args = ['mix', '--video', input.videoPath, '--out', input.outPath];
     if (input.bgmPath) args.push('--bgm', input.bgmPath);
     if (input.bgmVolumeDb !== undefined) args.push('--bgm-db', String(input.bgmVolumeDb));
+    if (input.bgmStartSec && input.bgmStartSec > 0) args.push('--bgm-start', String(input.bgmStartSec));
     if (input.duckVoice === false) args.push('--no-duck');
     if (input.ffmpegPath) args.push('--ffmpeg', input.ffmpegPath);
     if (input.ffprobePath) args.push('--ffprobe', input.ffprobePath);
     if (input.sfxEvents && input.sfxEvents.length > 0) {
-      const encoded = input.sfxEvents.map((ev) => `${ev.atSec}:${ev.path}`).join(',');
-      args.push('--sfx', encoded);
+      // JSON, not "sec:path,sec:path": user files may have commas in their names.
+      args.push('--sfx-json', JSON.stringify(input.sfxEvents));
     }
     return this.runCommand(args);
   }

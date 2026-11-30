@@ -104,6 +104,20 @@ export async function runFfmpeg(args, ffmpegPath = 'ffmpeg', timeoutMs = 120_000
   });
 }
 
+async function mediaDurationSec(filePath, ffprobePath = 'ffprobe') {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobePath,
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path.resolve(filePath)],
+      { timeout: 15_000, windowsHide: true }
+    );
+    const n = Number(stdout.trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 async function hasAudioStream(videoPath, ffprobePath = 'ffprobe') {
   try {
     const { stdout } = await execFileAsync(
@@ -502,6 +516,7 @@ export async function mixVideoAudio({
   sfxEvents = [],
   outPath,
   bgmVolumeDb = -18,
+  bgmStartSec = 0,
   sfxVolumeDb = -6,
   duckVoice = true,
   ffmpegPath = 'ffmpeg',
@@ -530,16 +545,24 @@ export async function mixVideoAudio({
     if (!fs.existsSync(bgmPath)) {
       throw new Error(`BGM file not found: ${bgmPath}`);
     }
+    // Start the song at bgmStartSec (skip an intro), loop it under the whole clip.
+    if (bgmStartSec > 0) args.push('-ss', String(bgmStartSec));
     args.push('-stream_loop', '-1', '-i', path.resolve(bgmPath));
     const bgmVol = dbToLinear(bgmVolumeDb).toFixed(4);
+    // Soft start and end so a looped or cut song never starts/stops abruptly.
+    const videoDur = await mediaDurationSec(videoPath, ffprobePath);
+    const fades =
+      videoDur && videoDur > 2.5
+        ? `,afade=t=in:st=0:d=0.6,afade=t=out:st=${(videoDur - 1.2).toFixed(2)}:d=1.2`
+        : '';
     if (sourceHasAudio && duckVoice) {
       filterParts.push(
-        `[${inputIdx}:a]volume=${bgmVol}[bgm_att]`,
+        `[${inputIdx}:a]volume=${bgmVol}${fades}[bgm_att]`,
         `[bgm_att][0:a]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=350[bgm_ducked]`
       );
       mixLabels.push('[bgm_ducked]');
     } else {
-      filterParts.push(`[${inputIdx}:a]volume=${bgmVol}[bgm_att]`);
+      filterParts.push(`[${inputIdx}:a]volume=${bgmVol}${fades}[bgm_att]`);
       mixLabels.push('[bgm_att]');
     }
     inputIdx++;
@@ -652,7 +675,10 @@ async function runCli() {
   }
 
   if (command === 'mix') {
-    const sfxEvents = flags.sfx
+    // --sfx-json '[{"atSec":1.2,"path":"C:\\a, b.wav","volumeDb":-4}]' survives commas in file names.
+    const sfxEvents = flags['sfx-json']
+      ? JSON.parse(flags['sfx-json'])
+      : flags.sfx
       ? flags.sfx
           .split(',')
           .map((item) => item.trim())
@@ -670,6 +696,7 @@ async function runCli() {
       sfxEvents,
       outPath: flags.out || './mixed.mp4',
       bgmVolumeDb: flags['bgm-db'] ? Number(flags['bgm-db']) : -18,
+      bgmStartSec: flags['bgm-start'] ? Number(flags['bgm-start']) : 0,
       duckVoice: flags['no-duck'] !== 'true',
       ffmpegPath: flags.ffmpeg || 'ffmpeg',
       ffprobePath: flags.ffprobe || 'ffprobe',

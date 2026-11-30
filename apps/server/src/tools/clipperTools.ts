@@ -1,6 +1,8 @@
 import type { ClipStyle, VideoClipCandidate } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
+import path from 'node:path';
 import { searchTranscript, snapToTranscript } from '../media/subtitles.js';
+import { AUDIO_FILE_EXTS, isUserProvidedFile, type LocalVideoProvenance } from './localVideoTools.js';
 import type { ToolContext, ToolHandler, ToolOutcome } from './registry.js';
 
 /**
@@ -59,7 +61,11 @@ function ffmpegMissing(ctx: ToolContext): ToolOutcome | null {
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
+export function buildClipperTools(
+  video: VideoClipOrchestrator,
+  /** Files found by find_local_audio / find_local_videos in this session may be mixed. */
+  provenance?: LocalVideoProvenance
+): ToolHandler[] {
   const renderClipsTool: ToolHandler = {
     spec: {
       name: 'render_clips',
@@ -143,7 +149,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     spec: {
       name: 'mix_clip_audio',
       description:
-        'Mix SFX (free, local) and optionally AI BGM into one RENDERED clip of this Clipper job (same as the "Mix BGM + SFX" / "Add SFX (Free)" buttons). includeBgm calls Google Lyria with the user\'s own Gemini key and uses their quota: set it to true only when the user asked for music/BGM.',
+        'Mix audio into one RENDERED clip of this Clipper job (same as the "Mix BGM + SFX" / "Add SFX (Free)" buttons). Sources: the user\'s own files (bgmFile = a music file, looped/cut to the clip with fades and voice ducking; sfxFiles = sound files at seconds from the clip start; find them with find_local_audio or use a path the user sent/attached), built-in SFX presets (includeSfx), or AI BGM (includeBgm: Google Lyria on the user\'s Gemini quota, only when they asked for generated music). Each mix starts again from the clean render, so pass everything the clip should have.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -151,6 +157,22 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
           includeSfx: { type: 'boolean', description: 'Add the planned SFX cues (default true)' },
           includeBgm: { type: 'boolean', description: 'Generate AI BGM with Lyria (default false)' },
           bgmPrompt: { type: 'string', description: 'Optional BGM prompt; defaults to the clip audio plan' },
+          bgmFile: { type: 'string', description: 'Path of a local music file to use as BGM (replaces Lyria)' },
+          bgmStartSec: { type: 'number', description: 'Start the music file at this second (skip an intro)' },
+          bgmVolumeDb: { type: 'number', description: 'BGM level, default -18 (quieter: -24, louder: -12)' },
+          sfxFiles: {
+            type: 'array',
+            description: 'Local sound effects: [{file, atSec, volumeDb?}], atSec relative to the clip start',
+            items: {
+              type: 'object',
+              properties: {
+                file: { type: 'string' },
+                atSec: { type: 'number' },
+                volumeDb: { type: 'number' },
+              },
+              required: ['file', 'atSec'],
+            },
+          },
         },
         required: ['clipId'],
       },
@@ -175,13 +197,50 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       const missing = ffmpegMissing(ctx);
       if (missing) return missing;
 
-      const includeSfx = args.includeSfx !== false;
-      const includeBgm = args.includeBgm === true;
+      const bgmFile = typeof args.bgmFile === 'string' && args.bgmFile.trim() ? args.bgmFile.trim() : undefined;
+      const sfxFiles = Array.isArray(args.sfxFiles)
+        ? (args.sfxFiles as Array<Record<string, unknown>>).map((s) => ({
+            file: String(s.file ?? '').trim(),
+            atSec: Number(s.atSec),
+            volumeDb: s.volumeDb === undefined ? undefined : Number(s.volumeDb),
+          }))
+        : [];
+      // Own files: only ones the user named/attached, a find tool returned, or Axon made.
+      for (const f of [...(bgmFile ? [bgmFile] : []), ...sfxFiles.map((s) => s.file)]) {
+        if (!AUDIO_FILE_EXTS.has(path.extname(f).toLowerCase())) {
+          return { observation: `"${f}" is not an audio file (${[...AUDIO_FILE_EXTS].join(', ')}). Nothing was mixed.`, isError: true };
+        }
+        if (!isUserProvidedFile(ctx, f, provenance, video.getMediaDir())) {
+          return {
+            observation: `Not mixed: "${f}" was not sent by the user or found in this session. Call find_local_audio first, or ask the user for the file. Nothing was mixed.`,
+            isError: true,
+          };
+        }
+      }
+      // With the user's own files, presets are only added when asked for explicitly.
+      const ownFiles = Boolean(bgmFile) || sfxFiles.length > 0;
+      const includeSfx = ownFiles ? args.includeSfx === true : args.includeSfx !== false;
+      const includeBgm = !bgmFile && args.includeBgm === true;
       const bgmPrompt = typeof args.bgmPrompt === 'string' ? args.bgmPrompt : undefined;
+      const bgmVolumeDb =
+        args.bgmVolumeDb === undefined ? undefined : Math.max(-40, Math.min(0, Number(args.bgmVolumeDb)));
       try {
-        await video.mixClipAudio(ctx.signalId, clip.id, { includeSfx, includeBgm, bgmPrompt });
+        await video.mixClipAudio(ctx.signalId, clip.id, {
+          includeSfx,
+          includeBgm,
+          bgmPrompt,
+          bgmFile,
+          bgmStartSec: args.bgmStartSec === undefined ? undefined : Math.max(0, Number(args.bgmStartSec)),
+          bgmVolumeDb,
+          sfxFiles,
+        });
+        const parts = [
+          bgmFile ? `BGM from ${path.basename(bgmFile)}` : `AI BGM ${includeBgm ? 'on' : 'off'}`,
+          sfxFiles.length ? `${sfxFiles.length} own SFX` : '',
+          `preset SFX ${includeSfx ? 'on' : 'off'}`,
+        ].filter(Boolean);
         return {
-          observation: `${clipLabel(job.clips, clip)}: audio mixed (SFX ${includeSfx ? 'on' : 'off'}, BGM ${includeBgm ? 'on' : 'off'}). File updated in place: ${clip.outputFilename}.`,
+          observation: `${clipLabel(job.clips, clip)}: audio mixed (${parts.join(', ')}). File updated in place: ${clip.outputFilename}.`,
         };
       } catch (err) {
         return { observation: `${clipLabel(job.clips, clip)}: mix failed: ${errText(err)}`, isError: true };

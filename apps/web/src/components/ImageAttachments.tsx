@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
-import { Film, Loader2, Paperclip, X } from 'lucide-react';
+import { Film, Loader2, Music2, Paperclip, X } from 'lucide-react';
 import { MAX_ATTACHMENT_BYTES, MAX_CHAT_ATTACHMENTS, type ChatAttachment } from '@agentapp/shared';
 import { api } from '../lib/api';
 
@@ -8,12 +8,20 @@ const VIDEO_EXTS = ['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'];
 /** Same cap as the server's multipart limit for /api/media/upload. */
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 
-const isVideoFile = (f: File) =>
-  f.type.startsWith('video/') || VIDEO_EXTS.some((ext) => f.name.toLowerCase().endsWith(ext));
+const AUDIO_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac'];
+
+const hasExt = (f: File, exts: string[]) => exts.some((ext) => f.name.toLowerCase().endsWith(ext));
+/** Videos and music/sound files are uploaded to Axon's media folder and named in the message. */
+const mediaKindOf = (f: File): 'video' | 'audio' | null =>
+  f.type.startsWith('video/') || hasExt(f, VIDEO_EXTS)
+    ? 'video'
+    : f.type.startsWith('audio/') || hasExt(f, AUDIO_EXTS)
+      ? 'audio'
+      : null;
 
 interface PendingImage {
   localId: string;
-  kind: 'image' | 'video';
+  kind: 'image' | 'video' | 'audio';
   name: string;
   sizeBytes: number;
   /** Server path of an uploaded video (named in the message so Axon can clip it). */
@@ -46,7 +54,8 @@ export function useImageAttachments() {
     const room = MAX_CHAT_ATTACHMENTS - imagesRef.current.filter((i) => i.kind === 'image').length;
     const picked: File[] = [];
     for (const f of files) {
-      if (isVideoFile(f)) {
+      const mediaKind = mediaKindOf(f);
+      if (mediaKind) {
         if (f.size > MAX_VIDEO_BYTES) {
           setNotice(`${f.name} is larger than ${MAX_VIDEO_BYTES / 1024 / 1024} MB`);
           continue;
@@ -54,7 +63,7 @@ export function useImageAttachments() {
         const localId = crypto.randomUUID();
         setImages((prev) => [
           ...prev,
-          { localId, kind: 'video', name: f.name, sizeBytes: f.size, previewUrl: '', status: 'uploading' },
+          { localId, kind: mediaKind, name: f.name, sizeBytes: f.size, previewUrl: '', status: 'uploading' },
         ]);
         api
           .uploadVideoFile(f)
@@ -75,7 +84,7 @@ export function useImageAttachments() {
         continue;
       }
       if (!ACCEPTED.includes(f.type)) {
-        setNotice(`${f.name || 'File'}: only PNG, JPEG, WebP images or MP4/MOV/MKV/WebM videos`);
+        setNotice(`${f.name || 'File'}: only images (PNG/JPEG/WebP), videos (MP4/MOV/MKV/WebM) or audio (MP3/WAV/M4A/OGG/FLAC)`);
       } else if (f.size > MAX_ATTACHMENT_BYTES) {
         setNotice(`${f.name || 'Image'} is larger than ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
       } else if (picked.length >= room) {
@@ -147,7 +156,7 @@ export function useImageAttachments() {
       if ([...e.dataTransfer.items].some((it) => it.kind === 'file')) e.preventDefault();
     },
     onDrop: (e: DragEvent<HTMLElement>) => {
-      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/') || isVideoFile(f));
+      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/') || mediaKindOf(f));
       if (files.length > 0) {
         e.preventDefault();
         addFiles(files);
@@ -167,8 +176,11 @@ export function useImageAttachments() {
     readyIds: images.filter((i) => i.kind === 'image' && i.status === 'ready' && i.id).map((i) => i.id!),
     /** Lines appended to the message for uploaded videos (empty when there are none). */
     videoNote: images
-      .filter((i) => i.kind === 'video' && i.status === 'ready' && i.path)
-      .map((i) => `📎 Video: ${i.name} (${(i.sizeBytes / 1024 / 1024).toFixed(1)} MB) — ${i.path}`)
+      .filter((i) => i.kind !== 'image' && i.status === 'ready' && i.path)
+      .map(
+        (i) =>
+          `📎 ${i.kind === 'audio' ? 'Audio' : 'Video'}: ${i.name} (${(i.sizeBytes / 1024 / 1024).toFixed(1)} MB) — ${i.path}`
+      )
       .join('\n'),
   };
 }
@@ -195,9 +207,9 @@ export function ImageTray({
                 img.status === 'error' ? 'border-rose-500/60' : 'border-zinc-700'
               } bg-zinc-900`}
             >
-              {img.kind === 'video' ? (
+              {img.kind !== 'image' ? (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 p-1 text-zinc-400">
-                  <Film className="h-5 w-5" />
+                  {img.kind === 'audio' ? <Music2 className="h-5 w-5" /> : <Film className="h-5 w-5" />}
                   <span className="w-full truncate text-center text-[9px]">{img.name}</span>
                 </div>
               ) : (
@@ -236,7 +248,7 @@ export function AttachImageButton({ onFiles, disabled }: { onFiles: (files: File
       <input
         ref={inputRef}
         type="file"
-        accept={[...ACCEPTED, 'video/*', ...VIDEO_EXTS].join(',')}
+        accept={[...ACCEPTED, 'video/*', ...VIDEO_EXTS, 'audio/*', ...AUDIO_EXTS].join(',')}
         multiple
         hidden
         onChange={(e) => {
@@ -248,8 +260,8 @@ export function AttachImageButton({ onFiles, disabled }: { onFiles: (files: File
         type="button"
         disabled={disabled}
         onClick={() => inputRef.current?.click()}
-        aria-label="Attach image or video"
-        title="Attach image or video (or paste / drop a screenshot)"
+        aria-label="Attach image, video or audio"
+        title="Attach image, video or audio (or paste / drop a screenshot)"
         className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
       >
         <Paperclip className="h-4 w-4" />
