@@ -661,6 +661,49 @@ export class AppDatabase {
     return this.getSignal(id);
   }
 
+  /**
+   * Run once at startup: work that was in progress when Axon last closed can never finish, so
+   * it must not stay "analyzing" / "running" / "rendering" forever (it blocked the chat input
+   * and showed a spinner with nothing behind it). Chats go back to completed; jobs and
+   * analyses become errors the user can run again; clips mid-render become errors that
+   * render_clips redoes.
+   */
+  recoverInterruptedWork(): { signals: number; toolRuns: number; clips: number } {
+    const note = 'Interrupted: Axon was closed before this finished. Run it again.';
+    const toolRuns = Number(
+      this.db.prepare(`UPDATE tool_runs SET status = 'error', error_message = ? WHERE status = 'running'`).run(note).changes
+    );
+    let signals = 0;
+    let clips = 0;
+    const rows = this.db
+      .prepare(`SELECT * FROM signals WHERE status = 'analyzing' OR video_job_json LIKE '%"status":"rendering"%'`)
+      .all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const s = this.mapSignal(row);
+      const patch: Parameters<AppDatabase['updateSignal']>[1] = {};
+      if (s.status === 'analyzing') {
+        signals++;
+        if (s.agentType === 'chat') patch.status = 'completed';
+        else {
+          patch.status = 'error';
+          patch.filterReason = note;
+        }
+      }
+      if (s.videoJob?.clips.some((c) => c.status === 'rendering')) {
+        patch.videoJob = {
+          ...s.videoJob,
+          clips: s.videoJob.clips.map((c) => {
+            if (c.status !== 'rendering') return c;
+            clips++;
+            return { ...c, status: 'error' as const, outputFilename: null, errorMessage: note };
+          }),
+        };
+      }
+      if (Object.keys(patch).length > 0) this.updateSignal(s.id, patch);
+    }
+    return { signals, toolRuns, clips };
+  }
+
   getSignal(id: string): SignalRecord | null {
     const row = this.db.prepare('SELECT * FROM signals WHERE id = ?').get(id) as
       | Record<string, unknown>
