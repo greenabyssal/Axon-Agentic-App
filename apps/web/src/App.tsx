@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentType,
   CapabilitySummary,
@@ -34,6 +34,9 @@ const DEFAULT_FILTERS: FilterSettings = {
   minVolume24hUsd: 0,
   maxPairAgeHours: 0,
 };
+
+/** How often buffered streaming tokens are applied (~20 updates per second). */
+const CHUNK_FLUSH_MS = 50;
 
 const DEFAULT_TG_STATUS: TelegramStatus = {
   state: 'disconnected',
@@ -95,7 +98,34 @@ export function App() {
     void reloadAll().catch(() => {});
   }, [reloadAll]);
 
+  // Streaming tokens waiting to be applied (messageId -> text), flushed every CHUNK_FLUSH_MS.
+  const chunkBufferRef = useRef(new Map<string, string>());
+  const chunkTimerRef = useRef<number | null>(null);
+  const flushChunks = useCallback(() => {
+    chunkTimerRef.current = null;
+    const buf = chunkBufferRef.current;
+    if (buf.size === 0) return;
+    const pending = new Map(buf);
+    buf.clear();
+    setStreamingMessageId([...pending.keys()].at(-1)!);
+    setChatMessages((prev) =>
+      prev.map((m) => (pending.has(m.id) ? { ...m, content: m.content + pending.get(m.id)! } : m))
+    );
+  }, []);
+  /** chat:done / chat:error carry the final text, so buffered tokens for that message are dropped. */
+  const dropChunks = useCallback((messageId?: string) => {
+    if (messageId) chunkBufferRef.current.delete(messageId);
+    else chunkBufferRef.current.clear();
+  }, []);
+  useEffect(
+    () => () => {
+      if (chunkTimerRef.current !== null) window.clearTimeout(chunkTimerRef.current);
+    },
+    []
+  );
+
   useEffect(() => {
+    dropChunks();
     if (!selectedId) {
       setToolRuns([]);
       setChatMessages([]);
@@ -170,18 +200,18 @@ export function App() {
       }
       if (event.type === 'chat:chunk') {
         if (event.payload.signalId !== selectedId) return;
-        setStreamingMessageId(event.payload.messageId);
-        setChatMessages((prev) =>
-          prev.map((m) =>
-            m.id === event.payload.messageId
-              ? { ...m, content: m.content + event.payload.chunk }
-              : m
-          )
-        );
+        // Tokens arrive many times a second; apply them in batches so the whole app does not
+        // re-render per token (that made typing and clicks lag while Axon was answering).
+        const buf = chunkBufferRef.current;
+        buf.set(event.payload.messageId, (buf.get(event.payload.messageId) ?? '') + event.payload.chunk);
+        if (chunkTimerRef.current === null) {
+          chunkTimerRef.current = window.setTimeout(flushChunks, CHUNK_FLUSH_MS);
+        }
         return;
       }
       if (event.type === 'chat:done') {
         if (event.payload.signalId !== selectedId) return;
+        dropChunks(event.payload.messageId);
         setStreamingMessageId((cur) => (cur === event.payload.messageId ? null : cur));
         setChatMessages((prev) =>
           prev.map((m) =>
@@ -193,6 +223,7 @@ export function App() {
       }
       if (event.type === 'chat:error') {
         if (event.payload.signalId !== selectedId) return;
+        dropChunks(event.payload.messageId);
         setStreamingMessageId((cur) => (cur === event.payload.messageId ? null : cur));
         setChatMessages((prev) =>
           prev.map((m) =>
@@ -215,7 +246,7 @@ export function App() {
         });
       }
     },
-    [selectedId]
+    [selectedId, flushChunks, dropChunks]
   );
 
   const { connected } = useAgentWs(handleWsEvent);

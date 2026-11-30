@@ -51,7 +51,7 @@ export function VideoClipContext({
   const job = signal.videoJob;
   if (!job) {
     return (
-      <aside className="flex h-full items-center justify-center border-l border-zinc-800/80 bg-zinc-950/75 p-6 text-center text-xs text-zinc-500 backdrop-blur-md">
+      <aside className="flex h-full items-center justify-center border-l border-zinc-800/80 bg-zinc-950/90 p-6 text-center text-xs text-zinc-500">
         No video metadata available yet.
       </aside>
     );
@@ -69,7 +69,7 @@ export function VideoClipContext({
   };
 
   return (
-    <aside className="flex h-full flex-col overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/75 p-3.5 backdrop-blur-md">
+    <aside className="flex h-full flex-col overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/90 p-3.5">
       <div className="mb-3 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 className="truncate text-sm font-semibold text-zinc-100">
