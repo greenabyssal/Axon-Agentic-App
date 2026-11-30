@@ -3,6 +3,7 @@ import { Download, Film, Loader2, Music2, Play, Sparkles, Volume2 } from 'lucide
 import type { ClipStyle, MixClipAudioInput, SignalRecord, VideoClipCandidate } from '@agentapp/shared';
 import { api } from '../lib/api';
 import { formatDurationSec } from '../lib/format';
+import { FacecamPicker } from './FacecamPicker';
 
 const CAPTION_TEXT: Record<string, string> = {
   word_pop: 'Word captions',
@@ -143,18 +144,7 @@ export function VideoClipContext({
         </div>
       )}
 
-      {job.previewFrame && (
-        <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/40 p-2 text-xs">
-          <div className="mb-1 text-[11px] font-medium text-zinc-300">
-            Preview frame @ {formatDurationSec(job.previewFrame.atSec)} (grid 10x10: columns left to right, rows top to bottom)
-          </div>
-          <img
-            src={api.getPreviewFrameUrl(signal.id, job.previewFrame.atSec)}
-            alt="Source frame with a 10 by 10 grid"
-            className="w-full rounded border border-zinc-800"
-          />
-        </div>
-      )}
+      {(job.clips.length > 0 || job.previewFrame) && <FacecamPicker signal={signal} />}
 
       <div className="space-y-2.5">
         <h3 className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-zinc-400 uppercase">

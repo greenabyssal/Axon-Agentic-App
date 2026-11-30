@@ -4,6 +4,8 @@ import path from 'node:path';
 import {
   ClipAudioPlanSchema,
   ClipCutSchema,
+  ClipRectSchema,
+  type ClipRect,
   ClipStyleSchema,
   type ClipCut,
   type ClipPacing,
@@ -40,6 +42,7 @@ import {
 import { styledCanvas, type StyledRenderSpec } from './runner.js';
 import { describePlan, needsMultiCutRender, planClipEdit } from './editPlan.js';
 import { analyzeReferenceStyle, type ReferenceStyleReport } from './styleAnalyzer.js';
+import { detectFacecam, type FacecamGuess } from './facecamDetect.js';
 import { transcribeAudioWithStt } from './stt.js';
 import { resolveSignalLanguage, uiText } from '../pipeline/replyLanguage.js';
 
@@ -1101,6 +1104,70 @@ ${formatTranscriptForLlm(segments)}`;
     return { signal, filePath, atSec: at };
   }
 
+  /**
+   * Sets the facecam box for every clip (and the facecam split layout), e.g. from a box the user
+   * dragged on the preview frame. No model in between, so nothing gets misread.
+   */
+  setFacecam(signalId: string, rect: ClipRect): { signal: SignalRecord; changed: VideoClipCandidate[] } {
+    const parsed = ClipRectSchema.safeParse(rect);
+    if (!parsed.success) throw new Error(`Invalid facecam box: ${parsed.error.issues[0]?.message ?? 'bad value'}`);
+    const r = parsed.data;
+    if (r.x + r.w > 1.001 || r.y + r.h > 1.001) throw new Error('The facecam box must stay inside the frame.');
+    const { videoJob: job } = this.requireJob(signalId);
+    if (job.clips.length === 0) throw new Error('This job has no clips yet; wait for the clip list first.');
+    return this.setClipStyle(signalId, null, { layout: 'split_facecam', facecam: r });
+  }
+
+  /**
+   * Finds the facecam automatically (persistent overlay frame across moments of the video), saves
+   * it on every clip and shows a preview frame with the box so the user can check or redraw it.
+   */
+  async detectFacecamForJob(
+    signalId: string
+  ): Promise<{ signal: SignalRecord; guess: FacecamGuess | null; saved: boolean }> {
+    const initial = this.requireJob(signalId);
+    const jobWorkDir = path.join(this.mediaDir, 'jobs', signalId);
+    let job = initial.videoJob;
+    const sourcePatch = await this.ensureSource(job, jobWorkDir, { needSize: true });
+    if (sourcePatch) {
+      job = { ...job, ...sourcePatch };
+      this.patchClip(signalId, null, {}, sourcePatch);
+    }
+    const dur = job.durationSec && job.durationSec > 0 ? job.durationSec : null;
+    // Sample inside the clips (the moments that will be cut) when there are any, else the whole video.
+    const ranges = job.clips.length > 0 ? job.clips.map((c) => [c.startSec, c.endSec] as const) : [[0, dur ?? 60] as const];
+    const total = ranges.reduce((s, [a, b]) => s + Math.max(0, b - a), 0);
+    const times: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      let t = (total * (i + 0.5)) / 12;
+      for (const [a, b] of ranges) {
+        if (t <= b - a) {
+          times.push(a + t);
+          break;
+        }
+        t -= b - a;
+      }
+    }
+    const cfg = this.db.getMediaSettings();
+    const guess = await detectFacecam(this.runner, cfg.ffmpegPath, job.sourceVideoPath!, { width: job.width!, height: job.height! }, times);
+    let saved = false;
+    if (guess && job.clips.length > 0) {
+      try {
+        this.setFacecam(signalId, guess.rect);
+        saved = true;
+      } catch {
+        saved = false; // a clip is rendering right now; the guess is still returned
+      }
+    }
+    // A frame from inside the first clip, so the box can be checked against the picture.
+    const { signal } = await this.extractPreviewFrame(signalId, times[0] ?? 0);
+    return { signal, guess, saved };
+  }
+
+  getJob(signalId: string): VideoJobSnapshot {
+    return this.requireJob(signalId).videoJob;
+  }
+
   getPreviewFramePath(signalId: string): string {
     const { videoJob: job } = this.requireJob(signalId);
     if (!job.previewFrame) throw new Error('No preview frame yet');
@@ -1166,7 +1233,7 @@ ${formatTranscriptForLlm(segments)}`;
         fs.rmSync(path.join(clipsOutDir, `${clip.id}.raw.mp4`), { force: true });
         if (style.layout === 'split_facecam' && !style.facecam) {
           throw new Error(
-            'Layout split_facecam needs the facecam position. Run preview_frame, then set_clip_style with facecam {x,y,w,h} (fractions of the frame).'
+            'Layout split_facecam needs the facecam position. Run detect_facecam, or drag a box around the facecam on the preview frame in the clip panel.'
           );
         }
         const spec: StyledRenderSpec = {

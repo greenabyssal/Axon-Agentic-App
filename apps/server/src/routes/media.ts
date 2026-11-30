@@ -160,6 +160,47 @@ export async function registerMediaRoutes(
     }
   );
 
+  // Grab a source frame for the clip panel (to check or draw the facecam box).
+  app.post<{ Params: { id: string }; Body: { atSec?: number } }>('/api/video-jobs/:id/preview-frame', async (req, reply) => {
+    try {
+      const at = Number(req.body?.atSec);
+      const job = videoOrchestrator.getJob(req.params.id);
+      const fallback = job.clips[0] ? job.clips[0].startSec + Math.min(2, (job.clips[0].endSec - job.clips[0].startSec) / 2) : 0;
+      const { signal } = await videoOrchestrator.extractPreviewFrame(req.params.id, Number.isFinite(at) ? at : fallback);
+      return signal;
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // The user dragged a box around the facecam on the preview frame.
+  app.post<{ Params: { id: string }; Body: { x?: number; y?: number; w?: number; h?: number } }>(
+    '/api/video-jobs/:id/facecam',
+    async (req, reply) => {
+      try {
+        const b = req.body ?? {};
+        const { signal } = videoOrchestrator.setFacecam(req.params.id, {
+          x: Number(b.x),
+          y: Number(b.y),
+          w: Number(b.w),
+          h: Number(b.h),
+        });
+        return signal;
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  app.post<{ Params: { id: string } }>('/api/video-jobs/:id/facecam/detect', async (req, reply) => {
+    try {
+      const { signal, guess, saved } = await videoOrchestrator.detectFacecamForJob(req.params.id);
+      return { signal, found: Boolean(guess), saved, confidence: guess?.confidence ?? null };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get<{ Params: { id: string } }>('/api/video-jobs/:id/preview-frame', async (req, reply) => {
     try {
       const filePath = videoOrchestrator.getPreviewFramePath(req.params.id);

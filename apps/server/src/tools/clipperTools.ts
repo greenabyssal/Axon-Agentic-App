@@ -517,7 +517,7 @@ export function buildClipperTools(
     spec: {
       name: 'set_clip_style',
       description:
-        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("word_pop" = 1-3 big words at a time, "sentence", "off"), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: run preview_frame first to locate it.',
+        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("word_pop" = 1-3 big words at a time, "sentence", "off"), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: call detect_facecam first (preview_frame + the user dragging a box in the clip panel if it finds nothing).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -604,7 +604,7 @@ export function buildClipperTools(
         const needsFace = clips.some((c) => (ids === null || ids.includes(c.id)) && c.style?.layout === 'split_facecam' && !c.style.facecam);
         return {
           observation: `Style saved for ${changed.length} clip(s)${changed.length ? `: ${changed.map((c) => clipLabel(clips, c)).join(', ')}` : ' (already had this style)'}.${
-            needsFace ? ' split_facecam still needs facecam {x,y,w,h}: run preview_frame and ask the user (or read the image) where the facecam is.' : ' Call render_clips to produce the new MP4s when the user wants them.'
+            needsFace ? ' split_facecam still needs facecam {x,y,w,h}: call detect_facecam (or ask the user to drag a box around it in the clip panel).' : ' Call render_clips to produce the new MP4s when the user wants them.'
           }`,
         };
       } catch (err) {
@@ -636,7 +636,7 @@ export function buildClipperTools(
         const { signal, atSec } = await video.extractPreviewFrame(jobId, at);
         const j = signal.videoJob;
         return {
-          observation: `Frame at ${atSec.toFixed(1)}s (source ${j?.width ?? '?'}x${j?.height ?? '?'}) is now shown in the clip panel with a 10x10 grid: columns 1-10 left to right, rows 1-10 top to bottom; each cell is 0.1 of the width/height. You cannot see this image yourself: ask the user which cells hold the facecam, then convert (columns a-b, rows c-d => x=(a-1)/10, y=(c-1)/10, w=(b-a+1)/10, h=(d-c+1)/10) and call set_clip_style.`,
+          observation: `Frame at ${atSec.toFixed(1)}s (source ${j?.width ?? '?'}x${j?.height ?? '?'}) is now shown in the clip panel. You cannot see this image yourself. Ask the user to drag a box around the facecam on that frame in the clip panel (it is saved for every clip right away), or to give the box as fractions. Grid fallback (10x10, columns left to right, rows top to bottom): columns a-b, rows c-d => x=(a-1)/10, y=(c-1)/10, w=(b-a+1)/10, h=(d-c+1)/10.`,
         };
       } catch (err) {
         return { observation: `preview_frame failed: ${errText(err)}`, isError: true };
@@ -644,7 +644,41 @@ export function buildClipperTools(
     },
   };
 
+  const detectFacecamTool: ToolHandler = {
+    spec: {
+      name: 'detect_facecam',
+      description:
+        'Find the streamer facecam box in THIS job\'s source video automatically and save it on every clip (with the split_facecam layout). Call it before asking the user where the facecam is. It also shows a frame with the box in the clip panel so the user can check it; they can drag a new box there if it is wrong.',
+      inputSchema: { type: 'object', properties: { jobId: JOB_ID_PROP } },
+    },
+    textExample: '{"toolCall":{"name":"detect_facecam"}}',
+    async run(args, ctx) {
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const missing = ffmpegMissing(ctx);
+      if (missing) return missing;
+      try {
+        const { guess, saved } = await video.detectFacecamForJob(target.jobId);
+        if (!guess) {
+          return {
+            observation:
+              'No facecam frame found (the cam may blend into the picture, or there is none). A frame is now shown in the clip panel: ask the user to drag a box around the facecam there, or use layout "center" if the video has no facecam.',
+          };
+        }
+        const r = guess.rect;
+        return {
+          observation: `Facecam found at x${r.x} y${r.y} w${r.w} h${r.h} (confidence ${Math.round(guess.confidence * 100)}%)${
+            saved ? ' and saved on every clip with layout split_facecam' : '; NOT saved because a clip is rendering, call it again after the render'
+          }. The clip panel shows a frame with this box: ask the user to check it and to drag a new box there if it is off. Then render_clips when they want the video.`,
+        };
+      } catch (err) {
+        return { observation: `detect_facecam failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
   return [
+    detectFacecamTool,
     renderClipsTool,
     mixClipAudioTool,
     searchTranscriptTool,

@@ -449,7 +449,7 @@ test('split_facecam without a facecam box fails the render with the way to fix i
   const s = setup([]);
   try {
     s.video.setClipStyle(s.signalId, ['clip-a'], { layout: 'split_facecam' });
-    await assert.rejects(() => s.video.renderClip(s.signalId, 'clip-a'), /preview_frame/);
+    await assert.rejects(() => s.video.renderClip(s.signalId, 'clip-a'), /detect_facecam/);
     assert.throws(
       () => s.video.setClipStyle(s.signalId, null, { zoom: 9 }),
       /Invalid style zoom/

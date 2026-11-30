@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SkillRecord, SkillSource } from '@agentapp/shared';
@@ -9,7 +10,7 @@ import { SHORT_FORM_EDITOR_SKILL } from './shortFormEditorSkill.js';
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_IMPORT_BYTES = 100 * 1024;
 
-const STARTER_SKILLS: Array<{ slug: string; rawMarkdown: string; sinceV2?: boolean }> = [
+const STARTER_SKILLS: Array<{ slug: string; rawMarkdown: string; sinceV2?: boolean; replaces?: string[] }> = [
   {
     slug: 'memecoin-momentum',
     rawMarkdown: `---
@@ -100,7 +101,13 @@ When planning clips, attach an optional \`audioPlan\` object inside each clip JS
 `,
   },
   // Added after the first release: seeded once into existing installs too (see seedDefaults).
-  { slug: 'short-form-editor', rawMarkdown: SHORT_FORM_EDITOR_SKILL, sinceV2: true },
+  {
+    slug: 'short-form-editor',
+    rawMarkdown: SHORT_FORM_EDITOR_SKILL,
+    sinceV2: true,
+    // Earlier built-in texts (sha256 of SKILL.md as installed): replaced when the user never edited them.
+    replaces: ['a97b0d988b3e0b4f27eb8f510e99ea7f4d1cbd3b4c59ff5616189b3f69767849'],
+  },
 ];
 
 /** Remembers which built-in skills were already offered, so a deleted one is not re-added. */
@@ -276,6 +283,15 @@ export class SkillsManager {
       changed = true;
     }
     if (changed) fs.writeFileSync(seededPath, JSON.stringify(seeded), 'utf8');
+    // Upgrade built-in skills the user never edited to their current text.
+    for (const starter of STARTER_SKILLS) {
+      if (!starter.replaces?.length) continue;
+      const file = path.join(this.skillsDir, starter.slug, 'SKILL.md');
+      if (!fs.existsSync(file)) continue;
+      const onDisk = fs.readFileSync(file, 'utf8').split('\r\n').join('\n');
+      const sha = crypto.createHash('sha256').update(onDisk).digest('hex');
+      if (starter.replaces.includes(sha)) this.saveSkill({ slug: starter.slug, rawMarkdown: starter.rawMarkdown });
+    }
   }
 
   listSkills(): SkillRecord[] {

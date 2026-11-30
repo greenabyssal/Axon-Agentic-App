@@ -195,7 +195,7 @@ export function suggestPacing(input: {
   };
 }
 
-function readPgm(filePath: string): { w: number; h: number; px: Uint8Array } {
+export function readPgm(filePath: string): { w: number; h: number; px: Uint8Array } {
   const buf = fs.readFileSync(filePath);
   // P5 <w> <h> <max> then raw bytes.
   let pos = 0;

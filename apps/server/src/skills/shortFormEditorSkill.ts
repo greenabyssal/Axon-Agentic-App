@@ -27,7 +27,7 @@ Use this when the user wants a clip to look *edited* (not just cut): "bikin kaya
 \`\`\`json
 {"layout":"split_facecam","captionStyle":"word_pop","pacing":{"trimSilences":true,"silenceGapSec":0.35,"zoomRhythm":[1.08,1.22],"punchInZoom":1.32,"jumpTransition":"zoom_ghost"}}
 \`\`\`
-- Needs facecam {x,y,w,h}: preview_frame, then ask which grid cells hold it.
+- Needs facecam {x,y,w,h}: call detect_facecam; if it finds none, ask the user to drag a box around the facecam in the clip panel.
 - Title: short, curiosity, 1-2 words in red via hookHighlight ("Foltyn opened the WRONG TRUNK in GTA 6").
 - Story in 3 beats: setup (1-3 s) -> build-up attempts -> the payoff/reaction. A montage of several attempts (cuts) beats one long take.
 - Keep 15-35 s. Use zoom_ghost only where the story jumps (once or twice), not on every cut.
