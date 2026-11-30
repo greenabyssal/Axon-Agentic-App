@@ -192,7 +192,7 @@ export function buildClipperTools(
           bgmPrompt: { type: 'string', description: 'Optional BGM prompt; defaults to the clip audio plan' },
           bgmFile: { type: 'string', description: 'Path of a local music file to use as BGM (replaces Lyria)' },
           bgmStartSec: { type: 'number', description: 'Start the music file at this second (skip an intro)' },
-          bgmVolumeDb: { type: 'number', description: 'BGM level, default -18 (quieter: -24, louder: -12)' },
+          bgmVolumeDb: { type: 'number', description: 'Music level RELATIVE to the clip audio, default -8 (quieter: -14, louder: -4, max 0 = as loud as the voice)' },
           sfxFiles: {
             type: 'array',
             description: 'Local sound effects: [{file, atSec, volumeDb?}], atSec relative to the clip start',

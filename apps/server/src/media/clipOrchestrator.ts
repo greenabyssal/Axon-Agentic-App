@@ -1266,7 +1266,7 @@ ${formatTranscriptForLlm(segments)}`;
     const includeSfx = opts.includeSfx ?? true;
     const bgmPrompt = opts.bgmPrompt?.trim() || clip.audioPlan?.bgm?.prompt || '';
     const bgmModel = opts.bgmModel ?? clip.audioPlan?.bgm?.model ?? 'lyria-3-clip-preview';
-    const bgmVolumeDb = opts.bgmVolumeDb ?? -18;
+    const bgmVolumeDb = opts.bgmVolumeDb ?? -8;
     const duckVoice = opts.duckVoice ?? true;
 
     const plannedSfx =
