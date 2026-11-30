@@ -260,6 +260,8 @@ export const api = {
     }),
   getClipFileUrl: (signalId: string, clipId: string, download = false) =>
     `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,
+  getPreviewFrameUrl: (signalId: string, atSec: number) =>
+    `/api/video-jobs/${signalId}/preview-frame?t=${atSec}`,
 
   // Registered External Tools & Capabilities
   // MCP servers

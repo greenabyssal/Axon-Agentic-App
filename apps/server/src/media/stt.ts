@@ -29,6 +29,8 @@ export async function transcribeAudioWithStt(params: {
   form.append('model', params.model);
   form.append('response_format', 'verbose_json');
   form.append('timestamp_granularities[]', 'segment');
+  // Word timing powers word-by-word captions; endpoints without it simply omit `words`.
+  form.append('timestamp_granularities[]', 'word');
 
   const headers: Record<string, string> = {};
   if (params.apiKey) {
@@ -61,7 +63,18 @@ export async function transcribeAudioWithStt(params: {
   const data = (await res.json()) as {
     text?: string;
     segments?: Array<{ start?: number; end?: number; text?: string }>;
+    words?: Array<{ start?: number; end?: number; word?: string }>;
   };
+
+  const words = Array.isArray(data.words)
+    ? data.words
+        .map((w) => ({
+          startSec: Number(w.start ?? 0),
+          endSec: Number(w.end ?? 0),
+          text: String(w.word ?? '').trim(),
+        }))
+        .filter((w) => w.text && Number.isFinite(w.startSec) && w.endSec >= w.startSec)
+    : [];
 
   if (Array.isArray(data.segments) && data.segments.length > 0) {
     return data.segments
@@ -70,7 +83,11 @@ export async function transcribeAudioWithStt(params: {
         endSec: Number(s.end ?? 0),
         text: String(s.text ?? '').trim(),
       }))
-      .filter((s) => s.text.length > 0 && s.endSec >= s.startSec);
+      .filter((s) => s.text.length > 0 && s.endSec >= s.startSec)
+      .map((s) => {
+        const own = words.filter((w) => w.startSec >= s.startSec - 0.05 && w.startSec < s.endSec);
+        return own.length > 0 ? { ...s, words: own } : s;
+      });
   }
 
   if (data.text?.trim()) {

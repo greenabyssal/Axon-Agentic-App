@@ -934,7 +934,7 @@ export class AnalysisOrchestrator {
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
       ...(signal.agentType === 'chat' ? buildSkillTools(this.skillsManager) : []),
       ...(signal.agentType === 'chat' && this.mcpManager ? buildMcpConnectTools(this.mcpDiscoveryEnv) : []),
-      ...(signal.agentType === 'chat' && this.videoOrchestrator
+      ...((signal.agentType === 'chat' || signal.agentType === 'video_clip') && this.videoOrchestrator
         ? buildVideoJobBridgeTools(this.videoOrchestrator)
         : []),
       ...(signal.agentType === 'chat' && this.chatAudio ? buildChatAudioTools(this.chatAudio) : []),
@@ -992,7 +992,11 @@ export class AnalysisOrchestrator {
           ? `\n\nCLIPPER TOOL RULES:
 1. When the user asks to render ("render", "klik render", "render semua", "render clip 2"), call render_clips right away; for SFX/BGM on a rendered clip call mix_clip_audio. Never answer that you cannot click buttons.
 2. Report only what the tool result says (file names, errors). If it failed, give the fix from the error in one line.
-3. Do not output the clip JSON array in the same reply as a render unless the user also asked to change clips.`
+3. Do not output the clip JSON array in the same reply as a render unless the user also asked to change clips.
+4. To change clips use the tools, not the JSON array: edit_clip (start/end/title), add_clip, remove_clip. Find real timestamps with search_transcript first; never invent them.
+5. For the look of a clip ("bikin kayak Shorts gaming", "facecam di atas", "caption per kata", "kasih judul", "zoom") call set_clip_style. split_facecam needs the facecam box: call preview_frame, ask the user which grid cells hold the facecam (unless they already said), then set facecam. After style or timing changes, call render_clips when the user wants the video.
+6. To clip a different video from here, call start_video_clip_job with the link the user sent; it opens as its own Clipper session.
+7. Only claim abilities your tools have. You cannot add B-roll, stickers, transitions, speed ramps or merge clips yet: say so plainly instead of promising them.`
           : '';
     let useNativeTools = toolHandlers.length > 0 && profile.toolMode !== 'text';
     const toolProtocolFor = (native: boolean) =>
@@ -1040,7 +1044,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
         signal.agentType === 'chat'
           ? `${chatPersonaPrompt}${capGuidance}${stateGuidance}${toolCallingProtocol}`
           : signal.agentType === 'video_clip'
-            ? `${videoPersonaPrompt}${capGuidance}${stateGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. If the user asks to revise timestamps, add/remove/reorder clips, or update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. The array is saved the moment you send it: there is no draft or save step. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
+            ? `${videoPersonaPrompt}${capGuidance}${stateGuidance}${toolCallingProtocol}\n\nYou are assisting with a short-form video clipping & audio job. Prefer the edit_clip / add_clip / remove_clip / set_clip_style tools for clip changes when they are available. Only for a full rewrite of the list, or to update BGM/SFX plans, include a fenced \`\`\`json\`\`\` array representing the FULL updated clip list (each item: {"title": string, "startSec": number, "endSec": number, "score": number, "hookReason": string, "audioPlan"?: {"bgm": {"model": "lyria-3-clip-preview"|"lyria-3.5", "prompt": string, "targetLufs": -18} | null, "sfx": [{"preset": "whoosh"|"impact"|"riser"|"chime"|"click"|"coin"|"error"|"ambient", "atSec": number, "durationSec"?: number}]}}) followed by a concise explanation. The array is saved the moment you send it: there is no draft or save step. If the user is only asking a question without requesting clip/audio changes, do NOT output a JSON array.`
             : `${profile.systemPrompt}${languageLockRule}${memBlock}${capGuidance}${toolCallingProtocol}`;
 
       return (
@@ -1283,8 +1287,17 @@ Reply to simple greetings with one short friendly line in the user's language.${
           const existingByKey = new Map(
             freshJob.clips.map((c) => [`${c.startSec}:${c.endSec}:${c.title}`, c])
           );
-          const mergedClips = parsedClips.map((c) => {
-            const prev = existingByKey.get(`${c.startSec}:${c.endSec}:${c.title}`);
+          // Keep each clip's editing style across a JSON rewrite: same clip, else same title,
+          // else the style the job already uses.
+          const byTitle = new Map(freshJob.clips.map((c) => [c.title.trim().toLowerCase(), c]));
+          const jobStyle = freshJob.clips.find((c) => c.style)?.style ?? null;
+          const mergedClips = parsedClips.map((parsed) => {
+            const prev = existingByKey.get(`${parsed.startSec}:${parsed.endSec}:${parsed.title}`);
+            const styleFrom = prev ?? byTitle.get(parsed.title.trim().toLowerCase());
+            const c = {
+              ...parsed,
+              style: styleFrom ? styleFrom.style ?? null : jobStyle ? { ...jobStyle, hookTitle: null, hookHighlight: [] } : null,
+            };
             const keepRender =
               prev &&
               ((prev.status === 'ready' && prev.outputFilename) ||

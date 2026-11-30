@@ -1,4 +1,4 @@
-import type { TranscriptSegment } from '@agentapp/shared';
+import type { CaptionStyle, TranscriptSegment, TranscriptWord } from '@agentapp/shared';
 
 function parseTimecode(raw: string): number | null {
   const clean = raw.trim().replace(',', '.');
@@ -35,7 +35,104 @@ function formatMmSs(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+const INLINE_TS_RE = /<(\d{1,2}:\d{2}:\d{2}[.,]\d{3})>/;
+
+/**
+ * YouTube auto-captions ("rolling" VTT): every cue repeats the previous line and adds the new
+ * words on its last line, each word stamped with an inline <hh:mm:ss.mmm> tag. Reading the cues
+ * as plain text duplicates every sentence, so this keeps only the new words with their timing
+ * and regroups them into sentence-sized segments.
+ */
+function parseYoutubeWordVtt(raw: string): TranscriptSegment[] {
+  // Cues are read timing line to timing line: their text may contain blank lines.
+  const allLines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const cues: Array<{ timing: string; text: string[] }> = [];
+  for (const line of allLines) {
+    if (line.includes('-->')) cues.push({ timing: line, text: [] });
+    else if (cues.length > 0 && line.trim()) cues.at(-1)!.text.push(line.trim());
+  }
+  const words: TranscriptWord[] = [];
+  for (const cue of cues) {
+    const [startRaw, endRawWithMeta] = cue.timing.split('-->');
+    const cueStart = parseTimecode(startRaw);
+    const cueEnd = parseTimecode(endRawWithMeta.trim().split(/\s+/)[0] ?? '');
+    if (cueStart === null || cueEnd === null || cueEnd - cueStart < 0.05) continue;
+    const newLine = cue.text.at(-1);
+    if (!newLine) continue;
+
+    // Split "Oh my<00:00:06.200><c> it's</c>" into timed pieces.
+    const pieces: Array<{ at: number; text: string }> = [];
+    let rest = newLine;
+    let at = cueStart;
+    for (;;) {
+      const m = INLINE_TS_RE.exec(rest);
+      const chunk = m ? rest.slice(0, m.index) : rest;
+      pieces.push({ at, text: chunk.replace(/<[^>]+>/g, ' ') });
+      if (!m) break;
+      at = parseTimecode(m[1]) ?? at;
+      rest = rest.slice(m.index + m[0].length);
+    }
+    for (let p = 0; p < pieces.length; p++) {
+      const tokens = pieces[p].text.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) continue;
+      const pieceEnd = pieces[p + 1]?.at ?? cueEnd;
+      const span = Math.max(0.05, pieceEnd - pieces[p].at);
+      tokens.forEach((t, i) => {
+        words.push({
+          startSec: pieces[p].at + (span * i) / tokens.length,
+          endSec: 0,
+          text: t,
+        });
+      });
+    }
+    // Word ends: the next word's start, capped so the last word of a cue does not linger.
+    const last = words.at(-1);
+    if (last) last.endSec = Math.min(cueEnd, last.startSec + 1);
+  }
+  for (let i = 0; i < words.length - 1; i++) {
+    const next = words[i + 1].startSec;
+    if (!words[i].endSec || words[i].endSec > next || next - words[i].startSec < 1) {
+      words[i].endSec = Math.min(next, words[i].startSec + 1);
+    }
+  }
+  for (const w of words) {
+    w.startSec = round3(w.startSec);
+    w.endSec = round3(Math.max(w.endSec, w.startSec + 0.05));
+  }
+  return groupWordsIntoSegments(words);
+}
+
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+/** Sentence-sized segments: break on . ? ! , on a pause longer than 0.8s, or after 12 words. */
+export function groupWordsIntoSegments(words: TranscriptWord[]): TranscriptSegment[] {
+  const segments: TranscriptSegment[] = [];
+  let cur: TranscriptWord[] = [];
+  const flush = () => {
+    if (cur.length === 0) return;
+    segments.push({
+      startSec: cur[0].startSec,
+      endSec: cur.at(-1)!.endSec,
+      text: cur.map((w) => w.text).join(' '),
+      words: cur,
+    });
+    cur = [];
+  };
+  for (const w of words) {
+    const prev = cur.at(-1);
+    if (prev && w.startSec - prev.endSec > 0.8) flush();
+    cur.push(w);
+    if (/[.?!]["')\]]*$/.test(w.text) || cur.length >= 12) flush();
+  }
+  flush();
+  return segments;
+}
+
 export function parseSubtitles(raw: string): TranscriptSegment[] {
+  if (INLINE_TS_RE.test(raw)) {
+    const timed = parseYoutubeWordVtt(raw);
+    if (timed.length > 0) return timed;
+  }
   const blocks = raw
     .replace(/\r\n/g, '\n')
     .replace(/^\uFEFF/, '')
@@ -160,4 +257,259 @@ export function formatTranscriptForLlm(
     total += line.length + 1;
   }
   return lines.join('\n');
+}
+
+// --- Word timing, snapping and search ----------------------------------------------------
+
+/** Real word timings when the segment has them, otherwise an even split by character length. */
+export function wordsOfSegment(seg: TranscriptSegment): TranscriptWord[] {
+  if (seg.words && seg.words.length > 0) return seg.words;
+  const tokens = seg.text.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+  const span = Math.max(0.1, seg.endSec - seg.startSec);
+  const weights = tokens.map((t) => t.length + 1);
+  const total = weights.reduce((a, b) => a + b, 0);
+  let at = seg.startSec;
+  return tokens.map((t, i) => {
+    const dur = (span * weights[i]) / total;
+    const w = { startSec: at, endSec: at + dur, text: t };
+    at += dur;
+    return w;
+  });
+}
+
+/**
+ * Moves clip edges onto sentence boundaries: the start goes back to the start of the segment it
+ * falls in, the end goes forward to the end of its segment, each by at most maxShiftSec.
+ */
+export function snapToTranscript(
+  startSec: number,
+  endSec: number,
+  segments: TranscriptSegment[],
+  maxShiftSec = 2.5
+): { startSec: number; endSec: number } {
+  let s = startSec;
+  let e = endSec;
+  const startSeg = segments.find((g) => g.startSec <= startSec && startSec < g.endSec);
+  if (startSeg && startSec - startSeg.startSec <= maxShiftSec) s = startSeg.startSec;
+  const endSeg = segments.find((g) => g.startSec < endSec && endSec <= g.endSec);
+  if (endSeg && endSeg.endSec - endSec <= maxShiftSec) e = endSeg.endSec;
+  if (e <= s) return { startSec, endSec };
+  return { startSec: Number(s.toFixed(2)), endSec: Number(e.toFixed(2)) };
+}
+
+/**
+ * Last sentence end inside (minEnd, maxEnd], so a clip cut to its length limit ends on a full
+ * sentence instead of mid-word. Null when no sentence ends in that window.
+ */
+export function lastSentenceEndWithin(
+  segments: TranscriptSegment[],
+  minEnd: number,
+  maxEnd: number
+): number | null {
+  let best: number | null = null;
+  for (const g of segments) {
+    if (g.endSec > minEnd && g.endSec <= maxEnd && (best === null || g.endSec > best)) best = g.endSec;
+  }
+  return best;
+}
+
+/** Transcript lines containing every query word (case/accents ignored), best matches first. */
+export function searchTranscript(
+  segments: TranscriptSegment[],
+  query: string,
+  limit = 12
+): TranscriptSegment[] {
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[̀-ͯ]/g, '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ');
+  const terms = norm(query).split(/\s+/).filter((t) => t.length > 1);
+  if (terms.length === 0) return [];
+  const scored = segments
+    .map((seg) => {
+      const text = norm(seg.text);
+      const hits = terms.filter((t) => text.includes(t)).length;
+      return { seg, hits };
+    })
+    .filter((x) => x.hits > 0);
+  const full = scored.filter((x) => x.hits === terms.length);
+  const pool = full.length > 0 ? full : scored.sort((a, b) => b.hits - a.hits);
+  return pool.slice(0, limit).map((x) => x.seg);
+}
+
+// --- ASS captions + title (libass, burned in by ffmpeg's subtitles filter) ----------------
+
+function formatAssTime(sec: number): string {
+  const cs = Math.max(0, Math.round(sec * 100));
+  const h = Math.floor(cs / 360000);
+  const m = Math.floor((cs % 360000) / 6000);
+  const s = Math.floor((cs % 6000) / 100);
+  const c = cs % 100;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(c).padStart(2, '0')}`;
+}
+
+/** ASS text cannot carry braces or backslashes (they start override tags). */
+function escapeAssText(s: string): string {
+  return s.replace(/\\/g, '/').replace(/\{/g, '(').replace(/\}/g, ')').replace(/\s+/g, ' ').trim();
+}
+
+const ASS_WHITE = '&H00FFFFFF';
+const ASS_BLACK = '&H00000000';
+/** #E53935 in ASS BGR order. */
+const ASS_ACCENT = '&H003539E5';
+
+/** The title text with the highlight words/phrases wrapped in accent-color tags. */
+export function highlightAssText(text: string, highlight: string[]): string {
+  const plain = escapeAssText(text);
+  const ranges: Array<[number, number]> = [];
+  const lower = plain.toLowerCase();
+  for (const raw of highlight) {
+    const phrase = escapeAssText(raw).toLowerCase();
+    if (!phrase) continue;
+    let from = 0;
+    for (;;) {
+      const at = lower.indexOf(phrase, from);
+      if (at === -1) break;
+      const end = at + phrase.length;
+      if (!ranges.some(([a, b]) => at < b && end > a)) ranges.push([at, end]);
+      from = end;
+    }
+  }
+  ranges.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let pos = 0;
+  for (const [a, b] of ranges) {
+    out += plain.slice(pos, a) + `{\\c${ASS_ACCENT}&}` + plain.slice(a, b) + `{\\c${ASS_BLACK}&}`;
+    pos = b;
+  }
+  return out + plain.slice(pos);
+}
+
+/** Groups words into 1-3 word pops: break on punctuation, pauses, and long pops. */
+export function chunkWordsForPop(
+  words: TranscriptWord[],
+  maxWords = 3,
+  maxSpanSec = 1.1
+): TranscriptWord[][] {
+  const chunks: TranscriptWord[][] = [];
+  let cur: TranscriptWord[] = [];
+  const flush = () => {
+    if (cur.length) chunks.push(cur);
+    cur = [];
+  };
+  for (const w of words) {
+    const prev = cur.at(-1);
+    if (prev && (w.startSec - prev.endSec > 0.35 || w.endSec - cur[0].startSec > maxSpanSec)) flush();
+    cur.push(w);
+    // Punctuation ends a chunk, unless that would flash a word for less than ~0.3s.
+    const span = w.endSec - cur[0].startSec;
+    if (cur.length >= maxWords || (/[.,?!;:]["')\]]*$/.test(w.text) && span >= 0.3)) flush();
+  }
+  flush();
+  return chunks;
+}
+
+export interface AssCaptionLayout {
+  /** Canvas size the ASS coordinates refer to (the output video size). */
+  width: number;
+  height: number;
+  /** Vertical center of the caption text, in px. */
+  captionY: number;
+  /** Title placement; null = no title. */
+  title: { centerY: number; boxed: boolean } | null;
+}
+
+export function buildAssSubtitles(input: {
+  segments: TranscriptSegment[];
+  clipStartSec: number;
+  clipEndSec: number;
+  captionStyle: CaptionStyle;
+  layout: AssCaptionLayout;
+  hookTitle?: string | null;
+  hookHighlight?: string[];
+}): string {
+  const { width: W, height: H, captionY } = input.layout;
+  // Sizes are tuned for 1080x1920; landscape canvases scale by their overall size, not height only.
+  const k = (W + H) / (1080 + 1920);
+  const px = (n: number) => Math.round(n * k);
+  const font = (n: number) => Math.max(8, px(n));
+  const clipLen = Math.max(0.1, input.clipEndSec - input.clipStartSec);
+  const cx = Math.round(W / 2);
+
+  const styles = [
+    `Style: Pop,Arial,${font(104)},${ASS_WHITE},${ASS_WHITE},${ASS_BLACK},&H80000000,-1,0,0,0,100,100,0,0,1,${px(8)},${px(3)},5,${px(60)},${px(60)},0,1`,
+    `Style: Sentence,Arial,${font(66)},${ASS_WHITE},${ASS_WHITE},${ASS_BLACK},&H80000000,-1,0,0,0,100,100,0,0,1,${px(5)},${px(2)},5,${px(80)},${px(80)},0,1`,
+    `Style: Title,Arial,${font(64)},${ASS_BLACK},${ASS_BLACK},${ASS_WHITE},&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,${px(50)},${px(50)},0,1`,
+    `Style: TitleBox,Arial,${font(60)},${ASS_BLACK},${ASS_BLACK},${ASS_WHITE},&H00000000,-1,0,0,0,100,100,0,0,3,${px(16)},0,5,${px(60)},${px(60)},0,1`,
+  ];
+  const events: string[] = [];
+  const dialogue = (start: number, end: number, style: string, text: string) =>
+    events.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},${style},,0,0,0,,${text}`);
+
+  const title = input.hookTitle?.trim();
+  if (title && input.layout.title) {
+    const t = input.layout.title;
+    dialogue(
+      0,
+      clipLen,
+      t.boxed ? 'TitleBox' : 'Title',
+      `{\\pos(${cx},${Math.round(t.centerY)})}${highlightAssText(title, input.hookHighlight ?? [])}`
+    );
+  }
+
+  if (input.captionStyle !== 'off') {
+    const words = input.segments
+      .filter((s) => s.endSec > input.clipStartSec && s.startSec < input.clipEndSec)
+      .flatMap((s) => wordsOfSegment(s))
+      .filter((w) => w.endSec > input.clipStartSec && w.startSec < input.clipEndSec)
+      .map((w) => ({
+        startSec: Math.max(0, w.startSec - input.clipStartSec),
+        endSec: Math.min(clipLen, w.endSec - input.clipStartSec),
+        text: w.text,
+      }));
+    const pos = `{\\pos(${cx},${Math.round(captionY)})}`;
+    if (input.captionStyle === 'word_pop') {
+      const chunks = chunkWordsForPop(words);
+      chunks.forEach((chunk, i) => {
+        const start = chunk[0].startSec;
+        // Hold each pop until the next one so the screen never flickers empty mid-sentence.
+        const next = chunks[i + 1]?.[0].startSec;
+        const end = next !== undefined && next - chunk.at(-1)!.endSec < 0.6 ? next : chunk.at(-1)!.endSec;
+        if (end <= start) return;
+        const text = escapeAssText(chunk.map((w) => w.text).join(' ')).toUpperCase();
+        dialogue(start, end, 'Pop', `${pos}{\\fscx118\\fscy118\\t(0,90,\\fscx100\\fscy100)}${text}`);
+      });
+    } else {
+      // Classic captions: up to 7 words / 3.5s per line, same pause and punctuation breaks.
+      const lines = chunkWordsForPop(words, 7, 3.5);
+      lines.forEach((line, i) => {
+        const start = line[0].startSec;
+        const next = lines[i + 1]?.[0].startSec;
+        const end = next !== undefined && next - line.at(-1)!.endSec < 0.6 ? next : line.at(-1)!.endSec;
+        if (end <= start) return;
+        dialogue(start, end, 'Sentence', `${pos}${escapeAssText(line.map((w) => w.text).join(' '))}`);
+      });
+    }
+  }
+
+  return [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${W}`,
+    `PlayResY: ${H}`,
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    ...styles,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    ...events,
+    '',
+  ].join('\n');
 }

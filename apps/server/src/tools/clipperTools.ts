@@ -1,5 +1,6 @@
-import type { VideoClipCandidate } from '@agentapp/shared';
+import type { ClipStyle, VideoClipCandidate } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
+import { searchTranscript, snapToTranscript } from '../media/subtitles.js';
 import type { ToolContext, ToolHandler, ToolOutcome } from './registry.js';
 
 /**
@@ -25,6 +26,15 @@ export function resolveClipRef(clips: VideoClipCandidate[], ref: string): VideoC
     return clips[idx] ?? null;
   }
   return null;
+}
+
+/** Seconds from 95, "95.5", "1:35" or "01:02:03". NaN when unreadable. */
+export function parseTimeArg(raw: string): number {
+  const t = raw.trim().replace(/s$/i, '');
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t);
+  const parts = t.split(':');
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !/^\d+(\.\d+)?$/.test(p))) return NaN;
+  return parts.map(Number).reduce((acc, n) => acc * 60 + n, 0);
 }
 
 function clipLabel(clips: VideoClipCandidate[], clip: VideoClipCandidate): string {
@@ -179,5 +189,279 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     },
   };
 
-  return [renderClipsTool, mixClipAudioTool];
+  const numArg = (v: unknown): number | undefined => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = typeof v === 'number' ? v : parseTimeArg(String(v));
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const describeClip = (clips: VideoClipCandidate[], c: VideoClipCandidate) =>
+    `${clipLabel(clips, c)} ${c.startSec}-${c.endSec}s (${Math.round(c.endSec - c.startSec)}s), status ${c.status}`;
+
+  const searchTranscriptTool: ToolHandler = {
+    spec: {
+      name: 'search_transcript',
+      description:
+        'Find moments in THIS job\'s transcript by words ("cari bagian dia bahas ular"). Returns matching lines with their exact start/end seconds, so you can add or move clips to real timestamps. Never guess timestamps without it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Words to look for' },
+          limit: { type: 'integer', description: 'Max lines (default 10, max 25)' },
+        },
+        required: ['query'],
+      },
+    },
+    textExample: '{"toolCall":{"name":"search_transcript","query":"snake trunk"}}',
+    async run(args, ctx) {
+      const job = loadJob(ctx);
+      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      if (job.transcriptSegments.length === 0) {
+        return { observation: 'This job has no transcript, so there is nothing to search.', isError: true };
+      }
+      const limit = Math.min(25, Math.max(1, Number(args.limit) || 10));
+      const hits = searchTranscript(job.transcriptSegments, String(args.query ?? ''), limit);
+      if (hits.length === 0) {
+        return { observation: `No transcript line matches "${String(args.query)}". Try other words (the transcript is in the video's language).` };
+      }
+      return {
+        observation: `Transcript matches for "${String(args.query)}":\n${hits
+          .map((h) => `[${h.startSec.toFixed(1)}s - ${h.endSec.toFixed(1)}s] ${h.text}`)
+          .join('\n')}`,
+      };
+    },
+  };
+
+  const editClipTool: ToolHandler = {
+    spec: {
+      name: 'edit_clip',
+      description:
+        'Change the start/end time or title of one clip of THIS job ("majuin awal clip 2 tiga detik", "potong clip 1 jadi 20 detik"). The edit is saved immediately; a rendered clip goes back to "suggested" and must be rendered again. Edges snap to full sentences unless snapToSentences is false.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE, e.g. "2"' },
+          startSec: { type: 'number', description: 'New start, seconds in the SOURCE video' },
+          endSec: { type: 'number', description: 'New end, seconds in the SOURCE video' },
+          title: { type: 'string', description: 'New clip title' },
+          snapToSentences: { type: 'boolean', description: 'Default true' },
+        },
+        required: ['clipId'],
+      },
+    },
+    textExample: '{"toolCall":{"name":"edit_clip","clipId":"2","startSec":63.5,"endSec":88}}',
+    async run(args, ctx) {
+      const job = loadJob(ctx);
+      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
+      if (!clip) {
+        return { observation: `Unknown clip "${String(args.clipId)}". Valid clips: ${validClipList(job.clips)}.`, isError: true };
+      }
+      let startSec = numArg(args.startSec) ?? clip.startSec;
+      let endSec = numArg(args.endSec) ?? clip.endSec;
+      const timingAsked = numArg(args.startSec) !== undefined || numArg(args.endSec) !== undefined;
+      if (timingAsked && args.snapToSentences !== false) {
+        ({ startSec, endSec } = snapToTranscript(startSec, endSec, job.transcriptSegments));
+      }
+      try {
+        const { signal, clip: next } = video.updateClip(ctx.signalId, clip.id, {
+          startSec,
+          endSec,
+          title: typeof args.title === 'string' ? args.title : undefined,
+        });
+        const clips = signal.videoJob?.clips ?? job.clips;
+        return {
+          observation: `Saved: ${describeClip(clips, next)}.${next.status === 'suggested' && clip.status === 'ready' ? ' The old MP4 no longer matches; call render_clips for it when the user wants the file.' : ''}`,
+        };
+      } catch (err) {
+        return { observation: `edit_clip failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
+  const addClipTool: ToolHandler = {
+    spec: {
+      name: 'add_clip',
+      description:
+        'Add a new clip to THIS job from a source time range (find it with search_transcript first). It takes the style of the first styled clip. Saved immediately as "suggested".',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          startSec: { type: 'number', description: 'Start, seconds in the SOURCE video' },
+          endSec: { type: 'number', description: 'End, seconds in the SOURCE video' },
+          title: { type: 'string', description: 'Short punchy title' },
+          hookReason: { type: 'string', description: 'Why this moment works (one line)' },
+          snapToSentences: { type: 'boolean', description: 'Default true' },
+        },
+        required: ['startSec', 'endSec'],
+      },
+    },
+    textExample: '{"toolCall":{"name":"add_clip","startSec":120,"endSec":145,"title":"Ular di bagasi"}}',
+    async run(args, ctx) {
+      const job = loadJob(ctx);
+      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      let startSec = numArg(args.startSec);
+      let endSec = numArg(args.endSec);
+      if (startSec === undefined || endSec === undefined) {
+        return { observation: 'add_clip needs numeric startSec and endSec.', isError: true };
+      }
+      if (args.snapToSentences !== false) {
+        ({ startSec, endSec } = snapToTranscript(startSec, endSec, job.transcriptSegments));
+      }
+      try {
+        const { signal, clip } = video.addClip(ctx.signalId, {
+          startSec,
+          endSec,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          hookReason: typeof args.hookReason === 'string' ? args.hookReason : undefined,
+        });
+        return { observation: `Added ${describeClip(signal.videoJob?.clips ?? [clip], clip)}.` };
+      } catch (err) {
+        return { observation: `add_clip failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
+  const removeClipTool: ToolHandler = {
+    spec: {
+      name: 'remove_clip',
+      description: 'Remove one clip from THIS job\'s list (its rendered file stays on disk). Only when the user asked to drop it.',
+      inputSchema: {
+        type: 'object',
+        properties: { clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE' } },
+        required: ['clipId'],
+      },
+    },
+    textExample: '{"toolCall":{"name":"remove_clip","clipId":"3"}}',
+    async run(args, ctx) {
+      const job = loadJob(ctx);
+      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
+      if (!clip) {
+        return { observation: `Unknown clip "${String(args.clipId)}". Valid clips: ${validClipList(job.clips)}.`, isError: true };
+      }
+      try {
+        const signal = video.removeClip(ctx.signalId, clip.id);
+        return {
+          observation: `Removed ${clipLabel(job.clips, clip)}. ${signal.videoJob?.clips.length ?? 0} clips left; numbers of later clips shift down by one.`,
+        };
+      } catch (err) {
+        return { observation: `remove_clip failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
+  const setClipStyleTool: ToolHandler = {
+    spec: {
+      name: 'set_clip_style',
+      description:
+        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("word_pop" = 1-3 big words at a time, "sentence", "off"), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: run preview_frame first to locate it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          clipIds: { type: 'array', items: { type: 'string' }, description: 'Clip ids or numbers; omit for all clips' },
+          layout: { type: 'string', enum: ['center', 'split_facecam'] },
+          facecam: {
+            type: 'object',
+            description: 'Facecam box in the SOURCE frame as fractions 0..1 (x,y = top-left corner). From the preview_frame 10x10 grid: column c (1-10) starts at x=(c-1)/10.',
+            properties: {
+              x: { type: 'number' },
+              y: { type: 'number' },
+              w: { type: 'number' },
+              h: { type: 'number' },
+            },
+            required: ['x', 'y', 'w', 'h'],
+          },
+          captionStyle: { type: 'string', enum: ['word_pop', 'sentence', 'off'] },
+          hookTitle: { type: 'string', description: 'Title shown the whole clip, e.g. "Foltyn opened the WRONG TRUNK in GTA 6". Empty string removes it.' },
+          hookHighlight: { type: 'array', items: { type: 'string' }, description: 'Words/phrases of hookTitle drawn in red, e.g. ["WRONG TRUNK"]' },
+          focusX: { type: 'number', description: 'Horizontal crop center 0..1 (0 left, 0.5 middle, 1 right)' },
+          zoom: { type: 'number', description: '1 = none, up to 3 = punch-in' },
+        },
+      },
+    },
+    textExample:
+      '{"toolCall":{"name":"set_clip_style","layout":"split_facecam","facecam":{"x":0.7,"y":0,"w":0.3,"h":0.3},"captionStyle":"word_pop","hookTitle":"Foltyn opened the WRONG TRUNK","hookHighlight":["WRONG TRUNK"]}}',
+    async run(args, ctx) {
+      const job = loadJob(ctx);
+      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      if (job.clips.length === 0) return { observation: 'The job has no clips yet.', isError: true };
+      let ids: string[] | null = null;
+      if (Array.isArray(args.clipIds) && args.clipIds.length > 0) {
+        ids = [];
+        for (const ref of args.clipIds.map(String)) {
+          const c = resolveClipRef(job.clips, ref);
+          if (!c) {
+            return { observation: `Unknown clip "${ref}". Valid clips: ${validClipList(job.clips)}. Nothing was changed.`, isError: true };
+          }
+          ids.push(c.id);
+        }
+      }
+      const patch: Partial<ClipStyle> = {};
+      if (typeof args.layout === 'string') patch.layout = args.layout as ClipStyle['layout'];
+      if (args.facecam && typeof args.facecam === 'object') {
+        const f = args.facecam as Record<string, unknown>;
+        patch.facecam = { x: Number(f.x), y: Number(f.y), w: Number(f.w), h: Number(f.h) };
+      }
+      if (typeof args.captionStyle === 'string') patch.captionStyle = args.captionStyle as ClipStyle['captionStyle'];
+      if (typeof args.hookTitle === 'string') patch.hookTitle = args.hookTitle.trim() || null;
+      if (Array.isArray(args.hookHighlight)) patch.hookHighlight = args.hookHighlight.map(String);
+      if (args.focusX !== undefined) patch.focusX = Number(args.focusX);
+      if (args.zoom !== undefined) patch.zoom = Number(args.zoom);
+      if (Object.keys(patch).length === 0) {
+        return { observation: 'set_clip_style got no style fields; nothing changed.', isError: true };
+      }
+      try {
+        const { signal, changed } = video.setClipStyle(ctx.signalId, ids, patch);
+        const clips = signal.videoJob?.clips ?? job.clips;
+        const needsFace = clips.some((c) => (ids === null || ids.includes(c.id)) && c.style?.layout === 'split_facecam' && !c.style.facecam);
+        return {
+          observation: `Style saved for ${changed.length} clip(s)${changed.length ? `: ${changed.map((c) => clipLabel(clips, c)).join(', ')}` : ' (already had this style)'}.${
+            needsFace ? ' split_facecam still needs facecam {x,y,w,h}: run preview_frame and ask the user (or read the image) where the facecam is.' : ' Call render_clips to produce the new MP4s when the user wants them.'
+          }`,
+        };
+      } catch (err) {
+        return { observation: `set_clip_style failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
+  const previewFrameTool: ToolHandler = {
+    spec: {
+      name: 'preview_frame',
+      description:
+        'Grab one frame of THIS job\'s source video with a yellow 10x10 grid and show it in the clip panel, so the user can say where the facecam/subject is (e.g. "facecam di kolom 8-10, baris 1-3"). Downloads the YouTube source first if needed.',
+      inputSchema: {
+        type: 'object',
+        properties: { atSec: { type: 'number', description: 'Second in the source video (default: start of clip 1)' } },
+      },
+    },
+    textExample: '{"toolCall":{"name":"preview_frame","atSec":95}}',
+    async run(args, ctx) {
+      const job = loadJob(ctx);
+      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const missing = ffmpegMissing(ctx);
+      if (missing) return missing;
+      const at = numArg(args.atSec) ?? job.clips[0]?.startSec ?? 0;
+      try {
+        const { signal, atSec } = await video.extractPreviewFrame(ctx.signalId, at);
+        const j = signal.videoJob;
+        return {
+          observation: `Frame at ${atSec.toFixed(1)}s (source ${j?.width ?? '?'}x${j?.height ?? '?'}) is now shown in the clip panel with a 10x10 grid: columns 1-10 left to right, rows 1-10 top to bottom; each cell is 0.1 of the width/height. You cannot see this image yourself: ask the user which cells hold the facecam, then convert (columns a-b, rows c-d => x=(a-1)/10, y=(c-1)/10, w=(b-a+1)/10, h=(d-c+1)/10) and call set_clip_style.`,
+        };
+      } catch (err) {
+        return { observation: `preview_frame failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
+  return [
+    renderClipsTool,
+    mixClipAudioTool,
+    searchTranscriptTool,
+    editClipTool,
+    addClipTool,
+    removeClipTool,
+    setClipStyleTool,
+    previewFrameTool,
+  ];
 }

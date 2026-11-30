@@ -52,6 +52,12 @@ export function buildClipperStateBlock(input: {
     parts.push(
       `audio plan: BGM ${plan?.bgm ? 'yes' : 'no'}, ${plan?.sfx?.length ?? 0} SFX`
     );
+    const st = c.style;
+    parts.push(
+      st
+        ? `style: ${st.layout}${st.layout === 'split_facecam' ? (st.facecam ? ` facecam x${st.facecam.x} y${st.facecam.y} w${st.facecam.w} h${st.facecam.h}` : ' (facecam NOT set)') : ''}, captions ${st.captionStyle ?? (job.burnSubtitles ? 'sentence' : 'off')}, zoom ${st.zoom}, focusX ${st.focusX}${st.hookTitle ? `, title "${oneLine(st.hookTitle, 80)}"${st.hookHighlight.length ? ` (red: ${st.hookHighlight.join(', ')})` : ''}` : ''}`
+        : 'style: plain crop (no set_clip_style yet)'
+    );
     if (c.errorMessage) parts.push(`last error: ${oneLine(c.errorMessage, 160)}`);
     return `  ${parts.join(' | ')}`;
   });
@@ -78,7 +84,8 @@ export function buildClipperStateBlock(input: {
 - Job: "${oneLine(signal.title ?? job.sourceInput, 100)}" — ${JOB_STATUS_TEXT[signal.status]}
 - Source: ${job.sourceType} (${oneLine(job.sourceInput, 160)}) | source video: ${sourceVideo}
 - Transcript: ${TRANSCRIPT_TEXT[job.transcriptSource] ?? job.transcriptSource}, ${job.transcriptSegments.length} segments (finished; never tell the user to wait for transcription)
-- Output: aspect ${job.aspectRatio}, burn subtitles ${job.burnSubtitles ? 'on' : 'off'}${input.clipsDir ? ` | rendered files folder: ${input.clipsDir}` : ''}
+- Output: aspect ${job.aspectRatio}, burn subtitles ${job.burnSubtitles ? 'on' : 'off'}${job.width && job.height ? ` | source ${job.width}x${job.height}` : ''}${input.clipsDir ? ` | rendered files folder: ${input.clipsDir}` : ''}${job.previewFrame ? `
+- Preview frame: grid frame at ${job.previewFrame.atSec}s is shown in the clip panel` : ''}
 - Readiness: ${readiness}
 - Clips (${job.clips.length}):
 ${clipLines.join('\n') || '  (none yet)'}
