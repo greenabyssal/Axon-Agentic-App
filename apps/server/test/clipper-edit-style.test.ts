@@ -396,7 +396,7 @@ test('chat styles every clip as a facecam split, then renders it with ASS word c
 
     const render = s.ffmpegCalls.at(-1)!;
     const fc = render[render.indexOf('-filter_complex') + 1];
-    assert.match(fc, /vstack=inputs=2,subtitles='.*clip-a\.ass'\[vout\]$/);
+    assert.match(fc, /vstack=inputs=2,subtitles='.*clip-a\.ass':fontsdir='.*assets\/fonts'\[vout\]$/);
     const assFile = path.join(path.dirname(render.at(-1)!), 'clip-a.ass');
     const ass = fs.readFileSync(assFile, 'utf8');
     assert.match(ass, /,Title,,0,0,0,,\{\\pos\(540,740\)\}He opened the \{\\c&H003539E5&\}WRONG TRUNK/);

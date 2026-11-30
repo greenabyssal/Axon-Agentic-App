@@ -106,7 +106,10 @@ When planning clips, attach an optional \`audioPlan\` object inside each clip JS
     rawMarkdown: SHORT_FORM_EDITOR_SKILL,
     sinceV2: true,
     // Earlier built-in texts (sha256 of SKILL.md as installed): replaced when the user never edited them.
-    replaces: ['a97b0d988b3e0b4f27eb8f510e99ea7f4d1cbd3b4c59ff5616189b3f69767849'],
+    replaces: [
+      'a97b0d988b3e0b4f27eb8f510e99ea7f4d1cbd3b4c59ff5616189b3f69767849',
+      'ce904cd87661d49e71bdc7b2b370b6446450768e864f6f9d59a211bd298ba95d',
+    ],
   },
 ];
 

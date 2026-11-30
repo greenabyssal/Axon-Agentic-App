@@ -8,6 +8,7 @@ import {
   type ClipRect,
   ClipStyleSchema,
   type ClipCut,
+  type CaptionOptions,
   type ClipPacing,
   type ClipAudioPlan,
   type ClipStyle,
@@ -31,7 +32,8 @@ import { formatMemoriesForPrompt } from '../pipeline/memory.js';
 import { AudioGeneratorBridge, resolveGeminiAudioKey } from './audioGenerator.js';
 import { MediaRunner } from './runner.js';
 import {
-  buildAssSubtitles,
+  buildCaptionRender,
+  type CaptionEmojiCue,
   formatTranscriptForLlm,
   lastSentenceEndWithin,
   parsePlainTranscript,
@@ -40,6 +42,7 @@ import {
   segmentsToSrt,
 } from './subtitles.js';
 import { styledCanvas, type StyledRenderSpec } from './runner.js';
+import { captionFontsDir } from './emojiAssets.js';
 import { describePlan, needsMultiCutRender, planClipEdit } from './editPlan.js';
 import { analyzeReferenceStyle, type ReferenceStyleReport } from './styleAnalyzer.js';
 import { detectFacecam, type FacecamGuess } from './facecamDetect.js';
@@ -1056,7 +1059,10 @@ ${formatTranscriptForLlm(segments)}`;
   setClipStyle(
     signalId: string,
     clipIds: string[] | null,
-    patch: Partial<Omit<ClipStyle, 'pacing'>> & { pacing?: Partial<ClipPacing> | null }
+    patch: Partial<Omit<ClipStyle, 'pacing' | 'captionOptions'>> & {
+      pacing?: Partial<ClipPacing> | null;
+      captionOptions?: Partial<CaptionOptions> | null;
+    }
   ): { signal: SignalRecord; changed: VideoClipCandidate[] } {
     const { videoJob: job } = this.requireJob(signalId);
     const targets = clipIds ? job.clips.filter((c) => clipIds.includes(c.id)) : job.clips;
@@ -1065,9 +1071,10 @@ ${formatTranscriptForLlm(segments)}`;
     const changed: VideoClipCandidate[] = [];
     const clips = job.clips.map((c) => {
       if (!targets.includes(c)) return c;
-      // pacing merges field by field, so "turn on trimSilences" keeps the zoom rhythm already set.
+      // pacing and captionOptions merge field by field, so "turn on trimSilences" keeps the zoom rhythm already set.
       const merged: Record<string, unknown> = { ...(c.style ?? {}), ...patch };
       if (patch.pacing) merged.pacing = { ...(c.style?.pacing ?? {}), ...patch.pacing };
+      if (patch.captionOptions) merged.captionOptions = { ...(c.style?.captionOptions ?? {}), ...patch.captionOptions };
       const parsed = ClipStyleSchema.safeParse(merged);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -1250,23 +1257,23 @@ ${formatTranscriptForLlm(segments)}`;
         const plan = planClipEdit(clip, style, job.transcriptSegments);
         if (needsMultiCutRender(plan)) {
           let assPath: string | null = null;
+          let emojis: CaptionEmojiCue[] = [];
           if (hookTitle || (captionStyle !== 'off' && job.transcriptSegments.length > 0)) {
             const remapped = remapSegmentsToCuts(job.transcriptSegments, plan.cuts);
             assPath = path.join(clipsOutDir, `${clip.id}.ass`);
-            fs.writeFileSync(
-              assPath,
-              buildAssSubtitles({
-                segments: remapped.segments,
-                clipStartSec: 0,
-                clipEndSec: remapped.durationSec,
-                captionStyle,
-                layout: styledCanvas(spec),
-                hookTitle,
-                hookHighlight: style.hookHighlight,
-                breaksAt: remapped.breaks,
-              }),
-              'utf8'
-            );
+            const captions = buildCaptionRender({
+              segments: remapped.segments,
+              clipStartSec: 0,
+              clipEndSec: remapped.durationSec,
+              captionStyle,
+              layout: styledCanvas(spec),
+              hookTitle,
+              hookHighlight: style.hookHighlight,
+              breaksAt: remapped.breaks,
+              options: style.captionOptions,
+            });
+            fs.writeFileSync(assPath, captions.ass, 'utf8');
+            emojis = captions.emojis;
           }
           const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, job.sourceVideoPath!);
           await this.runner.renderMultiCutClip(mediaCfg.ffmpegPath, {
@@ -1275,6 +1282,8 @@ ${formatTranscriptForLlm(segments)}`;
             spec,
             pieces: plan.cuts,
             assPath,
+            fontsDir: captionFontsDir(),
+            emojis,
             hasAudio: probe.hasAudio,
           });
           setClipState({ status: 'ready', outputFilename, errorMessage: null, audioMixed: false });
@@ -1283,28 +1292,27 @@ ${formatTranscriptForLlm(segments)}`;
             stepName: 'ffmpeg_render',
             status: 'success',
             inputObj: { clip: clip.title },
-            outputObj: { outputFilename, layout: style.layout, captionStyle, edit: describePlan(plan) },
+            outputObj: { outputFilename, layout: style.layout, captionStyle, emojis: emojis.map((e) => e.emoji).join('') || undefined, edit: describePlan(plan) },
             durationMs: Date.now() - started,
           });
           return signal;
         }
         let assPath: string | null = null;
+        let emojis: CaptionEmojiCue[] = [];
         if (hookTitle || (captionStyle !== 'off' && job.transcriptSegments.length > 0)) {
-          const canvas = styledCanvas(spec);
           assPath = path.join(clipsOutDir, `${clip.id}.ass`);
-          fs.writeFileSync(
-            assPath,
-            buildAssSubtitles({
-              segments: job.transcriptSegments,
-              clipStartSec: clip.startSec,
-              clipEndSec: clip.endSec,
-              captionStyle,
-              layout: canvas,
-              hookTitle,
-              hookHighlight: style.hookHighlight,
-            }),
-            'utf8'
-          );
+          const captions = buildCaptionRender({
+            segments: job.transcriptSegments,
+            clipStartSec: clip.startSec,
+            clipEndSec: clip.endSec,
+            captionStyle,
+            layout: styledCanvas(spec),
+            hookTitle,
+            hookHighlight: style.hookHighlight,
+            options: style.captionOptions,
+          });
+          fs.writeFileSync(assPath, captions.ass, 'utf8');
+          emojis = captions.emojis;
         }
         await this.runner.renderStyledClip(mediaCfg.ffmpegPath, {
           sourceVideoPath: job.sourceVideoPath!,
@@ -1313,6 +1321,8 @@ ${formatTranscriptForLlm(segments)}`;
           endSec: clip.endSec,
           spec,
           assPath,
+          fontsDir: captionFontsDir(),
+          emojis,
         });
         setClipState({ status: 'ready', outputFilename, errorMessage: null, audioMixed: false });
         this.recordToolStep({
@@ -1320,7 +1330,7 @@ ${formatTranscriptForLlm(segments)}`;
           stepName: 'ffmpeg_render',
           status: 'success',
           inputObj: { clip: clip.title },
-          outputObj: { outputFilename, layout: style.layout, captionStyle, zoom: style.zoom },
+          outputObj: { outputFilename, layout: style.layout, captionStyle, emojis: emojis.map((e) => e.emoji).join('') || undefined, zoom: style.zoom },
           durationMs: Date.now() - started,
         });
         return signal;

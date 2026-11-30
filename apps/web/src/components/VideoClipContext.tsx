@@ -6,6 +6,7 @@ import { formatDurationSec } from '../lib/format';
 import { FacecamPicker } from './FacecamPicker';
 
 const CAPTION_TEXT: Record<string, string> = {
+  colorful: 'Colorful captions',
   word_pop: 'Word captions',
   sentence: 'Sentence captions',
   off: 'No captions',
@@ -14,7 +15,10 @@ const CAPTION_TEXT: Record<string, string> = {
 function styleChips(style: ClipStyle, burnSubtitles: boolean): string[] {
   const chips = [style.layout === 'split_facecam' ? 'Facecam split' : 'Center crop'];
   if (style.layout === 'split_facecam' && !style.facecam) chips.push('Facecam not set');
-  chips.push(CAPTION_TEXT[style.captionStyle ?? (burnSubtitles ? 'sentence' : 'off')]);
+  const captions = style.captionStyle ?? (burnSubtitles ? 'sentence' : 'off');
+  chips.push(CAPTION_TEXT[captions]);
+  const emojis = style.captionOptions?.emojis ?? (captions === 'colorful' ? 'auto' : 'off');
+  if (captions !== 'off' && emojis !== 'off') chips.push(emojis === 'auto' ? 'Emoji' : 'Emoji (listed)');
   if (style.zoom > 1.001) chips.push(`Zoom ${style.zoom}x`);
   return chips;
 }

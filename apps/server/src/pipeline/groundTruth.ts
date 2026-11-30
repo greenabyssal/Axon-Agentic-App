@@ -1,4 +1,4 @@
-import type { PendingActionRecord, SignalRecord, TranscriptSegment, VideoClipCandidate } from '@agentapp/shared';
+import type { CaptionOptions, PendingActionRecord, SignalRecord, TranscriptSegment, VideoClipCandidate } from '@agentapp/shared';
 import type { CapabilitySnapshot } from './capabilityAdvisor.js';
 import { describePlan, planClipEdit } from '../media/editPlan.js';
 
@@ -62,6 +62,19 @@ function linkedJobLines(jobs: SignalRecord[]): string {
     .join('\n');
 }
 
+/** Caption fine-tuning in a few words, e.g. " (1 word, seam, emoji auto + 2 pairs)". */
+function captionOptsText(o: CaptionOptions | null | undefined): string {
+  if (!o) return '';
+  const bits: string[] = [];
+  if (o.maxWords) bits.push(`${o.maxWords} word${o.maxWords > 1 ? 's' : ''}`);
+  if (o.colors.length) bits.push(`colors ${o.colors.join('/')}`);
+  if (o.position !== 'auto') bits.push(o.position);
+  if (!o.emphasizeReactions) bits.push('no reaction emphasis');
+  if (o.emojis) bits.push(`emoji ${o.emojis}`);
+  if (o.emojiWords.length) bits.push(o.emojiWords.map((p) => `${p.word}=${p.emoji}`).join(' '));
+  return bits.length ? ` (${bits.join(', ')})` : '';
+}
+
 export function buildClipperStateBlock(input: {
   signal: SignalRecord;
   capability?: Partial<CapabilitySnapshot> | null;
@@ -91,7 +104,7 @@ export function buildClipperStateBlock(input: {
     const st = c.style;
     parts.push(
       st
-        ? `style: ${st.layout}${st.layout === 'split_facecam' ? (st.facecam ? ` facecam x${st.facecam.x} y${st.facecam.y} w${st.facecam.w} h${st.facecam.h}` : ' (facecam NOT set)') : ''}, captions ${st.captionStyle ?? (job.burnSubtitles ? 'sentence' : 'off')}, zoom ${st.zoom}, focusX ${st.focusX}${st.hookTitle ? `, title "${oneLine(st.hookTitle, 80)}"${st.hookHighlight.length ? ` (red: ${st.hookHighlight.join(', ')})` : ''}` : ''}`
+        ? `style: ${st.layout}${st.layout === 'split_facecam' ? (st.facecam ? ` facecam x${st.facecam.x} y${st.facecam.y} w${st.facecam.w} h${st.facecam.h}` : ' (facecam NOT set)') : ''}, captions ${st.captionStyle ?? (job.burnSubtitles ? 'sentence' : 'off')}${captionOptsText(st.captionOptions)}, zoom ${st.zoom}, focusX ${st.focusX}${st.hookTitle ? `, title "${oneLine(st.hookTitle, 80)}"${st.hookHighlight.length ? ` (red: ${st.hookHighlight.join(', ')})` : ''}` : ''}`
         : 'style: plain crop (no set_clip_style yet)'
     );
     if (c.cuts && c.cuts.length > 1) {

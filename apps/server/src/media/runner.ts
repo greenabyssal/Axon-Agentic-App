@@ -140,13 +140,19 @@ export function styledCanvas(spec: StyledRenderSpec): {
   width: number;
   height: number;
   captionY: number;
+  middleY: number;
+  seamY?: number;
   title: { centerY: number; boxed: boolean };
 } {
   if (spec.layout === 'split_facecam') {
+    const gameTop = SPLIT_FACE_H + SPLIT_BAR_H;
     return {
       width: CANVAS_W,
       height: CANVAS_H,
-      captionY: SPLIT_FACE_H + SPLIT_BAR_H + SPLIT_GAME_H * 0.68,
+      captionY: gameTop + SPLIT_GAME_H * 0.68,
+      middleY: gameTop + SPLIT_GAME_H / 2,
+      // Just below the title bar's edge, so the word sits on the seam without covering the title.
+      seamY: gameTop + 36,
       title: { centerY: SPLIT_FACE_H + SPLIT_BAR_H / 2, boxed: false },
     };
   }
@@ -155,6 +161,7 @@ export function styledCanvas(spec: StyledRenderSpec): {
       width: CANVAS_W,
       height: CANVAS_H,
       captionY: CANVAS_H * 0.7,
+      middleY: CANVAS_H * 0.5,
       title: { centerY: CANVAS_H * 0.13, boxed: true },
     };
   }
@@ -164,8 +171,71 @@ export function styledCanvas(spec: StyledRenderSpec): {
     width,
     height,
     captionY: height * 0.8,
+    middleY: height * 0.5,
     title: { centerY: height * 0.12, boxed: true },
   };
+}
+
+/** One emoji picture popping in over the finished frame (canvas px, centered at x/y). */
+export interface EmojiOverlay {
+  file: string;
+  startSec: number;
+  endSec: number;
+  x: number;
+  y: number;
+  size: number;
+}
+
+/** The burn-in step for an ASS file, with the bundled caption font available to libass. */
+export function subtitlesFilter(assPath: string, fontsDir?: string | null): string {
+  const fonts = fontsDir && fs.existsSync(fontsDir) ? `:fontsdir='${escapeFfmpegFilterPath(fontsDir)}'` : '';
+  return `subtitles='${escapeFfmpegFilterPath(assPath)}'${fonts}`;
+}
+
+/**
+ * Emoji overlays on top of a finished stream. Each emoji is its own looped-image input that pops
+ * in (small -> big -> normal) and fades out. Returns the extra input args, filter lines, and the
+ * output label.
+ */
+export function buildEmojiOverlays(
+  base: string,
+  emojis: EmojiOverlay[],
+  firstInput: number
+): { inputArgs: string[]; lines: string[]; out: string } {
+  const inputArgs: string[] = [];
+  const lines: string[] = [];
+  let cur = base;
+  emojis.forEach((e, i) => {
+    const n = firstInput + i;
+    const len = Math.max(0.3, e.endSec - e.startSec);
+    inputArgs.push('-loop', '1', '-framerate', String(MULTI_FPS), '-t', fx(len + 0.05), '-i', e.file);
+    const s = Math.max(2, Math.round(e.size));
+    const sizes = [Math.round(s * 0.6), Math.round(s * 1.18), s];
+    const t0 = e.startSec;
+    const t1 = t0 + 0.06;
+    const t2 = t0 + 0.13;
+    const t3 = t0 + len;
+    const windows = [
+      [t0, t1],
+      [t1, t2],
+      [t2, t3],
+    ];
+    lines.push(
+      `[${n}:v]format=rgba,setpts=PTS-STARTPTS+${fx(t0)}/TB,split=3[em${i}a][em${i}b][em${i}c]`,
+      `[em${i}a]scale=${sizes[0]}:${sizes[0]}[em${i}as]`,
+      `[em${i}b]scale=${sizes[1]}:${sizes[1]}[em${i}bs]`,
+      `[em${i}c]scale=${sizes[2]}:${sizes[2]},fade=t=out:st=${fx(Math.max(t2, t3 - 0.15))}:d=0.15:alpha=1[em${i}cs]`
+    );
+    ['a', 'b', 'c'].forEach((k, j) => {
+      const next = `em${i}o${k}`;
+      const [a, b] = windows[j];
+      lines.push(
+        `[${cur}][em${i}${k}s]overlay=x=${Math.round(e.x)}-w/2:y=${Math.round(e.y)}-h/2:eof_action=pass:enable='between(t\\,${fx(a)}\\,${fx(b)})'[${next}]`
+      );
+      cur = next;
+    });
+  });
+  return { inputArgs, lines, out: cur };
 }
 
 /** The -vf / -filter_complex graph for a styled render (without the subtitles step). */
@@ -214,14 +284,24 @@ export function buildFfmpegStyledArgs(opts: {
   endSec: number;
   spec: StyledRenderSpec;
   assPath?: string | null;
+  fontsDir?: string | null;
+  emojis?: EmojiOverlay[];
 }): string[] {
   const duration = Math.max(0.5, opts.endSec - opts.startSec);
   const { graph, complex } = buildStyledFilter(opts.spec);
-  const subs = opts.assPath ? `subtitles='${escapeFfmpegFilterPath(opts.assPath)}'` : '';
-  const args = ['-y', '-ss', opts.startSec.toFixed(2), '-i', opts.sourceVideoPath, '-t', duration.toFixed(2)];
-  if (complex) {
+  const subs = opts.assPath ? subtitlesFilter(opts.assPath, opts.fontsDir) : '';
+  const emojis = opts.emojis ?? [];
+  const args = ['-y', '-ss', opts.startSec.toFixed(2), '-i', opts.sourceVideoPath];
+  if (emojis.length > 0) {
+    const head = `${complex ? graph : `[0:v]${graph}`}${subs ? `,${subs}` : ''}[vsub]`;
+    const ov = buildEmojiOverlays('vsub', emojis, 1);
+    args.push(...ov.inputArgs, '-t', duration.toFixed(2));
+    args.push('-filter_complex', [head, ...ov.lines].join(';'), '-map', `[${ov.out}]`, '-map', '0:a?');
+  } else if (complex) {
+    args.push('-t', duration.toFixed(2));
     args.push('-filter_complex', `${graph}${subs ? `,${subs}` : ''}[vout]`, '-map', '[vout]', '-map', '0:a?');
   } else {
+    args.push('-t', duration.toFixed(2));
     args.push('-vf', subs ? `${graph},${subs}` : graph);
   }
   args.push(
@@ -321,6 +401,8 @@ export function buildFfmpegMultiCutArgs(opts: {
   spec: StyledRenderSpec;
   pieces: MultiCutPiece[];
   assPath?: string | null;
+  fontsDir?: string | null;
+  emojis?: EmojiOverlay[];
   hasAudio: boolean;
 }): string[] {
   const { spec, pieces } = opts;
@@ -393,16 +475,25 @@ export function buildFfmpegMultiCutArgs(opts: {
   if (opts.hasAudio) {
     lines.push(`${pieces.map((_, i) => `[a${i}]`).join('')}concat=n=${pieces.length}:v=0:a=1[aout]`);
   }
-  const subs = opts.assPath ? `,subtitles='${escapeFfmpegFilterPath(opts.assPath)}'` : '';
+  const subs = opts.assPath ? `,${subtitlesFilter(opts.assPath, opts.fontsDir)}` : '';
+  const emojis = opts.emojis ?? [];
+  const base = emojis.length > 0 ? 'vsub' : 'vout';
   if (spec.layout === 'split_facecam') {
     lines.push(
       `[${panelOut[0]}]pad=${CANVAS_W}:${SPLIT_FACE_H + SPLIT_BAR_H}:0:0:white[top]`,
-      `[top][${panelOut[1]}]vstack=inputs=2${subs}[vout]`
+      `[top][${panelOut[1]}]vstack=inputs=2${subs}[${base}]`
     );
   } else {
-    lines.push(`[${panelOut[0]}]null${subs}[vout]`);
+    lines.push(`[${panelOut[0]}]null${subs}[${base}]`);
   }
-  args.push('-filter_complex', lines.join(';'), '-map', '[vout]');
+  let vout = base;
+  if (emojis.length > 0) {
+    const ov = buildEmojiOverlays('vsub', emojis, pieces.length);
+    args.push(...ov.inputArgs);
+    lines.push(...ov.lines);
+    vout = ov.out;
+  }
+  args.push('-filter_complex', lines.join(';'), '-map', `[${vout}]`);
   if (opts.hasAudio) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '160k');
   args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', opts.outPath);
   return args;

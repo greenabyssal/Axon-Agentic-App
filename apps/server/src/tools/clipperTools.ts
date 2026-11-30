@@ -1,7 +1,8 @@
-import type { ClipPacing, ClipStyle, ClipTransition, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
+import type { CaptionOptions, ClipPacing, ClipStyle, ClipTransition, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import path from 'node:path';
 import { searchTranscript, snapToTranscript } from '../media/subtitles.js';
+import { availableEmojis, isKnownEmoji } from '../media/emojiAssets.js';
 import { AUDIO_FILE_EXTS, isUserProvidedFile, type LocalVideoProvenance } from './localVideoTools.js';
 import type { ToolContext, ToolHandler, ToolOutcome } from './registry.js';
 import type { JsonSchema } from '../llm/toolTypes.js';
@@ -517,7 +518,7 @@ export function buildClipperTools(
     spec: {
       name: 'set_clip_style',
       description:
-        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("word_pop" = 1-3 big words at a time, "sentence", "off"), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: call detect_facecam first (preview_frame + the user dragging a box in the clip panel if it finds nothing).',
+        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("colorful" = one word at a time in a heavy rounded font, colors changing word to word, pop-in, emoji popping on keywords: the gaming/reaction Shorts look; "word_pop" = 1-3 big white words; "sentence"; "off") and captionOptions (colors, position, word count, emoji), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: call detect_facecam first (preview_frame + the user dragging a box in the clip panel if it finds nothing).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -535,7 +536,23 @@ export function buildClipperTools(
             },
             required: ['x', 'y', 'w', 'h'],
           },
-          captionStyle: { type: 'string', enum: ['word_pop', 'sentence', 'off'] },
+          captionStyle: { type: 'string', enum: ['colorful', 'word_pop', 'sentence', 'off'] },
+          captionOptions: {
+            type: 'object',
+            description: 'Caption fine-tuning. Only the fields you pass change; null resets to the style defaults.',
+            properties: {
+              maxWords: { type: 'number', description: 'Words shown at once, 1-3 (colorful default 1, word_pop 3)' },
+              colors: { type: 'array', items: { type: 'string' }, description: 'Word colors #RRGGBB used in turn; [] = white/yellow/cyan/green' },
+              position: { type: 'string', enum: ['auto', 'seam', 'middle', 'lower'], description: 'seam = right under the title bar on top of the gameplay (split_facecam); middle; lower third' },
+              emphasizeReactions: { type: 'boolean', description: 'Reaction words ("no", "what", "oh my god") bigger and red/yellow (default true)' },
+              emojis: { type: 'string', enum: ['off', 'auto', 'listed'], description: 'auto = emoji pop on keywords (crocodile 🐊, money 💰, lol 😂...) plus emojiWords; listed = only emojiWords; default auto for colorful, off otherwise' },
+              emojiWords: {
+                type: 'array',
+                description: 'Extra spoken word -> emoji pairs, e.g. [{"word":"trunk","emoji":"😱"}]. Only emoji from the bundled set work.',
+                items: { type: 'object', properties: { word: { type: 'string' }, emoji: { type: 'string' } }, required: ['word', 'emoji'] },
+              },
+            },
+          },
           hookTitle: { type: 'string', description: 'Title shown the whole clip, e.g. "Foltyn opened the WRONG TRUNK in GTA 6". Empty string removes it.' },
           hookHighlight: { type: 'array', items: { type: 'string' }, description: 'Words/phrases of hookTitle drawn in red, e.g. ["WRONG TRUNK"]' },
           focusX: { type: 'number', description: 'Horizontal crop center 0..1 (0 left, 0.5 middle, 1 right)' },
@@ -556,7 +573,7 @@ export function buildClipperTools(
       },
     },
     textExample:
-      '{"toolCall":{"name":"set_clip_style","layout":"split_facecam","facecam":{"x":0.7,"y":0,"w":0.3,"h":0.3},"captionStyle":"word_pop","hookTitle":"Foltyn opened the WRONG TRUNK","hookHighlight":["WRONG TRUNK"]}}',
+      '{"toolCall":{"name":"set_clip_style","layout":"split_facecam","captionStyle":"colorful","captionOptions":{"emojis":"auto","emojiWords":[{"word":"trunk","emoji":"😱"}]},"hookTitle":"Foltyn opened the WRONG TRUNK","hookHighlight":["WRONG TRUNK"]}}',
     async run(args, ctx) {
       const target = resolveJob(ctx, args);
       if ('error' in target) return { observation: target.error, isError: true };
@@ -591,6 +608,30 @@ export function buildClipperTools(
         patch.facecam = { x: Number(f.x), y: Number(f.y), w: Number(f.w), h: Number(f.h) };
       }
       if (typeof args.captionStyle === 'string') patch.captionStyle = args.captionStyle as ClipStyle['captionStyle'];
+      if (args.captionOptions === null) patch.captionOptions = null;
+      else if (args.captionOptions && typeof args.captionOptions === 'object') {
+        const o = args.captionOptions as Record<string, unknown>;
+        const opts: Partial<CaptionOptions> = {};
+        if (o.maxWords !== undefined) opts.maxWords = o.maxWords === null ? null : Math.round(Number(o.maxWords));
+        if (Array.isArray(o.colors)) opts.colors = o.colors.map((c) => String(c).trim());
+        if (typeof o.position === 'string') opts.position = o.position as CaptionOptions['position'];
+        if (typeof o.emphasizeReactions === 'boolean') opts.emphasizeReactions = o.emphasizeReactions;
+        if (o.emojis === null || typeof o.emojis === 'string') opts.emojis = o.emojis as CaptionOptions['emojis'];
+        if (Array.isArray(o.emojiWords)) {
+          const pairs = o.emojiWords
+            .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+            .map((p) => ({ word: String(p.word ?? '').trim(), emoji: String(p.emoji ?? '').trim() }));
+          const unknown = pairs.filter((p) => !isKnownEmoji(p.emoji)).map((p) => p.emoji || '(empty)');
+          if (unknown.length > 0) {
+            return {
+              observation: `These emoji are not in the bundled set: ${unknown.join(' ')}. Pick from: ${availableEmojis().join(' ')}. Nothing was changed.`,
+              isError: true,
+            };
+          }
+          opts.emojiWords = pairs;
+        }
+        patch.captionOptions = opts;
+      }
       if (typeof args.hookTitle === 'string') patch.hookTitle = args.hookTitle.trim() || null;
       if (Array.isArray(args.hookHighlight)) patch.hookHighlight = args.hookHighlight.map(String);
       if (args.focusX !== undefined) patch.focusX = Number(args.focusX);
