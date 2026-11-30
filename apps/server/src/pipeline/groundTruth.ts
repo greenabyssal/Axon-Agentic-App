@@ -1,5 +1,16 @@
-import type { PendingActionRecord, SignalRecord } from '@agentapp/shared';
+import type { PendingActionRecord, SignalRecord, TranscriptSegment, VideoClipCandidate } from '@agentapp/shared';
 import type { CapabilitySnapshot } from './capabilityAdvisor.js';
+import { describePlan, planClipEdit } from '../media/editPlan.js';
+
+/** "edit: 6 pieces, 18.7s, zoom 1.08/1.22, 1 zoom_ghost" for multi-piece or paced clips; '' otherwise. */
+function editLine(c: VideoClipCandidate, segments: TranscriptSegment[]): string {
+  const p = c.style?.pacing;
+  if (!(c.cuts && c.cuts.length > 1) && !p) return '';
+  const pacing = p
+    ? ` (pacing: trimSilences ${p.trimSilences ? `on >${p.silenceGapSec}s` : 'off'}, zoomRhythm ${p.zoomRhythm.length ? p.zoomRhythm.join('/') : 'off'}, punchIn ${p.punchInZoom ?? 'off'}, jumpTransition ${p.jumpTransition})`
+    : '';
+  return `edit: ${describePlan(planClipEdit(c, c.style, segments))}${pacing}`;
+}
 
 /**
  * Live Axon state injected into the system prompt on every turn, so the model reads clip ids,
@@ -44,7 +55,7 @@ function linkedJobLines(jobs: SignalRecord[]): string {
             c.style
               ? `, style ${c.style.layout}${c.style.layout === 'split_facecam' && !c.style.facecam ? ' (facecam NOT set)' : ''}, captions ${c.style.captionStyle ?? 'default'}`
               : ''
-          }`
+          }${editLine(c, vj?.transcriptSegments ?? []) ? `, ${editLine(c, vj?.transcriptSegments ?? [])}` : ''}`
       );
       return [head, ...lines].join('\n');
     })
@@ -83,6 +94,13 @@ export function buildClipperStateBlock(input: {
         ? `style: ${st.layout}${st.layout === 'split_facecam' ? (st.facecam ? ` facecam x${st.facecam.x} y${st.facecam.y} w${st.facecam.w} h${st.facecam.h}` : ' (facecam NOT set)') : ''}, captions ${st.captionStyle ?? (job.burnSubtitles ? 'sentence' : 'off')}, zoom ${st.zoom}, focusX ${st.focusX}${st.hookTitle ? `, title "${oneLine(st.hookTitle, 80)}"${st.hookHighlight.length ? ` (red: ${st.hookHighlight.join(', ')})` : ''}` : ''}`
         : 'style: plain crop (no set_clip_style yet)'
     );
+    if (c.cuts && c.cuts.length > 1) {
+      parts.push(
+        `pieces: ${c.cuts.map((p) => `${p.startSec}-${p.endSec}${p.zoom ? ` z${p.zoom}` : ''}${p.transition ? ` ${p.transition}` : ''}`).join(', ')}`
+      );
+    }
+    const edit = editLine(c, job.transcriptSegments);
+    if (edit) parts.push(edit);
     if (c.errorMessage) parts.push(`last error: ${oneLine(c.errorMessage, 160)}`);
     return `  ${parts.join(' | ')}`;
   });

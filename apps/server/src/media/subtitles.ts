@@ -392,7 +392,9 @@ export function highlightAssText(text: string, highlight: string[]): string {
 export function chunkWordsForPop(
   words: TranscriptWord[],
   maxWords = 3,
-  maxSpanSec = 1.1
+  maxSpanSec = 1.1,
+  /** Times where a chunk must end (the joins of a multi-piece clip). */
+  breaks: number[] = []
 ): TranscriptWord[][] {
   const chunks: TranscriptWord[][] = [];
   let cur: TranscriptWord[] = [];
@@ -402,7 +404,8 @@ export function chunkWordsForPop(
   };
   for (const w of words) {
     const prev = cur.at(-1);
-    if (prev && (w.startSec - prev.endSec > 0.35 || w.endSec - cur[0].startSec > maxSpanSec)) flush();
+    const crossesBreak = prev ? breaks.some((b) => b > prev.startSec + 1e-6 && b <= w.startSec + 1e-6) : false;
+    if (prev && (crossesBreak || w.startSec - prev.endSec > 0.35 || w.endSec - cur[0].startSec > maxSpanSec)) flush();
     cur.push(w);
     // Punctuation ends a chunk, unless that would flash a word for less than ~0.3s.
     const span = w.endSec - cur[0].startSec;
@@ -410,6 +413,43 @@ export function chunkWordsForPop(
   }
   flush();
   return chunks;
+}
+
+/**
+ * Moves the transcript onto the timeline of a multi-piece clip: words inside each source range,
+ * shifted so the pieces play back to back from 0. Also returns where each piece starts.
+ */
+export function remapSegmentsToCuts(
+  segments: TranscriptSegment[],
+  cuts: Array<{ startSec: number; endSec: number }>
+): { segments: TranscriptSegment[]; breaks: number[]; durationSec: number } {
+  const out: TranscriptSegment[] = [];
+  const breaks: number[] = [];
+  let at = 0;
+  for (const cut of cuts) {
+    if (at > 0) breaks.push(Number(at.toFixed(3)));
+    const words = segments
+      .filter((s) => s.endSec > cut.startSec && s.startSec < cut.endSec)
+      .flatMap((s) => wordsOfSegment(s))
+      // A word belongs to a piece when it starts inside it with time left to be heard.
+      .filter((w) => w.startSec >= cut.startSec - 0.05 && w.startSec < cut.endSec - 0.12)
+      .map((w) => ({
+        startSec: Number((Math.max(w.startSec, cut.startSec) - cut.startSec + at).toFixed(3)),
+        endSec: Number((Math.min(w.endSec, cut.endSec) - cut.startSec + at).toFixed(3)),
+        text: w.text,
+      }))
+      .filter((w) => w.endSec > w.startSec);
+    if (words.length > 0) {
+      out.push({
+        startSec: words[0].startSec,
+        endSec: words[words.length - 1].endSec,
+        text: words.map((w) => w.text).join(' '),
+        words,
+      });
+    }
+    at += cut.endSec - cut.startSec;
+  }
+  return { segments: out, breaks, durationSec: Number(at.toFixed(3)) };
 }
 
 export interface AssCaptionLayout {
@@ -430,6 +470,8 @@ export function buildAssSubtitles(input: {
   layout: AssCaptionLayout;
   hookTitle?: string | null;
   hookHighlight?: string[];
+  /** Clip-relative times where captions must not run across (joins of a multi-piece clip). */
+  breaksAt?: number[];
 }): string {
   const { width: W, height: H, captionY } = input.layout;
   // Sizes are tuned for 1080x1920; landscape canvases scale by their overall size, not height only.
@@ -472,7 +514,7 @@ export function buildAssSubtitles(input: {
       }));
     const pos = `{\\pos(${cx},${Math.round(captionY)})}`;
     if (input.captionStyle === 'word_pop') {
-      const chunks = chunkWordsForPop(words);
+      const chunks = chunkWordsForPop(words, 3, 1.1, input.breaksAt ?? []);
       chunks.forEach((chunk, i) => {
         const start = chunk[0].startSec;
         // Hold each pop until the next one so the screen never flickers empty mid-sentence.
@@ -484,7 +526,7 @@ export function buildAssSubtitles(input: {
       });
     } else {
       // Classic captions: up to 7 words / 3.5s per line, same pause and punctuation breaks.
-      const lines = chunkWordsForPop(words, 7, 3.5);
+      const lines = chunkWordsForPop(words, 7, 3.5, input.breaksAt ?? []);
       lines.forEach((line, i) => {
         const start = line[0].startSec;
         const next = lines[i + 1]?.[0].startSec;

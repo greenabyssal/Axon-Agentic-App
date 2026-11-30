@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ClipAudioPlanSchema,
+  ClipCutSchema,
   ClipStyleSchema,
+  type ClipCut,
+  type ClipPacing,
   type ClipAudioPlan,
   type ClipStyle,
   type MixClipAudioInput,
@@ -31,9 +34,12 @@ import {
   lastSentenceEndWithin,
   parsePlainTranscript,
   parseSubtitles,
+  remapSegmentsToCuts,
   segmentsToSrt,
 } from './subtitles.js';
 import { styledCanvas, type StyledRenderSpec } from './runner.js';
+import { describePlan, needsMultiCutRender, planClipEdit } from './editPlan.js';
+import { analyzeReferenceStyle, type ReferenceStyleReport } from './styleAnalyzer.js';
 import { transcribeAudioWithStt } from './stt.js';
 import { resolveSignalLanguage, uiText } from '../pipeline/replyLanguage.js';
 
@@ -230,6 +236,13 @@ export class VideoClipOrchestrator {
 
   getMediaDir(): string {
     return this.mediaDir;
+  }
+
+  /** Measures the editing style of a reference video (layout, cut rhythm, flashes, blur transitions). */
+  async analyzeReference(filePath: string): Promise<ReferenceStyleReport> {
+    if (!fs.existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
+    const cfg = this.db.getMediaSettings();
+    return analyzeReferenceStyle(this.runner, { ffmpegPath: cfg.ffmpegPath, ffprobePath: cfg.ffprobePath }, filePath);
   }
 
   /**
@@ -904,21 +917,72 @@ ${formatTranscriptForLlm(segments)}`;
     return { startSec: Number(startSec.toFixed(2)), endSec: Number(end.toFixed(2)) };
   }
 
-  /** Changes a clip's timing and/or title. A timing change drops the old render. */
+  /** Validates the pieces of a multi-piece clip; returns them rounded plus the overall span. */
+  private checkCuts(
+    job: VideoJobSnapshot,
+    cuts: Array<Partial<ClipCut> & { startSec: number; endSec: number }>
+  ): { cuts: ClipCut[]; startSec: number; endSec: number } {
+    if (cuts.length === 0) throw new Error('cuts needs at least one {startSec, endSec}.');
+    if (cuts.length > 40) throw new Error('A clip can have at most 40 pieces.');
+    const dur = job.durationSec && job.durationSec > 0 ? job.durationSec : null;
+    const out = cuts.map((c, i) => {
+      const parsed = ClipCutSchema.safeParse(c);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        throw new Error(`Piece ${i + 1}: invalid ${issue.path.join('.') || 'value'}: ${issue.message}`);
+      }
+      const p = parsed.data;
+      const end = dur !== null ? Math.min(p.endSec, dur) : p.endSec;
+      if (dur !== null && p.startSec >= dur) throw new Error(`Piece ${i + 1} starts past the end of the video (${Math.round(dur)}s).`);
+      if (end - p.startSec < 0.3) throw new Error(`Piece ${i + 1} must be at least 0.3s long (endSec > startSec).`);
+      return { ...p, startSec: Number(p.startSec.toFixed(2)), endSec: Number(end.toFixed(2)) };
+    });
+    const total = out.reduce((s, c) => s + (c.endSec - c.startSec), 0);
+    if (total > 600) throw new Error(`The pieces add up to ${Math.round(total)}s; a clip can be at most 600 seconds long.`);
+    return {
+      cuts: out,
+      startSec: Math.min(...out.map((c) => c.startSec)),
+      endSec: Math.max(...out.map((c) => c.endSec)),
+    };
+  }
+
+  /**
+   * Changes a clip's timing and/or title. `cuts` makes it a multi-piece clip (null = back to one
+   * range); a plain start/end change also drops the pieces. A timing change drops the old render.
+   */
   updateClip(
     signalId: string,
     clipId: string,
-    patch: { startSec?: number; endSec?: number; title?: string }
+    patch: {
+      startSec?: number;
+      endSec?: number;
+      title?: string;
+      cuts?: Array<Partial<ClipCut> & { startSec: number; endSec: number }> | null;
+    }
   ): { signal: SignalRecord; clip: VideoClipCandidate } {
     const { videoJob: job } = this.requireJob(signalId);
     const clip = job.clips.find((c) => c.id === clipId);
     if (!clip) throw new Error('Clip candidate not found');
     this.assertNotBusy(signalId, clip);
-    const range = this.checkRange(job, patch.startSec ?? clip.startSec, patch.endSec ?? clip.endSec);
-    const timingChanged = range.startSec !== clip.startSec || range.endSec !== clip.endSec;
+    let range: { startSec: number; endSec: number };
+    let cuts: ClipCut[] | null;
+    if (patch.cuts && patch.cuts.length > 0) {
+      const checked = this.checkCuts(job, patch.cuts);
+      range = { startSec: checked.startSec, endSec: checked.endSec };
+      cuts = checked.cuts.length > 1 || checked.cuts.some((c) => c.zoom !== null || c.transition !== null) ? checked.cuts : null;
+    } else {
+      const rangeTouched = patch.startSec !== undefined || patch.endSec !== undefined || patch.cuts === null;
+      range = this.checkRange(job, patch.startSec ?? clip.startSec, patch.endSec ?? clip.endSec);
+      cuts = rangeTouched ? null : (clip.cuts ?? null);
+    }
+    const timingChanged =
+      range.startSec !== clip.startSec ||
+      range.endSec !== clip.endSec ||
+      JSON.stringify(cuts ?? null) !== JSON.stringify(clip.cuts ?? null);
     let next: VideoClipCandidate = {
       ...clip,
       ...range,
+      cuts,
       title: patch.title?.trim() ? patch.title.trim().slice(0, 100) : clip.title,
     };
     if (timingChanged) next = VideoClipOrchestrator.stale(next);
@@ -932,11 +996,25 @@ ${formatTranscriptForLlm(segments)}`;
   /** Adds a clip by hand. It copies the style of the first styled clip, so a set look carries over. */
   addClip(
     signalId: string,
-    input: { startSec: number; endSec: number; title?: string; hookReason?: string }
+    input: {
+      startSec: number;
+      endSec: number;
+      title?: string;
+      hookReason?: string;
+      cuts?: Array<Partial<ClipCut> & { startSec: number; endSec: number }> | null;
+    }
   ): { signal: SignalRecord; clip: VideoClipCandidate } {
     const { videoJob: job } = this.requireJob(signalId);
     if (job.clips.length >= 20) throw new Error('This job already has 20 clips; remove one first.');
-    const range = this.checkRange(job, input.startSec, input.endSec);
+    let range: { startSec: number; endSec: number };
+    let cuts: ClipCut[] | null = null;
+    if (input.cuts && input.cuts.length > 0) {
+      const checked = this.checkCuts(job, input.cuts);
+      range = { startSec: checked.startSec, endSec: checked.endSec };
+      cuts = checked.cuts;
+    } else {
+      range = this.checkRange(job, input.startSec, input.endSec);
+    }
     const template = job.clips.find((c) => c.style)?.style ?? null;
     const clip: VideoClipCandidate = {
       id: crypto.randomUUID(),
@@ -950,6 +1028,7 @@ ${formatTranscriptForLlm(segments)}`;
       audioPlan: null,
       audioMixed: false,
       style: template ? { ...template, hookTitle: null, hookHighlight: [] } : null,
+      cuts,
     };
     const signal = this.writeClips(signalId, [...job.clips, clip]);
     return { signal, clip };
@@ -974,7 +1053,7 @@ ${formatTranscriptForLlm(segments)}`;
   setClipStyle(
     signalId: string,
     clipIds: string[] | null,
-    patch: Partial<ClipStyle>
+    patch: Partial<Omit<ClipStyle, 'pacing'>> & { pacing?: Partial<ClipPacing> | null }
   ): { signal: SignalRecord; changed: VideoClipCandidate[] } {
     const { videoJob: job } = this.requireJob(signalId);
     const targets = clipIds ? job.clips.filter((c) => clipIds.includes(c.id)) : job.clips;
@@ -983,7 +1062,10 @@ ${formatTranscriptForLlm(segments)}`;
     const changed: VideoClipCandidate[] = [];
     const clips = job.clips.map((c) => {
       if (!targets.includes(c)) return c;
-      const parsed = ClipStyleSchema.safeParse({ ...(c.style ?? {}), ...patch });
+      // pacing merges field by field, so "turn on trimSilences" keeps the zoom rhythm already set.
+      const merged: Record<string, unknown> = { ...(c.style ?? {}), ...patch };
+      if (patch.pacing) merged.pacing = { ...(c.style?.pacing ?? {}), ...patch.pacing };
+      const parsed = ClipStyleSchema.safeParse(merged);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
         throw new Error(`Invalid style ${issue.path.join('.') || 'value'}: ${issue.message}`);
@@ -1070,7 +1152,8 @@ ${formatTranscriptForLlm(segments)}`;
 
     try {
       const clip = job.clips[clipIdx];
-      const style = clip.style ?? null;
+      // A multi-piece clip without a look of its own still needs the styled (filter graph) path.
+      const style = clip.style ?? (clip.cuts && clip.cuts.length > 1 ? ClipStyleSchema.parse({}) : null);
       const sourcePatch = await this.ensureSource(job, jobWorkDir, { needSize: Boolean(style) });
       if (sourcePatch) {
         job = { ...job, ...sourcePatch };
@@ -1097,6 +1180,47 @@ ${formatTranscriptForLlm(segments)}`;
         };
         const captionStyle = style.captionStyle ?? (job.burnSubtitles ? 'sentence' : 'off');
         const hookTitle = style.hookTitle?.trim() || null;
+        const plan = planClipEdit(clip, style, job.transcriptSegments);
+        if (needsMultiCutRender(plan)) {
+          let assPath: string | null = null;
+          if (hookTitle || (captionStyle !== 'off' && job.transcriptSegments.length > 0)) {
+            const remapped = remapSegmentsToCuts(job.transcriptSegments, plan.cuts);
+            assPath = path.join(clipsOutDir, `${clip.id}.ass`);
+            fs.writeFileSync(
+              assPath,
+              buildAssSubtitles({
+                segments: remapped.segments,
+                clipStartSec: 0,
+                clipEndSec: remapped.durationSec,
+                captionStyle,
+                layout: styledCanvas(spec),
+                hookTitle,
+                hookHighlight: style.hookHighlight,
+                breaksAt: remapped.breaks,
+              }),
+              'utf8'
+            );
+          }
+          const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, job.sourceVideoPath!);
+          await this.runner.renderMultiCutClip(mediaCfg.ffmpegPath, {
+            sourceVideoPath: job.sourceVideoPath!,
+            outPath,
+            spec,
+            pieces: plan.cuts,
+            assPath,
+            hasAudio: probe.hasAudio,
+          });
+          setClipState({ status: 'ready', outputFilename, errorMessage: null, audioMixed: false });
+          this.recordToolStep({
+            signalId,
+            stepName: 'ffmpeg_render',
+            status: 'success',
+            inputObj: { clip: clip.title },
+            outputObj: { outputFilename, layout: style.layout, captionStyle, edit: describePlan(plan) },
+            durationMs: Date.now() - started,
+          });
+          return signal;
+        }
         let assPath: string | null = null;
         if (hookTitle || (captionStyle !== 'off' && job.transcriptSegments.length > 0)) {
           const canvas = styledCanvas(spec);

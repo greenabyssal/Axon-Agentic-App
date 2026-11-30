@@ -1,9 +1,10 @@
-import type { ClipStyle, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
+import type { ClipPacing, ClipStyle, ClipTransition, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import path from 'node:path';
 import { searchTranscript, snapToTranscript } from '../media/subtitles.js';
 import { AUDIO_FILE_EXTS, isUserProvidedFile, type LocalVideoProvenance } from './localVideoTools.js';
 import type { ToolContext, ToolHandler, ToolOutcome } from './registry.js';
+import type { JsonSchema } from '../llm/toolTypes.js';
 
 /**
  * Clipper-mode chat tools. They only write local files inside the job's media folder, so they
@@ -90,6 +91,8 @@ function ffmpegMissing(ctx: ToolContext): ToolOutcome | null {
 }
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const TRANSITIONS: ClipTransition[] = ['cut', 'zoom_ghost', 'flash', 'whip'];
 
 export function buildClipperTools(
   video: VideoClipOrchestrator,
@@ -288,7 +291,38 @@ export function buildClipperTools(
     return Number.isFinite(n) ? n : undefined;
   };
   const describeClip = (clips: VideoClipCandidate[], c: VideoClipCandidate) =>
-    `${clipLabel(clips, c)} ${c.startSec}-${c.endSec}s (${Math.round(c.endSec - c.startSec)}s), status ${c.status}`;
+    c.cuts && c.cuts.length > 1
+      ? `${clipLabel(clips, c)} ${c.cuts.length} pieces (${c.cuts.map((p) => `${p.startSec}-${p.endSec}`).join(', ')}; ${Math.round(c.cuts.reduce((s, p) => s + p.endSec - p.startSec, 0))}s), status ${c.status}`
+      : `${clipLabel(clips, c)} ${c.startSec}-${c.endSec}s (${Math.round(c.endSec - c.startSec)}s), status ${c.status}`;
+
+  /** cuts arg -> pieces; undefined when absent, null for an empty list (= back to one range). */
+  const cutsArg = (v: unknown): Array<{ startSec: number; endSec: number; zoom: number | null; transition: ClipTransition | null }> | null | undefined => {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || v.length === 0) return null;
+    return v.map((raw, i) => {
+      const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+      const startSec = numArg(o.startSec);
+      const endSec = numArg(o.endSec);
+      if (startSec === undefined || endSec === undefined) throw new Error(`cuts[${i}] needs numeric startSec and endSec`);
+      const transition = typeof o.transition === 'string' && TRANSITIONS.includes(o.transition as ClipTransition) ? (o.transition as ClipTransition) : null;
+      return { startSec, endSec, zoom: numArg(o.zoom) ?? null, transition };
+    });
+  };
+  const CUTS_PROP = {
+    type: 'array',
+    description:
+      'Several SOURCE ranges played back to back as ONE clip (jump cuts / montage), in play order. Each: {startSec, endSec, zoom? (1-3 punch-in for that piece), transition? ("cut" | "zoom_ghost" | "flash" | "whip", into that piece)}. Take times from search_transcript. Empty array = back to one range.',
+    items: {
+      type: 'object',
+      properties: {
+        startSec: { type: 'number' },
+        endSec: { type: 'number' },
+        zoom: { type: 'number' },
+        transition: { type: 'string', enum: TRANSITIONS },
+      },
+      required: ['startSec', 'endSec'],
+    },
+  } satisfies JsonSchema;
 
   const searchTranscriptTool: ToolHandler = {
     spec: {
@@ -330,7 +364,7 @@ export function buildClipperTools(
     spec: {
       name: 'edit_clip',
       description:
-        'Change the start/end time or title of one clip of THIS job ("majuin awal clip 2 tiga detik", "potong clip 1 jadi 20 detik"). The edit is saved immediately; a rendered clip goes back to "suggested" and must be rendered again. Edges snap to full sentences unless snapToSentences is false.',
+        'Change the start/end time or title of one clip of THIS job ("majuin awal clip 2 tiga detik", "potong clip 1 jadi 20 detik"), or make it a multi-piece clip with `cuts` (several source moments stitched as one Short, each with its own zoom/transition). The edit is saved immediately; a rendered clip goes back to "suggested" and must be rendered again. start/end edges snap to full sentences unless snapToSentences is false (cuts are used exactly as given).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -338,6 +372,7 @@ export function buildClipperTools(
           clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE, e.g. "2"' },
           startSec: { type: 'number', description: 'New start, seconds in the SOURCE video' },
           endSec: { type: 'number', description: 'New end, seconds in the SOURCE video' },
+          cuts: CUTS_PROP,
           title: { type: 'string', description: 'New clip title' },
           snapToSentences: { type: 'boolean', description: 'Default true' },
         },
@@ -352,6 +387,26 @@ export function buildClipperTools(
       const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
       if (!clip) {
         return { observation: `Unknown clip "${String(args.clipId)}". Valid clips: ${validClipList(job.clips)}.`, isError: true };
+      }
+      let cuts: ReturnType<typeof cutsArg>;
+      try {
+        cuts = cutsArg(args.cuts);
+      } catch (err) {
+        return { observation: `edit_clip failed: ${errText(err)}`, isError: true };
+      }
+      if (cuts !== undefined) {
+        try {
+          const { signal, clip: next } = video.updateClip(jobId, clip.id, {
+            cuts,
+            title: typeof args.title === 'string' ? args.title : undefined,
+          });
+          const clips = signal.videoJob?.clips ?? job.clips;
+          return {
+            observation: `Saved: ${describeClip(clips, next)}. Call render_clips when the user wants the video.`,
+          };
+        } catch (err) {
+          return { observation: `edit_clip failed: ${errText(err)}`, isError: true };
+        }
       }
       let startSec = numArg(args.startSec) ?? clip.startSec;
       let endSec = numArg(args.endSec) ?? clip.endSec;
@@ -379,18 +434,18 @@ export function buildClipperTools(
     spec: {
       name: 'add_clip',
       description:
-        'Add a new clip to THIS job from a source time range (find it with search_transcript first). It takes the style of the first styled clip. Saved immediately as "suggested".',
+        'Add a new clip to THIS job from a source time range, or from several ranges with `cuts` (a montage of moments, like a reaction Short). Find times with search_transcript first. It takes the style of the first styled clip. Saved immediately as "suggested".',
       inputSchema: {
         type: 'object',
         properties: {
           jobId: JOB_ID_PROP,
-          startSec: { type: 'number', description: 'Start, seconds in the SOURCE video' },
-          endSec: { type: 'number', description: 'End, seconds in the SOURCE video' },
+          startSec: { type: 'number', description: 'Start, seconds in the SOURCE video (not needed with cuts)' },
+          endSec: { type: 'number', description: 'End, seconds in the SOURCE video (not needed with cuts)' },
+          cuts: CUTS_PROP,
           title: { type: 'string', description: 'Short punchy title' },
           hookReason: { type: 'string', description: 'Why this moment works (one line)' },
           snapToSentences: { type: 'boolean', description: 'Default true' },
         },
-        required: ['startSec', 'endSec'],
       },
     },
     textExample: '{"toolCall":{"name":"add_clip","startSec":120,"endSec":145,"title":"Ular di bagasi"}}',
@@ -398,18 +453,25 @@ export function buildClipperTools(
       const target = resolveJob(ctx, args);
       if ('error' in target) return { observation: target.error, isError: true };
       const { job, jobId } = target;
-      let startSec = numArg(args.startSec);
-      let endSec = numArg(args.endSec);
-      if (startSec === undefined || endSec === undefined) {
-        return { observation: 'add_clip needs numeric startSec and endSec.', isError: true };
+      let cuts: ReturnType<typeof cutsArg>;
+      try {
+        cuts = cutsArg(args.cuts);
+      } catch (err) {
+        return { observation: `add_clip failed: ${errText(err)}`, isError: true };
       }
-      if (args.snapToSentences !== false) {
+      let startSec = numArg(args.startSec) ?? cuts?.[0]?.startSec;
+      let endSec = numArg(args.endSec) ?? cuts?.[0]?.endSec;
+      if (startSec === undefined || endSec === undefined) {
+        return { observation: 'add_clip needs numeric startSec and endSec, or a cuts list.', isError: true };
+      }
+      if (!cuts && args.snapToSentences !== false) {
         ({ startSec, endSec } = snapToTranscript(startSec, endSec, job.transcriptSegments));
       }
       try {
         const { signal, clip } = video.addClip(jobId, {
           startSec,
           endSec,
+          cuts: cuts ?? null,
           title: typeof args.title === 'string' ? args.title : undefined,
           hookReason: typeof args.hookReason === 'string' ? args.hookReason : undefined,
         });
@@ -478,6 +540,18 @@ export function buildClipperTools(
           hookHighlight: { type: 'array', items: { type: 'string' }, description: 'Words/phrases of hookTitle drawn in red, e.g. ["WRONG TRUNK"]' },
           focusX: { type: 'number', description: 'Horizontal crop center 0..1 (0 left, 0.5 middle, 1 right)' },
           zoom: { type: 'number', description: '1 = none, up to 3 = punch-in' },
+          pacing: {
+            type: 'object',
+            description:
+              'Automatic editing rhythm (take the values from a Short-form Editor recipe). Only the fields you pass change; null turns pacing off.',
+            properties: {
+              trimSilences: { type: 'boolean', description: 'Cut out pauses between words (jump cuts)' },
+              silenceGapSec: { type: 'number', description: 'Pause length that gets cut, 0.2-3 (default 0.4)' },
+              zoomRhythm: { type: 'array', items: { type: 'number' }, description: 'Zoom levels cycled per piece, e.g. [1.08, 1.22]; [] = off' },
+              punchInZoom: { type: 'number', description: 'Extra zoom on reaction pieces ("oh my gosh!"), e.g. 1.32; omit/0 = off' },
+              jumpTransition: { type: 'string', enum: TRANSITIONS, description: 'Transition where the clip jumps to another moment' },
+            },
+          },
         },
       },
     },
@@ -499,7 +573,18 @@ export function buildClipperTools(
           ids.push(c.id);
         }
       }
-      const patch: Partial<ClipStyle> = {};
+      const patch: Parameters<VideoClipOrchestrator['setClipStyle']>[2] = {};
+      if (args.pacing === null) patch.pacing = null;
+      else if (args.pacing && typeof args.pacing === 'object') {
+        const p = args.pacing as Record<string, unknown>;
+        const pacing: Partial<ClipPacing> = {};
+        if (typeof p.trimSilences === 'boolean') pacing.trimSilences = p.trimSilences;
+        if (p.silenceGapSec !== undefined) pacing.silenceGapSec = Number(p.silenceGapSec);
+        if (Array.isArray(p.zoomRhythm)) pacing.zoomRhythm = p.zoomRhythm.map(Number);
+        if (p.punchInZoom !== undefined) pacing.punchInZoom = p.punchInZoom === null || Number(p.punchInZoom) < 1 ? null : Number(p.punchInZoom);
+        if (typeof p.jumpTransition === 'string') pacing.jumpTransition = p.jumpTransition as ClipTransition;
+        patch.pacing = pacing;
+      }
       if (typeof args.layout === 'string') patch.layout = args.layout as ClipStyle['layout'];
       if (args.facecam && typeof args.facecam === 'object') {
         const f = args.facecam as Record<string, unknown>;

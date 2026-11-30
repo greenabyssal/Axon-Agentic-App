@@ -33,6 +33,7 @@ import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrch
 import { buildClipperTools } from '../tools/clipperTools.js';
 import { buildVideoJobBridgeTools } from '../tools/videoJobBridge.js';
 import { buildLocalVideoTools, LocalVideoProvenance } from '../tools/localVideoTools.js';
+import { buildEditStyleTools, EDITOR_SKILL_SLUG } from '../tools/editStyleTools.js';
 import { buildSkillTools, parseSlashSkill, renderSkillForModel } from '../tools/skillTools.js';
 import { buildWebTools, WebProvenance } from '../tools/webTools.js';
 import { buildChatAudioTools, type ChatAudioDeps } from '../tools/audioTools.js';
@@ -954,7 +955,7 @@ export class AnalysisOrchestrator {
       .filter((s) => s.agentType === 'video_clip' && s.videoJob?.sourceChatId === signal.id);
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
-      ...(signal.agentType === 'chat' ? buildSkillTools(this.skillsManager) : []),
+      ...(signal.agentType === 'chat' || signal.agentType === 'video_clip' ? buildSkillTools(this.skillsManager) : []),
       ...(signal.agentType === 'chat' && this.mcpManager ? buildMcpConnectTools(this.mcpDiscoveryEnv) : []),
       ...((signal.agentType === 'chat' || signal.agentType === 'video_clip') && this.videoOrchestrator
         ? [
@@ -964,6 +965,11 @@ export class AnalysisOrchestrator {
               provenance: this.localVideoProvenance,
               roots: this.videoSearchRoots,
               audioRoots: this.audioSearchRoots,
+            }),
+            ...buildEditStyleTools({
+              video: this.videoOrchestrator,
+              skills: this.skillsManager,
+              provenance: this.localVideoProvenance,
             }),
           ]
         : []),
@@ -1006,7 +1012,7 @@ export class AnalysisOrchestrator {
 2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. Only propose a terminal command when a CLI install/check is genuinely necessary.${
             handlerMap.has('start_video_clip_job')
               ? `
-3. When the user sends a YouTube link or a local video path (or a "📎 Video:" attachment line) and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. When they name a video file without its path ("cek file Foltyn di Downloads"), call find_local_videos first. To study a reference video they linked ("cek video ini"), call download_youtube_video. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips. When the user wants edits, a look/style, a render or audio for that job, keep working here with the Clipper tools (edit_clip, set_clip_style, preview_frame, render_clips, mix_clip_audio) and pass the job's jobId from AXON STATE; mention the "Open in Clipper →" card only for previewing.`
+3. When the user sends a YouTube link or a local video path (or a "📎 Video:" attachment line) and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. When they name a video file without its path ("cek file Foltyn di Downloads"), call find_local_videos first. To study a reference video they linked ("cek video ini"), call download_youtube_video. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips. When the user wants edits, a look/style, a render or audio for that job, keep working here with the Clipper tools (edit_clip, set_clip_style, preview_frame, render_clips, mix_clip_audio) and pass the job's jobId from AXON STATE; mention the "Open in Clipper →" card only for previewing. For an edited Short look (jump cuts, zoom per cut, transitions, "tiru gaya video ini") load use_skill {"slug":"${EDITOR_SKILL_SLUG}"} first; analyze a reference video with analyze_reference_style.`
               : ''
           }${
             handlerMap.has('propose_add_mcp_server')
@@ -1028,7 +1034,8 @@ export class AnalysisOrchestrator {
 5. For the look of a clip ("bikin kayak Shorts gaming", "facecam di atas", "caption per kata", "kasih judul", "zoom") call set_clip_style. split_facecam needs the facecam box: call preview_frame, ask the user which grid cells hold the facecam (unless they already said), then set facecam. After style or timing changes, call render_clips when the user wants the video.
 6. To clip a different video from here, call start_video_clip_job with the link, the "📎 Video:" path, or a path from find_local_videos; it opens as its own Clipper session. Find a video file the user names with find_local_videos (never say you cannot see their folders), and download/study a reference YouTube video with download_youtube_video. A job you start appears under "Jobs started from this session" in CLIPPER STATE: continue on it in the same reply by passing its jobId to edit_clip / set_clip_style / preview_frame / render_clips / mix_clip_audio. Never ask the user to open that other session to continue.
 7. For the user's OWN music or sound effects ("pakai lagu di folder Music", "pakai sfx boom.wav", a "📎 Audio:" attachment) call find_local_audio when you need the path, then mix_clip_audio with bgmFile / sfxFiles (atSec counted from the clip start). Never generate Lyria BGM when they gave their own song. Each mix starts from the clean render, so include every sound the clip should keep.
-8. Only claim abilities your tools have. You cannot add B-roll, stickers, transitions, speed ramps or merge clips yet: say so plainly instead of promising them.`
+8. Editing like a Short (jump cuts, zoom per cut, punch-ins, transitions "zoom_ghost" / "flash" / "whip", stitching several moments into one clip): first call use_skill {"slug":"${EDITOR_SKILL_SLUG}"} and follow its recipes. Stitch moments with edit_clip/add_clip \`cuts\`; set the rhythm with set_clip_style \`pacing\` (trimSilences, zoomRhythm, punchInZoom, jumpTransition); the renderer does the cutting and zooming itself. To copy a reference video's look ("tiru gaya video ini"), call analyze_reference_style on its file, apply the suggested layout + pacing, and offer save_edit_recipe so the look can be reused later.
+9. Only claim abilities your tools have. You cannot add B-roll, stickers, speed ramps or motion-tracked zooms yet: say so plainly instead of promising them.`
           : '';
     let useNativeTools = toolHandlers.length > 0 && profile.toolMode !== 'text';
     const toolProtocolFor = (native: boolean) =>
@@ -1376,6 +1383,8 @@ Reply to simple greetings with one short friendly line in the user's language.${
             const c = {
               ...parsed,
               style: styleFrom ? styleFrom.style ?? null : jobStyle ? { ...jobStyle, hookTitle: null, hookHighlight: [] } : null,
+              // Pieces only survive when the JSON kept the clip's exact span (a retimed clip is one range).
+              cuts: prev?.cuts ?? null,
             };
             const keepRender =
               prev &&

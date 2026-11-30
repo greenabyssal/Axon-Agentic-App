@@ -4,11 +4,12 @@ import type { SkillRecord, SkillSource } from '@agentapp/shared';
 import type { AppDatabase } from '../storage/db.js';
 import type { SecretVault } from '../storage/vault.js';
 import { streamCompletion } from '../llm/client.js';
+import { SHORT_FORM_EDITOR_SKILL } from './shortFormEditorSkill.js';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_IMPORT_BYTES = 100 * 1024;
 
-const STARTER_SKILLS: Array<{ slug: string; rawMarkdown: string }> = [
+const STARTER_SKILLS: Array<{ slug: string; rawMarkdown: string; sinceV2?: boolean }> = [
   {
     slug: 'memecoin-momentum',
     rawMarkdown: `---
@@ -98,7 +99,12 @@ When planning clips, attach an optional \`audioPlan\` object inside each clip JS
 - Keep BGM attenuated (\`-16 dB\` to \`-22 dB\` with voice ducking) under speech so dialogue stays crisp.
 `,
   },
+  // Added after the first release: seeded once into existing installs too (see seedDefaults).
+  { slug: 'short-form-editor', rawMarkdown: SHORT_FORM_EDITOR_SKILL, sinceV2: true },
 ];
+
+/** Remembers which built-in skills were already offered, so a deleted one is not re-added. */
+const SEEDED_FILE = '.seeded-skills.json';
 
 export function sanitizeSlug(raw: string): string {
   const normalized = raw
@@ -237,21 +243,39 @@ export class SkillsManager {
     return path.join(targetDir, 'SKILL.md');
   }
 
+  /**
+   * Installs built-in skills once. A fresh install gets all of them; an existing install gets
+   * only built-ins added after its first run. A built-in the user deleted is not brought back.
+   */
   seedDefaults(): void {
     const entries = fs.readdirSync(this.skillsDir, { withFileTypes: true });
     const hasSkillDirs = entries.some(
       (e) => e.isDirectory() && fs.existsSync(path.join(this.skillsDir, e.name, 'SKILL.md'))
     );
-    if (hasSkillDirs) return;
-
-    for (const starter of STARTER_SKILLS) {
-      this.saveSkill({
-        slug: starter.slug,
-        rawMarkdown: starter.rawMarkdown,
-        source: 'builtin',
-        enabled: true,
-      });
+    const seededPath = path.join(this.skillsDir, SEEDED_FILE);
+    let seeded: string[];
+    try {
+      seeded = JSON.parse(fs.readFileSync(seededPath, 'utf8')) as string[];
+      if (!Array.isArray(seeded)) throw new Error('bad list');
+    } catch {
+      // No record yet: an install that already has skills was seeded with the original set.
+      seeded = hasSkillDirs ? STARTER_SKILLS.filter((s) => !s.sinceV2).map((s) => s.slug) : [];
     }
+    let changed = !fs.existsSync(seededPath);
+    for (const starter of STARTER_SKILLS) {
+      if (seeded.includes(starter.slug)) continue;
+      if (!fs.existsSync(path.join(this.skillsDir, starter.slug, 'SKILL.md'))) {
+        this.saveSkill({
+          slug: starter.slug,
+          rawMarkdown: starter.rawMarkdown,
+          source: 'builtin',
+          enabled: true,
+        });
+      }
+      seeded.push(starter.slug);
+      changed = true;
+    }
+    if (changed) fs.writeFileSync(seededPath, JSON.stringify(seeded), 'utf8');
   }
 
   listSkills(): SkillRecord[] {

@@ -223,6 +223,38 @@ export type ClipLayout = z.infer<typeof ClipLayoutSchema>;
 export const CaptionStyleSchema = z.enum(['word_pop', 'sentence', 'off']);
 export type CaptionStyle = z.infer<typeof CaptionStyleSchema>;
 
+/**
+ * How one piece of a clip starts: cut = hard cut; zoom_ghost = zoom pulse + afterimage + blur;
+ * flash = white flash; whip = fast sideways slide with motion blur.
+ */
+export const ClipTransitionSchema = z.enum(['cut', 'zoom_ghost', 'flash', 'whip']);
+export type ClipTransition = z.infer<typeof ClipTransitionSchema>;
+
+/** One source range of a multi-piece clip (jump cuts); pieces play in list order. */
+export const ClipCutSchema = z.object({
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  /** Punch-in for this piece (facecam panel in split_facecam, the whole crop in center); null = automatic. */
+  zoom: z.number().min(1).max(3).nullable().default(null),
+  /** Transition INTO this piece; null = automatic (see pacing.jumpTransition). */
+  transition: ClipTransitionSchema.nullable().default(null),
+});
+export type ClipCut = z.infer<typeof ClipCutSchema>;
+
+/** Automatic editing rhythm applied when rendering (a "recipe" from the Short-form Editor skill). */
+export const ClipPacingSchema = z.object({
+  /** Cut out pauses between words longer than silenceGapSec (jump cuts). */
+  trimSilences: z.boolean().default(false),
+  silenceGapSec: z.number().min(0.2).max(3).default(0.4),
+  /** Zoom levels cycled piece by piece, e.g. [1.08, 1.22]; empty = keep one zoom. */
+  zoomRhythm: z.array(z.number().min(1).max(3)).max(6).default([]),
+  /** Extra punch-in on pieces with a reaction ("oh my gosh!", "no way"); null = off. */
+  punchInZoom: z.number().min(1).max(3).nullable().default(null),
+  /** Transition where the clip jumps to another part of the source (pauses removed by trimSilences are always hard cuts). */
+  jumpTransition: ClipTransitionSchema.default('cut'),
+});
+export type ClipPacing = z.infer<typeof ClipPacingSchema>;
+
 export const ClipStyleSchema = z.object({
   layout: ClipLayoutSchema.default('center'),
   /** Where the facecam sits in the source video (needed for split_facecam). */
@@ -237,6 +269,8 @@ export const ClipStyleSchema = z.object({
   hookTitle: z.string().trim().max(120).nullable().default(null),
   /** Words of hookTitle drawn in the accent color. */
   hookHighlight: z.array(z.string().trim().min(1).max(40)).max(8).default([]),
+  /** Automatic jump cuts / zoom rhythm / transitions; null = none. */
+  pacing: ClipPacingSchema.nullable().default(null),
 });
 export type ClipStyle = z.infer<typeof ClipStyleSchema>;
 
@@ -254,6 +288,11 @@ export const VideoClipCandidateSchema = z.object({
   audioMixed: z.boolean().default(false),
   /** Editing style for the render; null/absent = plain crop + the job's subtitle switch. */
   style: ClipStyleSchema.nullable().optional(),
+  /**
+   * Several source ranges stitched in order (jump cuts, montage). null/absent = the single
+   * range startSec-endSec. When set, startSec/endSec are the earliest start and latest end.
+   */
+  cuts: z.array(ClipCutSchema).max(40).nullable().optional(),
 });
 export type VideoClipCandidate = z.infer<typeof VideoClipCandidateSchema>;
 
