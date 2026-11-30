@@ -467,6 +467,16 @@ export class MediaRunner {
     await this.execFn(ffmpegPath, args, { timeout: 420_000, windowsHide: true });
   }
 
+  /** Seconds where the picture changes a lot (cuts), from ffmpeg's scene score. */
+  async detectSceneCuts(ffmpegPath: string, filePath: string, threshold = 0.3): Promise<number[]> {
+    const { stderr } = await this.execFn(
+      ffmpegPath,
+      ['-hide_banner', '-i', filePath, '-vf', `select='gt(scene,${threshold})',showinfo`, '-an', '-f', 'null', '-'],
+      { timeout: 180_000, windowsHide: true }
+    );
+    return [...String(stderr ?? '').matchAll(/pts_time:(\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+  }
+
   async extractFrameGrid(
     ffmpegPath: string,
     opts: { sourceVideoPath: string; atSec: number; outPath: string }

@@ -102,6 +102,8 @@ export async function registerMediaRoutes(
       filename: storedName,
       originalName: file.filename,
       sizeBytes: stat.size,
+      // Absolute path, so a video sent in chat can be named in the message and clipped from there.
+      path: dest,
     });
   });
 

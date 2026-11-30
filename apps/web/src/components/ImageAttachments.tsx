@@ -1,20 +1,33 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
-import { ImagePlus, Loader2, X } from 'lucide-react';
+import { Film, Loader2, Paperclip, X } from 'lucide-react';
 import { MAX_ATTACHMENT_BYTES, MAX_CHAT_ATTACHMENTS, type ChatAttachment } from '@agentapp/shared';
 import { api } from '../lib/api';
 
 const ACCEPTED = ['image/png', 'image/jpeg', 'image/webp'];
+const VIDEO_EXTS = ['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'];
+/** Same cap as the server's multipart limit for /api/media/upload. */
+const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
+
+const isVideoFile = (f: File) =>
+  f.type.startsWith('video/') || VIDEO_EXTS.some((ext) => f.name.toLowerCase().endsWith(ext));
 
 interface PendingImage {
   localId: string;
+  kind: 'image' | 'video';
   name: string;
+  sizeBytes: number;
+  /** Server path of an uploaded video (named in the message so Axon can clip it). */
+  path?: string;
   previewUrl: string;
   status: 'uploading' | 'ready' | 'error';
   id?: string;
   error?: string;
 }
 
-/** Images picked, pasted or dropped into the chat input, uploaded right away. */
+/**
+ * Images and videos picked, pasted or dropped into the chat input, uploaded right away. Images go
+ * to the model; videos are stored in Axon's uploads and named in the message text.
+ */
 export function useImageAttachments() {
   const [images, setImages] = useState<PendingImage[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
@@ -30,11 +43,39 @@ export function useImageAttachments() {
 
   const addFiles = useCallback((files: File[]) => {
     setNotice(null);
-    const room = MAX_CHAT_ATTACHMENTS - imagesRef.current.length;
+    const room = MAX_CHAT_ATTACHMENTS - imagesRef.current.filter((i) => i.kind === 'image').length;
     const picked: File[] = [];
     for (const f of files) {
+      if (isVideoFile(f)) {
+        if (f.size > MAX_VIDEO_BYTES) {
+          setNotice(`${f.name} is larger than ${MAX_VIDEO_BYTES / 1024 / 1024} MB`);
+          continue;
+        }
+        const localId = crypto.randomUUID();
+        setImages((prev) => [
+          ...prev,
+          { localId, kind: 'video', name: f.name, sizeBytes: f.size, previewUrl: '', status: 'uploading' },
+        ]);
+        api
+          .uploadVideoFile(f)
+          .then((res) =>
+            setImages((prev) =>
+              prev.map((p) => (p.localId === localId ? { ...p, status: 'ready', path: res.path } : p))
+            )
+          )
+          .catch((err) =>
+            setImages((prev) =>
+              prev.map((p) =>
+                p.localId === localId
+                  ? { ...p, status: 'error', error: err instanceof Error ? err.message : 'Upload failed' }
+                  : p
+              )
+            )
+          );
+        continue;
+      }
       if (!ACCEPTED.includes(f.type)) {
-        setNotice(`${f.name || 'File'}: only PNG, JPEG or WebP images`);
+        setNotice(`${f.name || 'File'}: only PNG, JPEG, WebP images or MP4/MOV/MKV/WebM videos`);
       } else if (f.size > MAX_ATTACHMENT_BYTES) {
         setNotice(`${f.name || 'Image'} is larger than ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
       } else if (picked.length >= room) {
@@ -46,7 +87,14 @@ export function useImageAttachments() {
     for (const file of picked) {
       const localId = crypto.randomUUID();
       const name = file.name && file.name !== 'image.png' ? file.name : `screenshot-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`;
-      const entry: PendingImage = { localId, name, previewUrl: URL.createObjectURL(file), status: 'uploading' };
+      const entry: PendingImage = {
+        localId,
+        kind: 'image',
+        name,
+        sizeBytes: file.size,
+        previewUrl: URL.createObjectURL(file),
+        status: 'uploading',
+      };
       setImages((prev) => [...prev, entry]);
       const named = new File([file], name, { type: file.type });
       api
@@ -69,13 +117,13 @@ export function useImageAttachments() {
   const remove = useCallback((localId: string) => {
     setImages((prev) => {
       const gone = prev.find((p) => p.localId === localId);
-      if (gone) URL.revokeObjectURL(gone.previewUrl);
+      if (gone?.previewUrl) URL.revokeObjectURL(gone.previewUrl);
       return prev.filter((p) => p.localId !== localId);
     });
   }, []);
 
   const clear = useCallback(() => {
-    for (const img of imagesRef.current) URL.revokeObjectURL(img.previewUrl);
+    for (const img of imagesRef.current) if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
     setImages([]);
     setNotice(null);
   }, []);
@@ -99,7 +147,7 @@ export function useImageAttachments() {
       if ([...e.dataTransfer.items].some((it) => it.kind === 'file')) e.preventDefault();
     },
     onDrop: (e: DragEvent<HTMLElement>) => {
-      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
+      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/') || isVideoFile(f));
       if (files.length > 0) {
         e.preventDefault();
         addFiles(files);
@@ -116,7 +164,12 @@ export function useImageAttachments() {
     onPaste,
     dropProps,
     uploading: images.some((i) => i.status === 'uploading'),
-    readyIds: images.filter((i) => i.status === 'ready' && i.id).map((i) => i.id!),
+    readyIds: images.filter((i) => i.kind === 'image' && i.status === 'ready' && i.id).map((i) => i.id!),
+    /** Lines appended to the message for uploaded videos (empty when there are none). */
+    videoNote: images
+      .filter((i) => i.kind === 'video' && i.status === 'ready' && i.path)
+      .map((i) => `📎 Video: ${i.name} (${(i.sizeBytes / 1024 / 1024).toFixed(1)} MB) — ${i.path}`)
+      .join('\n'),
   };
 }
 
@@ -142,7 +195,14 @@ export function ImageTray({
                 img.status === 'error' ? 'border-rose-500/60' : 'border-zinc-700'
               } bg-zinc-900`}
             >
-              <img src={img.previewUrl} alt={img.name} className="h-full w-full object-cover" />
+              {img.kind === 'video' ? (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 p-1 text-zinc-400">
+                  <Film className="h-5 w-5" />
+                  <span className="w-full truncate text-center text-[9px]">{img.name}</span>
+                </div>
+              ) : (
+                <img src={img.previewUrl} alt={img.name} className="h-full w-full object-cover" />
+              )}
               {img.status === 'uploading' && (
                 <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/60">
                   <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
@@ -176,7 +236,7 @@ export function AttachImageButton({ onFiles, disabled }: { onFiles: (files: File
       <input
         ref={inputRef}
         type="file"
-        accept={ACCEPTED.join(',')}
+        accept={[...ACCEPTED, 'video/*', ...VIDEO_EXTS].join(',')}
         multiple
         hidden
         onChange={(e) => {
@@ -188,11 +248,11 @@ export function AttachImageButton({ onFiles, disabled }: { onFiles: (files: File
         type="button"
         disabled={disabled}
         onClick={() => inputRef.current?.click()}
-        aria-label="Attach image"
-        title="Attach image (or paste / drop a screenshot)"
+        aria-label="Attach image or video"
+        title="Attach image or video (or paste / drop a screenshot)"
         className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
       >
-        <ImagePlus className="h-4 w-4" />
+        <Paperclip className="h-4 w-4" />
       </button>
     </>
   );

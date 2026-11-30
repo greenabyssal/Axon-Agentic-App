@@ -37,6 +37,17 @@ import { styledCanvas, type StyledRenderSpec } from './runner.js';
 import { transcribeAudioWithStt } from './stt.js';
 import { resolveSignalLanguage, uiText } from '../pipeline/replyLanguage.js';
 
+/** Video id of a youtube.com / youtu.be URL (watch, shorts, live, embed), or null. */
+function youtubeVideoIdOf(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (/youtu\.be$/i.test(u.hostname)) return u.pathname.split('/')[1] || null;
+    return u.searchParams.get('v') ?? /^\/(?:shorts|live|embed)\/([^/?#]+)/.exec(u.pathname)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
 
 /**
@@ -205,6 +216,51 @@ export class VideoClipOrchestrator {
     if (!ctrl) return false;
     ctrl.abort();
     return true;
+  }
+
+  getMediaDir(): string {
+    return this.mediaDir;
+  }
+
+  /**
+   * Downloads a YouTube video (e.g. a reference Short) into media/downloads/<videoId>, reusing an
+   * earlier download, and measures it. Scene cuts are only measured for videos up to 3 minutes.
+   */
+  async downloadReference(url: string): Promise<{
+    filePath: string;
+    title: string;
+    durationSec: number | null;
+    width: number | null;
+    height: number | null;
+    sizeBytes: number;
+    subtitleFile: string | null;
+    sceneCuts: number[] | null;
+  }> {
+    const id = (youtubeVideoIdOf(url) ?? crypto.randomUUID().slice(0, 8)).replace(/[^\w-]/g, '_');
+    const workDir = path.join(this.mediaDir, 'downloads', id);
+    fs.mkdirSync(workDir, { recursive: true });
+    const cfg = this.db.getMediaSettings();
+    const info = await this.runner.fetchYoutubeInfoAndSubs(cfg.ytDlpPath, url, workDir);
+    const existing = fs.readdirSync(workDir).find((f) => /^source\.(mp4|mkv|webm|mov)$/i.test(f));
+    const filePath = existing
+      ? path.join(workDir, existing)
+      : await this.runner.downloadYoutubeVideo(cfg.ytDlpPath, url, workDir);
+    const probe = await this.runner.probeVideo(cfg.ffprobePath, filePath);
+    const durationSec = probe.durationSec ?? info.durationSec;
+    const sceneCuts =
+      durationSec !== null && durationSec <= 180
+        ? await this.runner.detectSceneCuts(cfg.ffmpegPath, filePath).catch(() => [])
+        : null;
+    return {
+      filePath,
+      title: info.title,
+      durationSec,
+      width: probe.width,
+      height: probe.height,
+      sizeBytes: fs.statSync(filePath).size,
+      subtitleFile: info.subtitleFile,
+      sceneCuts,
+    };
   }
 
   /** Folder that holds the rendered MP4s of one job. */

@@ -657,22 +657,26 @@ export function AgentStream({
   const pickSlash = (item: SlashItem) => setChatInput(`/${item.command} `);
 
   const submitChat = async (overrideMsg?: string) => {
-    const msg = (overrideMsg ?? chatInput).trim();
+    const typed = (overrideMsg ?? chatInput).trim();
     const attachmentIds = overrideMsg ? [] : imgs.readyIds;
+    const videoNote = overrideMsg ? '' : imgs.videoNote;
+    // Uploaded videos are named in the message itself, so Axon can clip or inspect them.
+    const msg = [typed, videoNote].filter(Boolean).join('\n\n');
     if ((!msg && attachmentIds.length === 0) || sending || isStreaming || (!overrideMsg && imgs.uploading)) return;
     setSending(true);
     setChatError(null);
     if (!overrideMsg) setChatInput('');
+    const hadVideo = Boolean(videoNote);
     try {
       if (signal) {
         await onSendChat(signal.id, msg, attachmentIds.length ? attachmentIds : undefined);
       } else {
         await onStartGeneralChat(msg, attachmentIds.length ? attachmentIds : undefined);
       }
-      if (attachmentIds.length) imgs.clear();
+      if (attachmentIds.length || hadVideo) imgs.clear();
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to send message');
-      if (!overrideMsg) setChatInput(msg);
+      if (!overrideMsg) setChatInput(typed);
     } finally {
       setSending(false);
     }
@@ -786,7 +790,7 @@ export function AgentStream({
             />
             <button
               type="submit"
-              disabled={(!chatInput.trim() && imgs.readyIds.length === 0) || imgs.uploading || sending}
+              disabled={(!chatInput.trim() && imgs.readyIds.length === 0 && !imgs.videoNote) || imgs.uploading || sending}
               className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" />
@@ -1178,7 +1182,7 @@ export function AgentStream({
           />
           <button
             type="submit"
-            disabled={(!chatInput.trim() && imgs.readyIds.length === 0) || imgs.uploading || sending || isStreaming}
+            disabled={(!chatInput.trim() && imgs.readyIds.length === 0 && !imgs.videoNote) || imgs.uploading || sending || isStreaming}
             className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />

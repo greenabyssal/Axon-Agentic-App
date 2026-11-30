@@ -28,6 +28,7 @@ import type { MediaRunner } from '../media/runner.js';
 import { parseClipsFromLlm, type VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import { buildClipperTools } from '../tools/clipperTools.js';
 import { buildVideoJobBridgeTools } from '../tools/videoJobBridge.js';
+import { buildLocalVideoTools, LocalVideoProvenance } from '../tools/localVideoTools.js';
 import { buildSkillTools, parseSlashSkill, renderSkillForModel } from '../tools/skillTools.js';
 import { buildWebTools, WebProvenance } from '../tools/webTools.js';
 import { buildChatAudioTools, type ChatAudioDeps } from '../tools/audioTools.js';
@@ -302,10 +303,12 @@ export class AnalysisOrchestrator {
   private readonly mcpManager?: McpManager;
   private readonly videoOrchestrator?: VideoClipOrchestrator;
   private readonly webClient?: WebClient;
+  private readonly videoSearchRoots?: string[];
   private readonly attachments?: AttachmentStore;
   private readonly mcpDiscoveryEnv?: DiscoveryEnv;
   private readonly chatAudio?: ChatAudioDeps;
   private readonly webProvenance = new WebProvenance();
+  private readonly localVideoProvenance = new LocalVideoProvenance();
   private readonly activeAborts = new Map<string, AbortController>();
 
   constructor(deps: {
@@ -319,6 +322,8 @@ export class AnalysisOrchestrator {
     videoOrchestrator?: VideoClipOrchestrator;
     /** Overrides the guarded HTTP client used by web_search / fetch_url (tests). */
     webClient?: WebClient;
+    /** Folders find_local_videos scans (default: Downloads, Videos, Desktop, Axon media). */
+    videoSearchRoots?: string[];
     /** Chat image storage; without it, image attachments are refused. */
     attachments?: AttachmentStore;
     /** Overrides where find_mcp_configs looks (tests). */
@@ -335,6 +340,7 @@ export class AnalysisOrchestrator {
     this.mcpManager = deps.mcpManager;
     this.videoOrchestrator = deps.videoOrchestrator;
     this.webClient = deps.webClient;
+    this.videoSearchRoots = deps.videoSearchRoots;
     this.attachments = deps.attachments;
     this.mcpDiscoveryEnv = deps.mcpDiscoveryEnv;
     this.chatAudio = deps.chatAudio;
@@ -935,7 +941,14 @@ export class AnalysisOrchestrator {
       ...(signal.agentType === 'chat' ? buildSkillTools(this.skillsManager) : []),
       ...(signal.agentType === 'chat' && this.mcpManager ? buildMcpConnectTools(this.mcpDiscoveryEnv) : []),
       ...((signal.agentType === 'chat' || signal.agentType === 'video_clip') && this.videoOrchestrator
-        ? buildVideoJobBridgeTools(this.videoOrchestrator)
+        ? [
+            ...buildVideoJobBridgeTools(this.videoOrchestrator, this.localVideoProvenance),
+            ...buildLocalVideoTools({
+              video: this.videoOrchestrator,
+              provenance: this.localVideoProvenance,
+              roots: this.videoSearchRoots,
+            }),
+          ]
         : []),
       ...(signal.agentType === 'chat' && this.chatAudio ? buildChatAudioTools(this.chatAudio) : []),
       ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
@@ -975,7 +988,7 @@ export class AnalysisOrchestrator {
 2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. Only propose a terminal command when a CLI install/check is genuinely necessary.${
             handlerMap.has('start_video_clip_job')
               ? `
-3. When the user sends a YouTube link or a local video path and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips and point to the "Open in Clipper →" button on the job card for preview, edits, render and mix.`
+3. When the user sends a YouTube link or a local video path (or a "📎 Video:" attachment line) and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. When they name a video file without its path ("cek file Foltyn di Downloads"), call find_local_videos first. To study a reference video they linked ("cek video ini"), call download_youtube_video. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips and point to the "Open in Clipper →" button on the job card for preview, edits, render and mix.`
               : ''
           }${
             handlerMap.has('propose_add_mcp_server')
@@ -995,7 +1008,7 @@ export class AnalysisOrchestrator {
 3. Do not output the clip JSON array in the same reply as a render unless the user also asked to change clips.
 4. To change clips use the tools, not the JSON array: edit_clip (start/end/title), add_clip, remove_clip. Find real timestamps with search_transcript first; never invent them.
 5. For the look of a clip ("bikin kayak Shorts gaming", "facecam di atas", "caption per kata", "kasih judul", "zoom") call set_clip_style. split_facecam needs the facecam box: call preview_frame, ask the user which grid cells hold the facecam (unless they already said), then set facecam. After style or timing changes, call render_clips when the user wants the video.
-6. To clip a different video from here, call start_video_clip_job with the link the user sent; it opens as its own Clipper session.
+6. To clip a different video from here, call start_video_clip_job with the link, the "📎 Video:" path, or a path from find_local_videos; it opens as its own Clipper session. Find a video file the user names with find_local_videos (never say you cannot see their folders), and download/study a reference YouTube video with download_youtube_video.
 7. Only claim abilities your tools have. You cannot add B-roll, stickers, transitions, speed ramps or merge clips yet: say so plainly instead of promising them.`
           : '';
     let useNativeTools = toolHandlers.length > 0 && profile.toolMode !== 'text';

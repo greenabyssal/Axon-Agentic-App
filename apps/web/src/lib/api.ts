@@ -233,7 +233,7 @@ export const api = {
   uploadVideoFile: (file: File) => {
     const form = new FormData();
     form.append('file', file);
-    return request<{ filename: string; originalName: string; sizeBytes: number }>(
+    return request<{ filename: string; originalName: string; sizeBytes: number; path: string }>(
       '/api/media/upload',
       { method: 'POST', body: form }
     );
