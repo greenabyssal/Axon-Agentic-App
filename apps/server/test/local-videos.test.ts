@@ -349,3 +349,139 @@ test('findVideoFiles with audio extensions finds music only', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+const reasoning = (...parts: string[]) => parts.map((r) => ({ choices: [{ delta: { reasoning_content: r } }] }));
+
+test('thinking streams folded above the answer and is not sent back to the model', async () => {
+  const s = setup([
+    () => sseOf([...reasoning('Plan: ', 'check the clip.'), { choices: [{ delta: { content: 'Klipnya aman.' }, finish_reason: 'stop' }] }]),
+    () => textReply('Oke.'),
+  ]);
+  try {
+    const first = await s.orch.sendFollowUpChat(s.clipperId, 'cek klip 1 dong');
+    assert.equal(first.content, '<think>\nPlan: check the clip.\n</think>\n\nKlipnya aman.');
+    await s.orch.sendFollowUpChat(s.clipperId, 'makasih');
+    const history = s.bodies[1].messages.filter((m: any) => m.role === 'assistant').map((m: any) => String(m.content));
+    assert.ok(history.includes('Klipnya aman.'), JSON.stringify(history));
+    assert.ok(history.every((h: string) => !h.includes('<think>') && !h.includes('Plan:')));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a model that only thinks gets one retry with more tokens, then an honest message, never its plan', async () => {
+  const stuck = () =>
+    sseOf([
+      ...reasoning('I should call {"toolCall":{"name":"remove_clip","clipId":"1"}} maybe... but wait'),
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+    ]);
+  const s = setup([stuck, stuck]);
+  try {
+    const msg = await s.orch.sendFollowUpChat(s.clipperId, 'oke gasken');
+    assert.equal(s.bodies.length, 2);
+    assert.equal(s.bodies[0].max_tokens, 1500);
+    assert.equal(s.bodies[1].max_tokens, 8192);
+    const sys = s.bodies[1].messages.find((m: any) => m.role === 'system').content;
+    assert.match(sys, /OUTPUT BUDGET/);
+    const answer = msg.content.split('</think>').at(-1)!;
+    assert.match(answer, /kehabisan token output saat berpikir/);
+    assert.match(answer, /Max Tokens\*\* ke 16384/);
+    assert.ok(msg.content.startsWith('<think>'));
+    // The tool call written inside the thinking never ran.
+    assert.equal(s.db.getSignal(s.clipperId)!.videoJob!.clips.length, 1);
+  } finally {
+    s.cleanup();
+  }
+});
+
+function linkedJob(s: ReturnType<typeof setup>, sourceChatId: string) {
+  return s.db.createSignal({
+    agentType: 'video_clip',
+    title: 'Busting 33 MYTHS',
+    sourceType: 'video',
+    sourceChannelId: null,
+    sourceChannelName: null,
+    sourceMessageId: null,
+    rawText: 'x',
+    extractedAddress: '',
+    chainHint: null,
+    status: 'completed',
+    videoJob: {
+      ...s.db.getSignal(s.clipperId)!.videoJob!,
+      sourceChatId,
+      clips: [
+        {
+          id: 'myth-1',
+          title: 'Ular di bagasi',
+          hookReason: 'h',
+          startSec: 11,
+          endSec: 31,
+          score: 94,
+          status: 'suggested',
+          outputFilename: null,
+          errorMessage: null,
+          audioPlan: null,
+          audioMixed: false,
+        },
+      ],
+    },
+  } as any);
+}
+
+test('Clipper tools keep working on a job started from this session, by jobId', async () => {
+  const ids = { linked: '' };
+  const s = setup([
+    () => toolCall('set_clip_style', { jobId: ids.linked, captionStyle: 'word_pop', hookTitle: 'WRONG TRUNK' }),
+    () => toolCall('set_clip_style', { jobId: 'not-mine', zoom: 2 }, 'call_2'),
+    () => textReply('Style dipasang.'),
+  ]);
+  ids.linked = linkedJob(s, s.clipperId).id;
+  const stranger = linkedJob(s, 'some-other-chat');
+  try {
+    await s.orch.sendFollowUpChat(s.clipperId, 'pasang caption per kata di job myth');
+    const sys = s.bodies[0].messages.find((m: any) => m.role === 'system').content;
+    assert.match(sys, /Jobs started from this session/);
+    assert.ok(sys.includes(`(session ${ids.linked})`));
+    assert.match(sys, /#1 id=myth-1 "Ular di bagasi" 11-31s, suggested/);
+    assert.ok(!sys.includes(stranger.id));
+
+    const results = toolResults(s.bodies[2]);
+    assert.match(results[0], /Style saved for 1 clip/);
+    assert.match(results[1], /Unknown jobId "not-mine"/);
+    assert.equal(s.db.getSignal(ids.linked)!.videoJob!.clips[0].style?.captionStyle, 'word_pop');
+    assert.equal(s.db.getSignal(s.clipperId)!.videoJob!.clips[0].style ?? null, null);
+    assert.equal(s.db.getSignal(stranger.id)!.videoJob!.clips[0].style ?? null, null);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('General Chat gets the Clipper tools once it has started a job', async () => {
+  const s = setup([() => textReply('a'), () => textReply('b')]);
+  const mkChat = () =>
+    s.db.createSignal({
+      agentType: 'chat',
+      title: 'Chat',
+      sourceType: 'manual',
+      sourceChannelId: null,
+      sourceChannelName: null,
+      sourceMessageId: null,
+      rawText: '',
+      extractedAddress: '',
+      chainHint: null,
+      status: 'completed',
+    } as any);
+  const withJob = mkChat();
+  const without = mkChat();
+  linkedJob(s, withJob.id);
+  try {
+    await s.orch.sendFollowUpChat(withJob.id, 'render klipnya');
+    await s.orch.sendFollowUpChat(without.id, 'halo');
+    const names = (b: any) => (b.tools ?? []).map((t: any) => t.function.name);
+    assert.ok(names(s.bodies[0]).includes('render_clips'));
+    assert.ok(names(s.bodies[0]).includes('set_clip_style'));
+    assert.ok(!names(s.bodies[1]).includes('render_clips'));
+  } finally {
+    s.cleanup();
+  }
+});

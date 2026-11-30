@@ -28,12 +28,37 @@ const TRANSCRIPT_TEXT: Record<string, string> = {
   none: 'none (clips were picked without speech text)',
 };
 
+/** Jobs started from a session (start_video_clip_job), with their clips, for the state blocks. */
+function linkedJobLines(jobs: SignalRecord[]): string {
+  return jobs
+    .slice(0, 5)
+    .map((s) => {
+      const vj = s.videoJob;
+      const clips = vj?.clips ?? [];
+      const head = `  - "${oneLine(s.title ?? vj?.sourceInput ?? '', 80)}" (session ${s.id}) — ${JOB_STATUS_TEXT[s.status]}; ${clips.length} clips, ${clips.filter((c) => c.status === 'ready').length} rendered${
+        vj?.width && vj.height ? `; source ${vj.width}x${vj.height}` : ''
+      }${vj?.previewFrame ? `; preview frame at ${vj.previewFrame.atSec}s is shown in its clip panel` : ''}`;
+      const lines = clips.slice(0, 10).map(
+        (c, i) =>
+          `      #${i + 1} id=${c.id} "${oneLine(c.title, 60)}" ${c.startSec}-${c.endSec}s, ${c.status}${
+            c.style
+              ? `, style ${c.style.layout}${c.style.layout === 'split_facecam' && !c.style.facecam ? ' (facecam NOT set)' : ''}, captions ${c.style.captionStyle ?? 'default'}`
+              : ''
+          }`
+      );
+      return [head, ...lines].join('\n');
+    })
+    .join('\n');
+}
+
 export function buildClipperStateBlock(input: {
   signal: SignalRecord;
   capability?: Partial<CapabilitySnapshot> | null;
   clipsDir?: string;
   isClipBusy?: (clipId: string) => boolean;
   canRender: boolean;
+  /** Clipper jobs started from this session with start_video_clip_job. */
+  linkedClipJobs?: SignalRecord[];
 }): string {
   const { signal, capability: cap } = input;
   const job = signal.videoJob;
@@ -89,7 +114,11 @@ export function buildClipperStateBlock(input: {
 - Readiness: ${readiness}
 - Clips (${job.clips.length}):
 ${clipLines.join('\n') || '  (none yet)'}
-- How it works: clip edits you output as the JSON array are saved immediately (no draft state, no "save clip list" step). ${renderHow}`;
+- How it works: clip edits you output as the JSON array are saved immediately (no draft state, no "save clip list" step). ${renderHow}${
+    input.linkedClipJobs && input.linkedClipJobs.length > 0
+      ? `\n- Jobs started from this session (separate Clipper sessions; act on them here by passing jobId = the session id to the clip tools):\n${linkedJobLines(input.linkedClipJobs)}`
+      : ''
+  }`;
 }
 
 function describeAction(a: PendingActionRecord): string {
@@ -115,20 +144,12 @@ export function buildChatStateBlock(input: {
   const recent = input.pendingActions.slice(-8);
   const actions =
     recent.length > 0 ? recent.map(describeAction).join('\n') : '  - none in this session';
-  const jobs = (input.linkedClipJobs ?? []).slice(0, 5);
-  const jobLines =
-    jobs.length > 0
-      ? jobs
-          .map(
-            (s) =>
-              `  - "${oneLine(s.title ?? s.videoJob?.sourceInput ?? '', 80)}" (session ${s.id}) — ${JOB_STATUS_TEXT[s.status]}; ${s.videoJob?.clips.length ?? 0} clips, ${s.videoJob?.clips.filter((c) => c.status === 'ready').length ?? 0} rendered`
-          )
-          .join('\n')
-      : '  - none';
+  const jobs = input.linkedClipJobs ?? [];
+  const jobLines = jobs.length > 0 ? linkedJobLines(jobs) : '  - none';
   return `AXON STATE (ground truth read from Axon right now; it overrides anything said earlier in the chat):
 - Skills folder: ${input.skillsDir} (each skill is <folder>/<slug>/SKILL.md). Enabled skills are listed under Runtime Capabilities.
 - Approval cards in this session (oldest first, latest 8):
 ${actions}
-- Clipper jobs started from this chat (newest first; open them with "Open in Clipper →" on their card):
+- Clipper jobs started from this chat (newest first; act on them with the Clipper tools by passing jobId = the session id; the user can preview them with "Open in Clipper →" on their card):
 ${jobLines}`;
 }

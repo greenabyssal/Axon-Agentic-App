@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import {
   MAX_CHAT_ATTACHMENTS,
+  THINK_CLOSE,
+  THINK_OPEN,
+  stripThinking,
+  withThinking,
   type ChatMessageRecord,
   type DexscreenerSnapshot,
   type FilterSettings,
@@ -892,7 +896,11 @@ export class AnalysisOrchestrator {
       const note = m.role === 'user' ? imageNote(m) : '';
       return {
         role: m.role as 'user' | 'assistant',
-        content: note ? `${m.content}${m.content ? '\n\n' : ''}${note}` : m.content,
+        content: note
+          ? `${m.content}${m.content ? '\n\n' : ''}${note}`
+          : m.role === 'assistant'
+            ? stripThinking(m.content)
+            : m.content,
         ...(m === lastUserWithImages && turnImages.length > 0 ? { images: turnImages } : {}),
       };
     };
@@ -940,6 +948,10 @@ export class AnalysisOrchestrator {
     }).catch(() => null);
     const capGuidance = cap ? `\n\n${buildCapabilityGuidance(cap)}` : '';
     const enabledTools = this.db.listTools().filter((t) => t.enabled);
+    // Clipper jobs started from this session (via start_video_clip_job): its tools may act on them.
+    const linkedClipJobs = this.db
+      .listSignals(200)
+      .filter((s) => s.agentType === 'video_clip' && s.videoJob?.sourceChatId === signal.id);
     const toolHandlers: ToolHandler[] = [
       ...(signal.agentType === 'chat' ? BUILTIN_CHAT_TOOLS : []),
       ...(signal.agentType === 'chat' ? buildSkillTools(this.skillsManager) : []),
@@ -956,7 +968,9 @@ export class AnalysisOrchestrator {
           ]
         : []),
       ...(signal.agentType === 'chat' && this.chatAudio ? buildChatAudioTools(this.chatAudio) : []),
-      ...(signal.agentType === 'video_clip' && signal.videoJob && this.videoOrchestrator
+      ...(((signal.agentType === 'video_clip' && signal.videoJob) ||
+        (signal.agentType === 'chat' && linkedClipJobs.length > 0)) &&
+      this.videoOrchestrator
         ? buildClipperTools(this.videoOrchestrator, this.localVideoProvenance)
         : []),
       ...buildWebTools({ provenance: this.webProvenance, client: this.webClient }),
@@ -975,14 +989,13 @@ export class AnalysisOrchestrator {
             clipsDir: video?.getClipsDir(signal.id),
             isClipBusy: video ? (clipId) => video.isClipBusy(signal.id, clipId) : undefined,
             canRender: handlerMap.has('render_clips'),
+            linkedClipJobs,
           })
         : signal.agentType === 'chat'
           ? buildChatStateBlock({
               skillsDir: this.skillsManager.getSkillsDir(),
               pendingActions: this.db.listPendingActions(signal.id),
-              linkedClipJobs: this.db
-                .listSignals(200)
-                .filter((s) => s.agentType === 'video_clip' && s.videoJob?.sourceChatId === signal.id),
+              linkedClipJobs,
             })
           : '';
     const stateGuidance = stateBlock ? `\n\n${stateBlock}` : '';
@@ -993,7 +1006,7 @@ export class AnalysisOrchestrator {
 2. DO NOT spam terminal commands when you already have enough context to give a practical, direct answer. Only propose a terminal command when a CLI install/check is genuinely necessary.${
             handlerMap.has('start_video_clip_job')
               ? `
-3. When the user sends a YouTube link or a local video path (or a "📎 Video:" attachment line) and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. When they name a video file without its path ("cek file Foltyn di Downloads"), call find_local_videos first. To study a reference video they linked ("cek video ini"), call download_youtube_video. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips and point to the "Open in Clipper →" button on the job card for preview, edits, render and mix.`
+3. When the user sends a YouTube link or a local video path (or a "📎 Video:" attachment line) and wants clips, highlights, or a clip proposal, call start_video_clip_job right away. When they name a video file without its path ("cek file Foltyn di Downloads"), call find_local_videos first. To study a reference video they linked ("cek video ini"), call download_youtube_video. Never use terminal yt-dlp/ffmpeg for this and never invent timestamps before the tool returns. Then summarize the returned clips. When the user wants edits, a look/style, a render or audio for that job, keep working here with the Clipper tools (edit_clip, set_clip_style, preview_frame, render_clips, mix_clip_audio) and pass the job's jobId from AXON STATE; mention the "Open in Clipper →" card only for previewing.`
               : ''
           }${
             handlerMap.has('propose_add_mcp_server')
@@ -1013,7 +1026,7 @@ export class AnalysisOrchestrator {
 3. Do not output the clip JSON array in the same reply as a render unless the user also asked to change clips.
 4. To change clips use the tools, not the JSON array: edit_clip (start/end/title), add_clip, remove_clip. Find real timestamps with search_transcript first; never invent them.
 5. For the look of a clip ("bikin kayak Shorts gaming", "facecam di atas", "caption per kata", "kasih judul", "zoom") call set_clip_style. split_facecam needs the facecam box: call preview_frame, ask the user which grid cells hold the facecam (unless they already said), then set facecam. After style or timing changes, call render_clips when the user wants the video.
-6. To clip a different video from here, call start_video_clip_job with the link, the "📎 Video:" path, or a path from find_local_videos; it opens as its own Clipper session. Find a video file the user names with find_local_videos (never say you cannot see their folders), and download/study a reference YouTube video with download_youtube_video.
+6. To clip a different video from here, call start_video_clip_job with the link, the "📎 Video:" path, or a path from find_local_videos; it opens as its own Clipper session. Find a video file the user names with find_local_videos (never say you cannot see their folders), and download/study a reference YouTube video with download_youtube_video. A job you start appears under "Jobs started from this session" in CLIPPER STATE: continue on it in the same reply by passing its jobId to edit_clip / set_clip_style / preview_frame / render_clips / mix_clip_audio. Never ask the user to open that other session to continue.
 7. For the user's OWN music or sound effects ("pakai lagu di folder Music", "pakai sfx boom.wav", a "📎 Audio:" attachment) call find_local_audio when you need the path, then mix_clip_audio with bgmFile / sfxFiles (atSec counted from the clip start). Never generate Lyria BGM when they gave their own song. Each mix starts from the clean render, so include every sound the clip should keep.
 8. Only claim abilities your tools have. You cannot add B-roll, stickers, transitions, speed ramps or merge clips yet: say so plainly instead of promising them.`
           : '';
@@ -1091,6 +1104,21 @@ Reply to simple greetings with one short friendly line in the user's language.${
       let repeatedFailure = false;
       let toolStepsUsed = 0;
       let systemPrompt = composeSystemPrompt(toolProtocolFor(useNativeTools));
+      // Raised once when a thinking model spends its whole output budget before answering.
+      let turnProfile = profile;
+      let reasoningRetried = false;
+      // The model's thinking: streamed live inside <think> ... </think>, saved folded on top.
+      let thinkingLog = '';
+      let thinkOpen = false;
+      const emitRaw = (chunk: string) => {
+        streamedText += chunk;
+        this.wsHub.broadcast({ type: 'chat:chunk', payload: { signalId, messageId: assistantMsg.id, chunk } });
+      };
+      const closeThink = () => {
+        if (!thinkOpen) return;
+        thinkOpen = false;
+        emitRaw(`\n${THINK_CLOSE}\n\n`);
+      };
       const toolCtx: ToolContext = {
         signalId,
         abortSignal: controller.signal,
@@ -1112,13 +1140,23 @@ Reply to simple greetings with one short friendly line in the user's language.${
         let completion: StreamCompletionResult;
         try {
           completion = await streamCompletion({
-            profile,
+            profile: turnProfile,
             apiKey,
             systemPrompt,
             messages: llmMessages,
             signal: controller.signal,
             tools: offerNative ? toolHandlers.map((h) => h.spec) : undefined,
+            onReasoning: (r) => {
+              if (!thinkOpen) {
+                thinkOpen = true;
+                if (thinkingLog) thinkingLog += '\n\n';
+                emitRaw(`${THINK_OPEN}\n`);
+              }
+              thinkingLog += r;
+              emitRaw(r);
+            },
             onChunk: (chunk) => {
+              closeThink();
               turnBuffer += chunk;
               if (!flushed) {
                 const trimmedStart = turnBuffer.trimStart();
@@ -1167,14 +1205,34 @@ Reply to simple greetings with one short friendly line in the user's language.${
           throw err;
         }
 
-        const { fullText } = completion;
+        closeThink();
+        // Only thinking, no answer and no tool call: never show the thinking as the reply.
+        if (completion.reasoningOnly && !controller.signal.aborted && !reasoningRetried) {
+          reasoningRetried = true;
+          turnProfile = {
+            ...turnProfile,
+            maxTokens: Math.min(32768, Math.max(turnProfile.maxTokens * 2, 8192)),
+          };
+          systemPrompt += `\n\nOUTPUT BUDGET: Your previous attempt spent its whole output budget thinking and produced no reply. Think briefly. Then act: call the one tool you need, or answer in a few sentences. If something is unclear, state your assumption in one line and proceed.`;
+          step--;
+          continue;
+        }
+        const fullText =
+          completion.reasoningOnly && completion.truncated
+            ? uiText('reasoningOnly', ui, {
+                model: profile.model,
+                maxTokens: profile.maxTokens,
+                suggested: Math.min(32768, Math.max(profile.maxTokens * 4, 16384)),
+              })
+            : completion.fullText;
         let calls: ParsedToolCall[] = [];
         let viaNative = false;
         if (canCallTool) {
           if (completion.toolCalls.length > 0) {
             calls = completion.toolCalls.slice(0, MAX_CALLS_PER_STEP);
             viaNative = true;
-          } else {
+          } else if (!completion.reasoningOnly) {
+            // A tool call written inside the model's thinking is a plan, not a request.
             const textCall = parseTextToolCall(fullText);
             if (textCall) calls = [textCall];
           }
@@ -1271,7 +1329,9 @@ Reply to simple greetings with one short friendly line in the user's language.${
       }
       finalFullText = cleanText || finalFullText;
 
-      this.db.updateChatMessageContent(assistantMsg.id, finalFullText);
+      // Saved and shown with the thinking folded on top; the history sent to the model strips it.
+      const savedText = withThinking(thinkingLog, finalFullText);
+      this.db.updateChatMessageContent(assistantMsg.id, savedText);
       if (signal.agentType === 'chat' && !createdActionThisTurn) {
         const fallbackCmd = extractFallbackTerminalCommand(finalFullText);
         if (fallbackCmd) {
@@ -1343,9 +1403,9 @@ Reply to simple greetings with one short friendly line in the user's language.${
       }
       this.wsHub.broadcast({
         type: 'chat:done',
-        payload: { signalId, messageId: assistantMsg.id, content: finalFullText },
+        payload: { signalId, messageId: assistantMsg.id, content: savedText },
       });
-      return { ...assistantMsg, content: finalFullText };
+      return { ...assistantMsg, content: savedText };
     } catch (err) {
       if (controller.signal.aborted) {
         const partial = streamedText.trim()
@@ -1621,7 +1681,7 @@ Reply to simple greetings with one short friendly line in the user's language.${
   private formatTranscriptForSummary(signalId: string): string {
     const messages = this.db.listChatMessages(signalId);
     return messages
-      .map((m) => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 1800)}`)
+      .map((m) => `[${m.role.toUpperCase()}]: ${stripThinking(m.content).slice(0, 1800)}`)
       .join('\n\n')
       .slice(0, 24_000);
   }

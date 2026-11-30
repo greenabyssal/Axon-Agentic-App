@@ -245,6 +245,12 @@ const MESSAGES = {
     en: () =>
       'The same tool failed twice with the same arguments, so I stopped retrying. Check the error details in the Tools panel, then send your request again with more specific details.',
   },
+  reasoningOnly: {
+    id: (v: { model: string; maxTokens: number; suggested: number }) =>
+      `Model \`${v.model}\` kehabisan token output saat berpikir, sebelum sempat menjawab atau menjalankan tool (max_tokens=${v.maxTokens}, sudah dicoba ulang dengan batas lebih besar).\n\n**Solusi:** naikkan **Max Tokens** ke ${v.suggested} di **Settings → LLM Providers**, atau pakai model/mode non-thinking, lalu kirim ulang pesanmu.`,
+    en: (v: { model: string; maxTokens: number; suggested: number }) =>
+      `Model \`${v.model}\` ran out of output tokens while thinking, before it could answer or run a tool (max_tokens=${v.maxTokens}, already retried with a larger limit).\n\n**Fix:** raise **Max Tokens** to ${v.suggested} in **Settings → LLM Providers**, or use a non-thinking model/mode, then send your message again.`,
+  },
   toolStepLimit: {
     id: (v: { max: number }) => `Batas ${v.max} langkah tool untuk satu pesan sudah tercapai. Kirim "lanjut" kalau mau aku teruskan.`,
     en: (v: { max: number }) => `Reached the limit of ${v.max} tool steps for one message. Send "continue" if you want me to keep going.`,

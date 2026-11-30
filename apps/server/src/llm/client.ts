@@ -16,18 +16,25 @@ export interface StreamCompletionResult {
   truncated: boolean;
   /** Native tool calls the model requested (empty in text mode). */
   toolCalls: ParsedToolCall[];
+  /**
+   * True when the model sent only reasoning (thinking) and no answer or tool call. fullText then
+   * holds that reasoning for callers that parse it, but it was NOT streamed to onChunk.
+   */
+  reasoningOnly: boolean;
 }
 
 function toResult(
   fullText: string,
   finishReason: string | null,
-  toolCalls: ParsedToolCall[] = []
+  toolCalls: ParsedToolCall[] = [],
+  reasoningOnly = false
 ): StreamCompletionResult {
   return {
     fullText,
     finishReason,
     truncated: finishReason !== null && TRUNCATION_FINISH_REASONS.has(finishReason),
     toolCalls,
+    reasoningOnly,
   };
 }
 
@@ -54,6 +61,8 @@ export interface StreamCompletionParams {
   inactivityTimeoutMs?: number;
   /** Offer these tools through the provider's native function calling. */
   tools?: ToolSpec[];
+  /** Reasoning ("thinking") chunks, kept apart from the answer so the UI can fold them. */
+  onReasoning?: (chunk: string) => void;
 }
 
 function extractReasoningFallback(payload: string): string {
@@ -187,7 +196,10 @@ export async function streamCompletion(
           params.onChunk(delta);
         } else if (params.profile.providerType === 'openai-compatible') {
           const r = extractReasoningFallback(dataPayload);
-          if (r) reasoningFallback += r;
+          if (r) {
+            reasoningFallback += r;
+            params.onReasoning?.(r);
+          }
         }
       },
       resetTimer
@@ -195,8 +207,8 @@ export async function streamCompletion(
 
     const toolCalls = toolAcc.finish();
     if (!fullText && toolCalls.length === 0 && reasoningFallback.trim()) {
-      fullText = reasoningFallback.trim();
-      params.onChunk(fullText);
+      // Thinking is not an answer: hand it back for parsing, but never stream it to the user.
+      return toResult(reasoningFallback.trim(), finishReason, toolCalls, true);
     }
 
     return toResult(fullText, finishReason, toolCalls);
