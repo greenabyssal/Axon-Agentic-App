@@ -148,10 +148,20 @@ export type VideoSourceType = z.infer<typeof VideoSourceTypeSchema>;
 export const VideoAspectRatioSchema = z.enum(['9:16', 'original']);
 export type VideoAspectRatio = z.infer<typeof VideoAspectRatioSchema>;
 
+/** One spoken word with its own timing (YouTube auto-captions or Whisper word timestamps). */
+export const TranscriptWordSchema = z.object({
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  text: z.string(),
+});
+export type TranscriptWord = z.infer<typeof TranscriptWordSchema>;
+
 export const TranscriptSegmentSchema = z.object({
   startSec: z.number().min(0),
   endSec: z.number().min(0),
   text: z.string(),
+  /** Per-word timing when the source had it; word-by-word captions fall back to an even split. */
+  words: z.array(TranscriptWordSchema).optional(),
 });
 export type TranscriptSegment = z.infer<typeof TranscriptSegmentSchema>;
 
@@ -195,6 +205,40 @@ export const MixClipAudioInputSchema = z.object({
 });
 export type MixClipAudioInput = z.infer<typeof MixClipAudioInputSchema>;
 
+/** A rectangle inside the SOURCE video, as fractions 0..1 of its width/height. */
+export const ClipRectSchema = z.object({
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+  w: z.number().min(0.02).max(1),
+  h: z.number().min(0.02).max(1),
+});
+export type ClipRect = z.infer<typeof ClipRectSchema>;
+
+/** center = one crop of the source; split_facecam = facecam on top, title bar, gameplay below (always 9:16). */
+export const ClipLayoutSchema = z.enum(['center', 'split_facecam']);
+export type ClipLayout = z.infer<typeof ClipLayoutSchema>;
+
+/** word_pop = 1-3 big words at a time; sentence = classic two-line subtitles; off = no captions. */
+export const CaptionStyleSchema = z.enum(['word_pop', 'sentence', 'off']);
+export type CaptionStyle = z.infer<typeof CaptionStyleSchema>;
+
+export const ClipStyleSchema = z.object({
+  layout: ClipLayoutSchema.default('center'),
+  /** Where the facecam sits in the source video (needed for split_facecam). */
+  facecam: ClipRectSchema.nullable().default(null),
+  /** Horizontal center of the main crop, 0 = left edge, 0.5 = middle, 1 = right edge. */
+  focusX: z.number().min(0).max(1).default(0.5),
+  /** Punch-in on the main crop; 1 = no zoom. */
+  zoom: z.number().min(1).max(3).default(1),
+  /** null = follow the job's "burn subtitles" switch with the sentence style. */
+  captionStyle: CaptionStyleSchema.nullable().default(null),
+  /** Title text shown for the whole clip (title bar in split_facecam, top banner in center). */
+  hookTitle: z.string().trim().max(120).nullable().default(null),
+  /** Words of hookTitle drawn in the accent color. */
+  hookHighlight: z.array(z.string().trim().min(1).max(40)).max(8).default([]),
+});
+export type ClipStyle = z.infer<typeof ClipStyleSchema>;
+
 export const VideoClipCandidateSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -207,6 +251,8 @@ export const VideoClipCandidateSchema = z.object({
   errorMessage: z.string().nullable(),
   audioPlan: ClipAudioPlanSchema.nullable().default(null),
   audioMixed: z.boolean().default(false),
+  /** Editing style for the render; null/absent = plain crop + the job's subtitle switch. */
+  style: ClipStyleSchema.nullable().optional(),
 });
 export type VideoClipCandidate = z.infer<typeof VideoClipCandidateSchema>;
 
@@ -228,6 +274,11 @@ export const VideoJobSnapshotSchema = z.object({
   customPrompt: z.string().nullable().default(null),
   /** General Chat session that started this job via start_video_clip_job (null when started from the Clipper UI). */
   sourceChatId: z.string().nullable().optional(),
+  /** Latest grid frame made by preview_frame (shown in the clip panel to locate the facecam). */
+  previewFrame: z
+    .object({ filename: z.string(), atSec: z.number().min(0) })
+    .nullable()
+    .optional(),
 });
 export type VideoJobSnapshot = z.infer<typeof VideoJobSnapshotSchema>;
 

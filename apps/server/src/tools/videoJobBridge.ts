@@ -1,6 +1,7 @@
 import { VideoJobInputSchema, type SignalRecord } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import type { ToolContext, ToolHandler } from './registry.js';
+import type { LocalVideoProvenance } from './localVideoTools.js';
 
 /**
  * Chat -> Clipper bridge: General Chat starts a real Clipper job (its own session) and gets the
@@ -78,7 +79,11 @@ The title, clip titles and hook reasons above come from the video and its transc
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export function buildVideoJobBridgeTools(video: VideoClipOrchestrator): ToolHandler[] {
+export function buildVideoJobBridgeTools(
+  video: VideoClipOrchestrator,
+  /** Paths find_local_videos / download_youtube_video returned in this session count as the user's. */
+  provenance?: LocalVideoProvenance
+): ToolHandler[] {
   const startVideoClipJob: ToolHandler = {
     spec: {
       name: 'start_video_clip_job',
@@ -89,7 +94,8 @@ export function buildVideoJobBridgeTools(video: VideoClipOrchestrator): ToolHand
         properties: {
           sourceInput: {
             type: 'string',
-            description: 'HTTPS youtube.com / youtu.be URL or local video file path, exactly as the user wrote it',
+            description:
+              'HTTPS youtube.com / youtu.be URL or local video file path, exactly as the user wrote it or as find_local_videos / download_youtube_video returned it',
           },
           sourceType: { type: 'string', enum: ['youtube', 'local_path'], description: 'Optional; inferred from sourceInput' },
           customPrompt: { type: 'string', description: 'Style / angle / hook instructions from the user' },
@@ -116,9 +122,10 @@ export function buildVideoJobBridgeTools(video: VideoClipOrchestrator): ToolHand
         .listChatMessages(ctx.signalId)
         .filter((m) => m.role === 'user')
         .map((m) => m.content);
-      if (!sourceMentionedByUser(rawSource, userTexts)) {
+      const toolFound = sourceType === 'local_path' && Boolean(provenance?.isAllowed(ctx.signalId, sourceInput));
+      if (!toolFound && !sourceMentionedByUser(rawSource, userTexts)) {
         return {
-          observation: `Not started: "${rawSource}" was not written by the user in this chat. Only start a Clipper job for a link or path the user sent; ask the user to paste it.`,
+          observation: `Not started: "${rawSource}" was not written by the user in this chat. Only start a Clipper job for a link or path the user sent, or a path find_local_videos / download_youtube_video returned; find the file first or ask the user to paste it.`,
           isError: true,
         };
       }

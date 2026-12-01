@@ -233,7 +233,7 @@ export const api = {
   uploadVideoFile: (file: File) => {
     const form = new FormData();
     form.append('file', file);
-    return request<{ filename: string; originalName: string; sizeBytes: number }>(
+    return request<{ filename: string; originalName: string; sizeBytes: number; path: string }>(
       '/api/media/upload',
       { method: 'POST', body: form }
     );
@@ -260,6 +260,8 @@ export const api = {
     }),
   getClipFileUrl: (signalId: string, clipId: string, download = false) =>
     `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,
+  getPreviewFrameUrl: (signalId: string, atSec: number) =>
+    `/api/video-jobs/${signalId}/preview-frame?t=${atSec}`,
 
   // Registered External Tools & Capabilities
   // MCP servers

@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ClipAudioPlanSchema,
+  ClipStyleSchema,
   type ClipAudioPlan,
+  type ClipStyle,
   type MixClipAudioInput,
   type SignalRecord,
   type ToolRunRecord,
@@ -24,13 +26,27 @@ import { formatMemoriesForPrompt } from '../pipeline/memory.js';
 import { AudioGeneratorBridge, resolveGeminiAudioKey } from './audioGenerator.js';
 import { MediaRunner } from './runner.js';
 import {
+  buildAssSubtitles,
   formatTranscriptForLlm,
+  lastSentenceEndWithin,
   parsePlainTranscript,
   parseSubtitles,
   segmentsToSrt,
 } from './subtitles.js';
+import { styledCanvas, type StyledRenderSpec } from './runner.js';
 import { transcribeAudioWithStt } from './stt.js';
 import { resolveSignalLanguage, uiText } from '../pipeline/replyLanguage.js';
+
+/** Video id of a youtube.com / youtu.be URL (watch, shorts, live, embed), or null. */
+function youtubeVideoIdOf(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (/youtu\.be$/i.test(u.hostname)) return u.pathname.split('/')[1] || null;
+    return u.searchParams.get('v') ?? /^\/(?:shorts|live|embed)\/([^/?#]+)/.exec(u.pathname)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
 
@@ -81,6 +97,8 @@ export interface ClipParseOptions {
   minClipSec?: number;
   maxClipSec?: number;
   maxClips?: number;
+  /** Transcript, so a clip cut to maxClipSec ends on the last full sentence instead of mid-word. */
+  segments?: TranscriptSegment[];
 }
 
 export function parseClipsFromLlm(
@@ -118,7 +136,12 @@ export function parseClipsFromLlm(
     if (hasDuration && startSec >= durationSec!) continue;
 
     // Enforce the user's clip length window
-    if (maxSec && endSec - startSec > maxSec) endSec = startSec + maxSec;
+    if (maxSec && endSec - startSec > maxSec) {
+      const sentenceEnd = opts.segments
+        ? lastSentenceEndWithin(opts.segments, startSec + (minSec ?? maxSec / 2), startSec + maxSec)
+        : null;
+      endSec = sentenceEnd ?? startSec + maxSec;
+    }
     if (minSec && endSec - startSec < minSec) endSec = startSec + minSec;
     if (hasDuration) endSec = Math.min(endSec, durationSec!);
     if (endSec <= startSec) continue;
@@ -193,6 +216,51 @@ export class VideoClipOrchestrator {
     if (!ctrl) return false;
     ctrl.abort();
     return true;
+  }
+
+  getMediaDir(): string {
+    return this.mediaDir;
+  }
+
+  /**
+   * Downloads a YouTube video (e.g. a reference Short) into media/downloads/<videoId>, reusing an
+   * earlier download, and measures it. Scene cuts are only measured for videos up to 3 minutes.
+   */
+  async downloadReference(url: string): Promise<{
+    filePath: string;
+    title: string;
+    durationSec: number | null;
+    width: number | null;
+    height: number | null;
+    sizeBytes: number;
+    subtitleFile: string | null;
+    sceneCuts: number[] | null;
+  }> {
+    const id = (youtubeVideoIdOf(url) ?? crypto.randomUUID().slice(0, 8)).replace(/[^\w-]/g, '_');
+    const workDir = path.join(this.mediaDir, 'downloads', id);
+    fs.mkdirSync(workDir, { recursive: true });
+    const cfg = this.db.getMediaSettings();
+    const info = await this.runner.fetchYoutubeInfoAndSubs(cfg.ytDlpPath, url, workDir);
+    const existing = fs.readdirSync(workDir).find((f) => /^source\.(mp4|mkv|webm|mov)$/i.test(f));
+    const filePath = existing
+      ? path.join(workDir, existing)
+      : await this.runner.downloadYoutubeVideo(cfg.ytDlpPath, url, workDir);
+    const probe = await this.runner.probeVideo(cfg.ffprobePath, filePath);
+    const durationSec = probe.durationSec ?? info.durationSec;
+    const sceneCuts =
+      durationSec !== null && durationSec <= 180
+        ? await this.runner.detectSceneCuts(cfg.ffmpegPath, filePath).catch(() => [])
+        : null;
+    return {
+      filePath,
+      title: info.title,
+      durationSec,
+      width: probe.width,
+      height: probe.height,
+      sizeBytes: fs.statSync(filePath).size,
+      subtitleFile: info.subtitleFile,
+      sceneCuts,
+    };
   }
 
   /** Folder that holds the rendered MP4s of one job. */
@@ -589,6 +657,7 @@ ${formatTranscriptForLlm(segments)}`;
         minClipSec: input.minClipSec,
         maxClipSec: input.maxClipSec,
         maxClips: input.targetClipCount,
+        segments,
       };
       const streamToUi = (chunk: string) => {
         streamedText += chunk;
@@ -747,6 +816,207 @@ ${formatTranscriptForLlm(segments)}`;
     }
   }
 
+  /**
+   * Downloads a YouTube source on first use, and probes the source size when a styled render
+   * needs it. Returns the job fields that changed, or null.
+   */
+  private async ensureSource(
+    job: VideoJobSnapshot,
+    workDir: string,
+    opts: { needSize?: boolean } = {}
+  ): Promise<Partial<VideoJobSnapshot> | null> {
+    const mediaCfg = this.db.getMediaSettings();
+    let patch: Partial<VideoJobSnapshot> | null = null;
+    let sourcePath = job.sourceVideoPath;
+    if (!sourcePath) {
+      if (job.sourceType !== 'youtube') {
+        throw new Error('Source video file is missing');
+      }
+      sourcePath = await this.runner.downloadYoutubeVideo(mediaCfg.ytDlpPath, job.sourceInput, workDir);
+      const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, sourcePath);
+      patch = {
+        sourceVideoPath: sourcePath,
+        durationSec: probe.durationSec ?? job.durationSec,
+        width: probe.width,
+        height: probe.height,
+      };
+    } else if (opts.needSize && (!job.width || !job.height)) {
+      const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, sourcePath);
+      patch = { width: probe.width, height: probe.height };
+    }
+    const width = patch?.width ?? job.width;
+    const height = patch?.height ?? job.height;
+    if (opts.needSize && (!width || !height)) {
+      throw new Error('Could not read the source video size with ffprobe.');
+    }
+    return patch;
+  }
+
+  private requireJob(signalId: string): SignalRecord & { videoJob: VideoJobSnapshot } {
+    const signal = this.db.getSignal(signalId);
+    if (!signal || signal.agentType !== 'video_clip' || !signal.videoJob) {
+      throw new Error('Video clip job not found');
+    }
+    return signal as SignalRecord & { videoJob: VideoJobSnapshot };
+  }
+
+  /** Re-reads the job, swaps in the new clip list and broadcasts it. */
+  private writeClips(signalId: string, clips: VideoClipCandidate[]): SignalRecord {
+    const current = this.requireJob(signalId);
+    const updated = this.db.updateSignal(signalId, { videoJob: { ...current.videoJob, clips } });
+    if (!updated) throw new Error('Video clip job not found');
+    this.wsHub.broadcast({ type: 'signal:updated', payload: { signal: updated } });
+    return updated;
+  }
+
+  private assertNotBusy(signalId: string, clip: VideoClipCandidate) {
+    if (this.isClipBusy(signalId, clip.id)) {
+      throw new Error(`Clip "${clip.title}" is rendering or mixing right now. Wait for it to finish, then try again.`);
+    }
+  }
+
+  /** A changed clip no longer matches its MP4: back to "suggested" so the next render redoes it. */
+  private static stale(c: VideoClipCandidate): VideoClipCandidate {
+    return { ...c, status: 'suggested', outputFilename: null, audioMixed: false, errorMessage: null };
+  }
+
+  private checkRange(job: VideoJobSnapshot, startSec: number, endSec: number): { startSec: number; endSec: number } {
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0) {
+      throw new Error('startSec/endSec must be numbers >= 0');
+    }
+    const dur = job.durationSec && job.durationSec > 0 ? job.durationSec : null;
+    if (dur !== null && startSec >= dur) {
+      throw new Error(`startSec ${startSec}s is past the end of the video (${Math.round(dur)}s).`);
+    }
+    const end = dur !== null ? Math.min(endSec, dur) : endSec;
+    if (end - startSec < 1) throw new Error('A clip must be at least 1 second long (endSec > startSec).');
+    if (end - startSec > 600) throw new Error('A clip can be at most 600 seconds long.');
+    return { startSec: Number(startSec.toFixed(2)), endSec: Number(end.toFixed(2)) };
+  }
+
+  /** Changes a clip's timing and/or title. A timing change drops the old render. */
+  updateClip(
+    signalId: string,
+    clipId: string,
+    patch: { startSec?: number; endSec?: number; title?: string }
+  ): { signal: SignalRecord; clip: VideoClipCandidate } {
+    const { videoJob: job } = this.requireJob(signalId);
+    const clip = job.clips.find((c) => c.id === clipId);
+    if (!clip) throw new Error('Clip candidate not found');
+    this.assertNotBusy(signalId, clip);
+    const range = this.checkRange(job, patch.startSec ?? clip.startSec, patch.endSec ?? clip.endSec);
+    const timingChanged = range.startSec !== clip.startSec || range.endSec !== clip.endSec;
+    let next: VideoClipCandidate = {
+      ...clip,
+      ...range,
+      title: patch.title?.trim() ? patch.title.trim().slice(0, 100) : clip.title,
+    };
+    if (timingChanged) next = VideoClipOrchestrator.stale(next);
+    const signal = this.writeClips(
+      signalId,
+      job.clips.map((c) => (c.id === clipId ? next : c))
+    );
+    return { signal, clip: next };
+  }
+
+  /** Adds a clip by hand. It copies the style of the first styled clip, so a set look carries over. */
+  addClip(
+    signalId: string,
+    input: { startSec: number; endSec: number; title?: string; hookReason?: string }
+  ): { signal: SignalRecord; clip: VideoClipCandidate } {
+    const { videoJob: job } = this.requireJob(signalId);
+    if (job.clips.length >= 20) throw new Error('This job already has 20 clips; remove one first.');
+    const range = this.checkRange(job, input.startSec, input.endSec);
+    const template = job.clips.find((c) => c.style)?.style ?? null;
+    const clip: VideoClipCandidate = {
+      id: crypto.randomUUID(),
+      title: (input.title?.trim() || `Clip ${job.clips.length + 1}`).slice(0, 100),
+      hookReason: (input.hookReason?.trim() || 'Added from chat').slice(0, 300),
+      ...range,
+      score: 75,
+      status: 'suggested',
+      outputFilename: null,
+      errorMessage: null,
+      audioPlan: null,
+      audioMixed: false,
+      style: template ? { ...template, hookTitle: null, hookHighlight: [] } : null,
+    };
+    const signal = this.writeClips(signalId, [...job.clips, clip]);
+    return { signal, clip };
+  }
+
+  /** Removes a clip from the list. Its rendered files stay on disk. */
+  removeClip(signalId: string, clipId: string): SignalRecord {
+    const { videoJob: job } = this.requireJob(signalId);
+    const clip = job.clips.find((c) => c.id === clipId);
+    if (!clip) throw new Error('Clip candidate not found');
+    this.assertNotBusy(signalId, clip);
+    return this.writeClips(
+      signalId,
+      job.clips.filter((c) => c.id !== clipId)
+    );
+  }
+
+  /**
+   * Merges a style patch into the given clips (all clips when clipIds is null). Clips whose look
+   * changed are marked for re-render.
+   */
+  setClipStyle(
+    signalId: string,
+    clipIds: string[] | null,
+    patch: Partial<ClipStyle>
+  ): { signal: SignalRecord; changed: VideoClipCandidate[] } {
+    const { videoJob: job } = this.requireJob(signalId);
+    const targets = clipIds ? job.clips.filter((c) => clipIds.includes(c.id)) : job.clips;
+    if (targets.length === 0) throw new Error('No clips to style.');
+    for (const t of targets) this.assertNotBusy(signalId, t);
+    const changed: VideoClipCandidate[] = [];
+    const clips = job.clips.map((c) => {
+      if (!targets.includes(c)) return c;
+      const parsed = ClipStyleSchema.safeParse({ ...(c.style ?? {}), ...patch });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        throw new Error(`Invalid style ${issue.path.join('.') || 'value'}: ${issue.message}`);
+      }
+      if (JSON.stringify(parsed.data) === JSON.stringify(c.style ?? null)) return c;
+      const next = VideoClipOrchestrator.stale({ ...c, style: parsed.data });
+      changed.push(next);
+      return next;
+    });
+    const signal = changed.length > 0 ? this.writeClips(signalId, clips) : this.requireJob(signalId);
+    return { signal, changed };
+  }
+
+  /** Grabs one source frame with a 10x10 grid and shows it in the clip panel. */
+  async extractPreviewFrame(signalId: string, atSec: number): Promise<{ signal: SignalRecord; filePath: string; atSec: number }> {
+    const initial = this.requireJob(signalId);
+    const jobWorkDir = path.join(this.mediaDir, 'jobs', signalId);
+    let job = initial.videoJob;
+    const sourcePatch = await this.ensureSource(job, jobWorkDir, { needSize: true });
+    if (sourcePatch) job = { ...job, ...sourcePatch };
+    const dur = job.durationSec && job.durationSec > 0 ? job.durationSec : null;
+    const at = Math.max(0, dur !== null ? Math.min(atSec, Math.max(0, dur - 0.5)) : atSec);
+    const filename = `preview-frame.jpg`;
+    const filePath = path.join(this.getClipsDir(signalId), filename);
+    await this.runner.extractFrameGrid(this.db.getMediaSettings().ffmpegPath, {
+      sourceVideoPath: job.sourceVideoPath!,
+      atSec: at,
+      outPath: filePath,
+    });
+    const signal =
+      this.patchClip(signalId, null, {}, { ...(sourcePatch ?? {}), previewFrame: { filename, atSec: Number(at.toFixed(2)) } }) ??
+      initial;
+    return { signal, filePath, atSec: at };
+  }
+
+  getPreviewFramePath(signalId: string): string {
+    const { videoJob: job } = this.requireJob(signalId);
+    if (!job.previewFrame) throw new Error('No preview frame yet');
+    const filePath = path.resolve(this.getClipsDir(signalId), path.basename(job.previewFrame.filename));
+    if (!fs.existsSync(filePath)) throw new Error('Preview frame missing on disk');
+    return filePath;
+  }
+
   async renderClip(signalId: string, clipId: string): Promise<SignalRecord> {
     const existing = this.db.getSignal(signalId);
     if (!existing || existing.agentType !== 'video_clip' || !existing.videoJob) {
@@ -789,27 +1059,72 @@ ${formatTranscriptForLlm(segments)}`;
     });
 
     try {
-      if (!job.sourceVideoPath) {
-        if (job.sourceType !== 'youtube') {
-          throw new Error('Source video file is missing');
-        }
-        const downloaded = await this.runner.downloadYoutubeVideo(
-          mediaCfg.ytDlpPath,
-          job.sourceInput,
-          jobWorkDir
-        );
-        const probe = await this.runner.probeVideo(mediaCfg.ffprobePath, downloaded);
-        const sourcePatch = {
-          sourceVideoPath: downloaded,
-          durationSec: probe.durationSec ?? job.durationSec,
-          width: probe.width,
-          height: probe.height,
-        };
+      const clip = job.clips[clipIdx];
+      const style = clip.style ?? null;
+      const sourcePatch = await this.ensureSource(job, jobWorkDir, { needSize: Boolean(style) });
+      if (sourcePatch) {
         job = { ...job, ...sourcePatch };
         setClipState({}, sourcePatch);
       }
 
-      const clip = job.clips[clipIdx];
+      if (style) {
+        const outputFilename = `${clip.id}.mp4`;
+        const outPath = path.join(clipsOutDir, outputFilename);
+        fs.rmSync(path.join(clipsOutDir, `${clip.id}.raw.mp4`), { force: true });
+        if (style.layout === 'split_facecam' && !style.facecam) {
+          throw new Error(
+            'Layout split_facecam needs the facecam position. Run preview_frame, then set_clip_style with facecam {x,y,w,h} (fractions of the frame).'
+          );
+        }
+        const spec: StyledRenderSpec = {
+          layout: style.layout,
+          aspectRatio: job.aspectRatio,
+          sourceWidth: job.width!,
+          sourceHeight: job.height!,
+          focusX: style.focusX,
+          zoom: style.zoom,
+          facecam: style.facecam,
+        };
+        const captionStyle = style.captionStyle ?? (job.burnSubtitles ? 'sentence' : 'off');
+        const hookTitle = style.hookTitle?.trim() || null;
+        let assPath: string | null = null;
+        if (hookTitle || (captionStyle !== 'off' && job.transcriptSegments.length > 0)) {
+          const canvas = styledCanvas(spec);
+          assPath = path.join(clipsOutDir, `${clip.id}.ass`);
+          fs.writeFileSync(
+            assPath,
+            buildAssSubtitles({
+              segments: job.transcriptSegments,
+              clipStartSec: clip.startSec,
+              clipEndSec: clip.endSec,
+              captionStyle,
+              layout: canvas,
+              hookTitle,
+              hookHighlight: style.hookHighlight,
+            }),
+            'utf8'
+          );
+        }
+        await this.runner.renderStyledClip(mediaCfg.ffmpegPath, {
+          sourceVideoPath: job.sourceVideoPath!,
+          outPath,
+          startSec: clip.startSec,
+          endSec: clip.endSec,
+          spec,
+          assPath,
+        });
+        setClipState({ status: 'ready', outputFilename, errorMessage: null, audioMixed: false });
+        this.recordToolStep({
+          signalId,
+          stepName: 'ffmpeg_render',
+          status: 'success',
+          inputObj: { clip: clip.title },
+          outputObj: { outputFilename, layout: style.layout, captionStyle, zoom: style.zoom },
+          durationMs: Date.now() - started,
+        });
+        return signal;
+      }
+
       let srtPath: string | null = null;
       if (job.burnSubtitles && job.transcriptSegments.length > 0) {
         const srtContent = segmentsToSrt(job.transcriptSegments, clip.startSec, clip.endSec);

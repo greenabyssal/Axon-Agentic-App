@@ -102,6 +102,8 @@ export async function registerMediaRoutes(
       filename: storedName,
       originalName: file.filename,
       sizeBytes: stat.size,
+      // Absolute path, so a video sent in chat can be named in the message and clipped from there.
+      path: dest,
     });
   });
 
@@ -153,6 +155,17 @@ export async function registerMediaRoutes(
       }
     }
   );
+
+  app.get<{ Params: { id: string } }>('/api/video-jobs/:id/preview-frame', async (req, reply) => {
+    try {
+      const filePath = videoOrchestrator.getPreviewFramePath(req.params.id);
+      reply.header('Content-Type', 'image/jpeg');
+      reply.header('Cache-Control', 'no-store');
+      return reply.send(fs.createReadStream(filePath));
+    } catch (err) {
+      return reply.code(404).send({ error: err instanceof Error ? err.message : 'Frame not found' });
+    }
+  });
 
   app.get<{ Params: { id: string; clipId: string }; Querystring: { download?: string } }>(
     '/api/video-jobs/:id/clips/:clipId/file',

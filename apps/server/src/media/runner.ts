@@ -84,6 +84,184 @@ export function buildFfmpegClipArgs(opts: {
   return args;
 }
 
+// --- Styled render (layouts, zoom, ASS captions) -------------------------------------------
+
+/** 9:16 output canvas and the split-facecam bands (facecam, white title bar, gameplay). */
+export const CANVAS_W = 1080;
+export const CANVAS_H = 1920;
+export const SPLIT_FACE_H = 640;
+export const SPLIT_BAR_H = 200;
+export const SPLIT_GAME_H = CANVAS_H - SPLIT_FACE_H - SPLIT_BAR_H;
+
+export interface CropBox {
+  w: number;
+  h: number;
+  x: number;
+  y: number;
+}
+
+const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
+const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+
+/**
+ * Largest box of the given aspect (w/h) inside `area`, shrunk by `zoom`, centered on
+ * (focusX, focusY) as fractions of the area and kept inside it. Integer, even sizes.
+ */
+export function fitCrop(
+  area: CropBox,
+  aspect: number,
+  opts: { zoom?: number; focusX?: number; focusY?: number } = {}
+): CropBox {
+  const zoom = clamp(opts.zoom ?? 1, 1, 3);
+  let w = Math.min(area.w, area.h * aspect);
+  let h = w / aspect;
+  w = even(w / zoom);
+  h = even(h / zoom);
+  const cx = area.x + area.w * clamp(opts.focusX ?? 0.5, 0, 1);
+  const cy = area.y + area.h * clamp(opts.focusY ?? 0.5, 0, 1);
+  const x = Math.round(clamp(cx - w / 2, area.x, area.x + area.w - w));
+  const y = Math.round(clamp(cy - h / 2, area.y, area.y + area.h - h));
+  return { w, h, x, y };
+}
+
+export interface StyledRenderSpec {
+  layout: 'center' | 'split_facecam';
+  aspectRatio: VideoAspectRatio;
+  sourceWidth: number;
+  sourceHeight: number;
+  focusX: number;
+  zoom: number;
+  /** Facecam rectangle as fractions of the source (split_facecam only). */
+  facecam?: { x: number; y: number; w: number; h: number } | null;
+}
+
+/** Output size and where captions/title go, for the ASS file that matches this render. */
+export function styledCanvas(spec: StyledRenderSpec): {
+  width: number;
+  height: number;
+  captionY: number;
+  title: { centerY: number; boxed: boolean };
+} {
+  if (spec.layout === 'split_facecam') {
+    return {
+      width: CANVAS_W,
+      height: CANVAS_H,
+      captionY: SPLIT_FACE_H + SPLIT_BAR_H + SPLIT_GAME_H * 0.68,
+      title: { centerY: SPLIT_FACE_H + SPLIT_BAR_H / 2, boxed: false },
+    };
+  }
+  if (spec.aspectRatio === '9:16') {
+    return {
+      width: CANVAS_W,
+      height: CANVAS_H,
+      captionY: CANVAS_H * 0.7,
+      title: { centerY: CANVAS_H * 0.13, boxed: true },
+    };
+  }
+  const width = even(spec.sourceWidth);
+  const height = even(spec.sourceHeight);
+  return {
+    width,
+    height,
+    captionY: height * 0.8,
+    title: { centerY: height * 0.12, boxed: true },
+  };
+}
+
+/** The -vf / -filter_complex graph for a styled render (without the subtitles step). */
+export function buildStyledFilter(spec: StyledRenderSpec): { graph: string; complex: boolean } {
+  const src: CropBox = { x: 0, y: 0, w: spec.sourceWidth, h: spec.sourceHeight };
+  const crop = (b: CropBox) => `crop=${b.w}:${b.h}:${b.x}:${b.y}`;
+
+  if (spec.layout === 'split_facecam') {
+    const f = spec.facecam;
+    if (!f) throw new Error('split_facecam needs the facecam position');
+    const faceArea: CropBox = {
+      x: Math.round(f.x * spec.sourceWidth),
+      y: Math.round(f.y * spec.sourceHeight),
+      w: Math.max(16, Math.round(Math.min(f.w, 1 - f.x) * spec.sourceWidth)),
+      h: Math.max(16, Math.round(Math.min(f.h, 1 - f.y) * spec.sourceHeight)),
+    };
+    const face = fitCrop(faceArea, CANVAS_W / SPLIT_FACE_H);
+    const game = fitCrop(src, CANVAS_W / SPLIT_GAME_H, { zoom: spec.zoom, focusX: spec.focusX });
+    const graph = [
+      '[0:v]split=2[fsrc][gsrc]',
+      `[fsrc]${crop(face)},scale=${CANVAS_W}:${SPLIT_FACE_H},setsar=1,pad=${CANVAS_W}:${SPLIT_FACE_H + SPLIT_BAR_H}:0:0:white[top]`,
+      `[gsrc]${crop(game)},scale=${CANVAS_W}:${SPLIT_GAME_H},setsar=1[bottom]`,
+      '[top][bottom]vstack=inputs=2',
+    ].join(';');
+    return { graph, complex: true };
+  }
+
+  if (spec.aspectRatio === '9:16') {
+    const box = fitCrop(src, 9 / 16, { zoom: spec.zoom, focusX: spec.focusX });
+    return { graph: `${crop(box)},scale=${CANVAS_W}:${CANVAS_H},setsar=1`, complex: false };
+  }
+
+  const w = even(spec.sourceWidth);
+  const h = even(spec.sourceHeight);
+  if (spec.zoom > 1.001) {
+    const box = fitCrop(src, spec.sourceWidth / spec.sourceHeight, { zoom: spec.zoom, focusX: spec.focusX });
+    return { graph: `${crop(box)},scale=${w}:${h},setsar=1`, complex: false };
+  }
+  return { graph: `scale=${w}:${h},setsar=1`, complex: false };
+}
+
+export function buildFfmpegStyledArgs(opts: {
+  sourceVideoPath: string;
+  outPath: string;
+  startSec: number;
+  endSec: number;
+  spec: StyledRenderSpec;
+  assPath?: string | null;
+}): string[] {
+  const duration = Math.max(0.5, opts.endSec - opts.startSec);
+  const { graph, complex } = buildStyledFilter(opts.spec);
+  const subs = opts.assPath ? `subtitles='${escapeFfmpegFilterPath(opts.assPath)}'` : '';
+  const args = ['-y', '-ss', opts.startSec.toFixed(2), '-i', opts.sourceVideoPath, '-t', duration.toFixed(2)];
+  if (complex) {
+    args.push('-filter_complex', `${graph}${subs ? `,${subs}` : ''}[vout]`, '-map', '[vout]', '-map', '0:a?');
+  } else {
+    args.push('-vf', subs ? `${graph},${subs}` : graph);
+  }
+  args.push(
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '21',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '160k',
+    '-movflags',
+    '+faststart',
+    opts.outPath
+  );
+  return args;
+}
+
+/** One source frame with a 10x10 grid, so the user (or a vision model) can point at regions. */
+export function buildFrameGridArgs(opts: { sourceVideoPath: string; atSec: number; outPath: string }): string[] {
+  return [
+    '-y',
+    '-ss',
+    Math.max(0, opts.atSec).toFixed(2),
+    '-i',
+    opts.sourceVideoPath,
+    '-frames:v',
+    '1',
+    '-vf',
+    'scale=960:-2,drawgrid=w=iw/10:h=ih/10:t=2:c=yellow@0.7',
+    '-q:v',
+    '3',
+    opts.outPath,
+  ];
+}
+
 export type ExecFileFn = (
   file: string,
   args: string[],
@@ -278,5 +456,32 @@ export class MediaRunner {
     fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
     const args = buildFfmpegClipArgs(opts);
     await this.execFn(ffmpegPath, args, { timeout: 240_000, windowsHide: true });
+  }
+
+  async renderStyledClip(
+    ffmpegPath: string,
+    opts: Parameters<typeof buildFfmpegStyledArgs>[0]
+  ): Promise<void> {
+    fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
+    const args = buildFfmpegStyledArgs(opts);
+    await this.execFn(ffmpegPath, args, { timeout: 420_000, windowsHide: true });
+  }
+
+  /** Seconds where the picture changes a lot (cuts), from ffmpeg's scene score. */
+  async detectSceneCuts(ffmpegPath: string, filePath: string, threshold = 0.3): Promise<number[]> {
+    const { stderr } = await this.execFn(
+      ffmpegPath,
+      ['-hide_banner', '-i', filePath, '-vf', `select='gt(scene,${threshold})',showinfo`, '-an', '-f', 'null', '-'],
+      { timeout: 180_000, windowsHide: true }
+    );
+    return [...String(stderr ?? '').matchAll(/pts_time:(\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+  }
+
+  async extractFrameGrid(
+    ffmpegPath: string,
+    opts: { sourceVideoPath: string; atSec: number; outPath: string }
+  ): Promise<void> {
+    fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
+    await this.execFn(ffmpegPath, buildFrameGridArgs(opts), { timeout: 60_000, windowsHide: true });
   }
 }

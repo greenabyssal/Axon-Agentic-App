@@ -1,8 +1,30 @@
 import { useState } from 'react';
 import { Download, Film, Loader2, Music2, Play, Sparkles, Volume2 } from 'lucide-react';
-import type { MixClipAudioInput, SignalRecord } from '@agentapp/shared';
+import type { ClipStyle, MixClipAudioInput, SignalRecord, VideoClipCandidate } from '@agentapp/shared';
 import { api } from '../lib/api';
 import { formatDurationSec } from '../lib/format';
+
+const CAPTION_TEXT: Record<string, string> = {
+  word_pop: 'Word captions',
+  sentence: 'Sentence captions',
+  off: 'No captions',
+};
+
+function styleChips(style: ClipStyle, burnSubtitles: boolean): string[] {
+  const chips = [style.layout === 'split_facecam' ? 'Facecam split' : 'Center crop'];
+  if (style.layout === 'split_facecam' && !style.facecam) chips.push('Facecam not set');
+  chips.push(CAPTION_TEXT[style.captionStyle ?? (burnSubtitles ? 'sentence' : 'off')]);
+  if (style.zoom > 1.001) chips.push(`Zoom ${style.zoom}x`);
+  return chips;
+}
+
+/** Changes whenever the render inputs change, so the player never shows a cached old MP4. */
+function renderKey(clip: VideoClipCandidate): string {
+  const raw = `${clip.startSec}|${clip.endSec}|${JSON.stringify(clip.style ?? null)}`;
+  let h = 0;
+  for (let i = 0; i < raw.length; i++) h = (h * 31 + raw.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
 
 interface VideoClipContextProps {
   signal: SignalRecord;
@@ -121,6 +143,19 @@ export function VideoClipContext({
         </div>
       )}
 
+      {job.previewFrame && (
+        <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/40 p-2 text-xs">
+          <div className="mb-1 text-[11px] font-medium text-zinc-300">
+            Preview frame @ {formatDurationSec(job.previewFrame.atSec)} (grid 10x10: columns left to right, rows top to bottom)
+          </div>
+          <img
+            src={api.getPreviewFrameUrl(signal.id, job.previewFrame.atSec)}
+            alt="Source frame with a 10 by 10 grid"
+            className="w-full rounded border border-zinc-800"
+          />
+        </div>
+      )}
+
       <div className="space-y-2.5">
         <h3 className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-zinc-400 uppercase">
           <Sparkles className="h-3.5 w-3.5 text-amber-400" />
@@ -152,6 +187,28 @@ export function VideoClipContext({
               </div>
 
               <p className="text-[11px] text-zinc-400">{clip.hookReason}</p>
+
+              {clip.style && (
+                <div className="space-y-1">
+                  <div className="flex flex-wrap gap-1">
+                    {styleChips(clip.style, job.burnSubtitles).map((chip) => (
+                      <span
+                        key={chip}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          chip === 'Facecam not set'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-sky-500/15 text-sky-300'
+                        }`}
+                      >
+                        {chip}
+                      </span>
+                    ))}
+                  </div>
+                  {clip.style.hookTitle && (
+                    <div className="text-[11px] text-zinc-300">Title: {clip.style.hookTitle}</div>
+                  )}
+                </div>
+              )}
 
               {clip.audioPlan && (
                 <div className="space-y-1 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2 text-[11px] text-zinc-300">
@@ -186,10 +243,10 @@ export function VideoClipContext({
               {clip.status === 'ready' ? (
                 <div className="space-y-2">
                   <video
-                    key={`${clip.id}-${mixRevision[clip.id] ?? 0}-${clip.audioMixed ? 'm' : 'r'}`}
+                    key={`${clip.id}-${renderKey(clip)}-${mixRevision[clip.id] ?? 0}-${clip.audioMixed ? 'm' : 'r'}`}
                     controls
                     preload="metadata"
-                    src={`${api.getClipFileUrl(signal.id, clip.id)}?v=${mixRevision[clip.id] ?? 0}`}
+                    src={`${api.getClipFileUrl(signal.id, clip.id)}?v=${renderKey(clip)}-${mixRevision[clip.id] ?? 0}`}
                     className="max-h-56 w-full rounded-lg border border-zinc-800 bg-black"
                   />
                   <div className="flex flex-wrap items-center gap-1.5">
