@@ -104,6 +104,36 @@ export async function runFfmpeg(args, ffmpegPath = 'ffmpeg', timeoutMs = 120_000
   });
 }
 
+/** Mean loudness (dBFS) of a file's audio, optionally of one window. Null when unreadable. */
+async function meanVolumeDb(filePath, ffmpegPath = 'ffmpeg', { startSec = 0, durationSec = null } = {}) {
+  const args = ['-hide_banner', '-nostats'];
+  if (startSec > 0) args.push('-ss', String(startSec));
+  if (durationSec) args.push('-t', String(durationSec));
+  args.push('-i', path.resolve(filePath), '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-');
+  try {
+    const { stderr } = await execFileAsync(ffmpegPath, args, { timeout: 60_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
+    const m = /mean_volume:\s*(-?[\d.]+) dB/.exec(String(stderr));
+    const v = m ? Number(m[1]) : NaN;
+    return Number.isFinite(v) && v > -90 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+async function mediaDurationSec(filePath, ffprobePath = 'ffprobe') {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobePath,
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path.resolve(filePath)],
+      { timeout: 15_000, windowsHide: true }
+    );
+    const n = Number(stdout.trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 async function hasAudioStream(videoPath, ffprobePath = 'ffprobe') {
   try {
     const { stdout } = await execFileAsync(
@@ -501,7 +531,8 @@ export async function mixVideoAudio({
   bgmPath = null,
   sfxEvents = [],
   outPath,
-  bgmVolumeDb = -18,
+  bgmVolumeDb = -8,
+  bgmStartSec = 0,
   sfxVolumeDb = -6,
   duckVoice = true,
   ffmpegPath = 'ffmpeg',
@@ -530,16 +561,35 @@ export async function mixVideoAudio({
     if (!fs.existsSync(bgmPath)) {
       throw new Error(`BGM file not found: ${bgmPath}`);
     }
+    // Start the song at bgmStartSec (skip an intro), loop it under the whole clip.
+    if (bgmStartSec > 0) args.push('-ss', String(bgmStartSec));
     args.push('-stream_loop', '-1', '-i', path.resolve(bgmPath));
-    const bgmVol = dbToLinear(bgmVolumeDb).toFixed(4);
+    const videoDur = await mediaDurationSec(videoPath, ffprobePath);
+    // bgmVolumeDb is the music level RELATIVE to the clip's own audio (-12 = 12 dB under it).
+    // Both are measured, so a loud master and a quiet demo land at the same place in the mix.
+    const clipMean = sourceHasAudio ? await meanVolumeDb(videoPath, ffmpegPath) : null;
+    const songMean = await meanVolumeDb(bgmPath, ffmpegPath, {
+      startSec: bgmStartSec,
+      durationSec: Math.max(10, Math.min(120, videoDur ?? 60)),
+    });
+    const gainDb =
+      songMean === null ? bgmVolumeDb : clamp((clipMean ?? -16) + bgmVolumeDb - songMean, -40, 24);
+    const bgmVol = dbToLinear(gainDb).toFixed(4);
+    // Soft start and end so a looped or cut song never starts/stops abruptly.
+    const fades =
+      videoDur && videoDur > 2.5
+        ? `,afade=t=in:st=0:d=0.6,afade=t=out:st=${(videoDur - 1.2).toFixed(2)}:d=1.2`
+        : '';
     if (sourceHasAudio && duckVoice) {
+      // Gentle ducking: a few dB under speech. Gameplay/talk clips are never silent, so a hard
+      // threshold kept the music squashed 12-20 dB for the whole clip.
       filterParts.push(
-        `[${inputIdx}:a]volume=${bgmVol}[bgm_att]`,
-        `[bgm_att][0:a]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=350[bgm_ducked]`
+        `[${inputIdx}:a]volume=${bgmVol}${fades}[bgm_att]`,
+        `[bgm_att][0:a]sidechaincompress=threshold=0.15:ratio=2:attack=20:release=400[bgm_ducked]`
       );
       mixLabels.push('[bgm_ducked]');
     } else {
-      filterParts.push(`[${inputIdx}:a]volume=${bgmVol}[bgm_att]`);
+      filterParts.push(`[${inputIdx}:a]volume=${bgmVol}${fades}[bgm_att]`);
       mixLabels.push('[bgm_att]');
     }
     inputIdx++;
@@ -621,7 +671,7 @@ async function runCli() {
     console.log(`Usage:
   node audio-generator.mjs bgm --prompt "..." --out bgm.mp3 [--model lyria-3-clip-preview|lyria-3.5] [--duration 15] [--lufs -18]
   node audio-generator.mjs sfx --preset <${SFX_PRESETS.join('|')}> --out hit.wav [--duration 0.6] [--freq 440] [--end-freq 880]
-  node audio-generator.mjs mix --video clip.mp4 --out mixed.mp4 [--bgm bgm.mp3] [--bgm-db -18] [--no-duck] [--sfx "0.5:whoosh.wav,2.0:chime.wav"]`);
+  node audio-generator.mjs mix --video clip.mp4 --out mixed.mp4 [--bgm bgm.mp3] [--bgm-db -8 (relative to the clip audio)] [--no-duck] [--sfx "0.5:whoosh.wav,2.0:chime.wav"]`);
     return;
   }
 
@@ -652,7 +702,10 @@ async function runCli() {
   }
 
   if (command === 'mix') {
-    const sfxEvents = flags.sfx
+    // --sfx-json '[{"atSec":1.2,"path":"C:\\a, b.wav","volumeDb":-4}]' survives commas in file names.
+    const sfxEvents = flags['sfx-json']
+      ? JSON.parse(flags['sfx-json'])
+      : flags.sfx
       ? flags.sfx
           .split(',')
           .map((item) => item.trim())
@@ -669,7 +722,8 @@ async function runCli() {
       bgmPath: flags.bgm || null,
       sfxEvents,
       outPath: flags.out || './mixed.mp4',
-      bgmVolumeDb: flags['bgm-db'] ? Number(flags['bgm-db']) : -18,
+      bgmVolumeDb: flags['bgm-db'] ? Number(flags['bgm-db']) : -8,
+      bgmStartSec: flags['bgm-start'] ? Number(flags['bgm-start']) : 0,
       duckVoice: flags['no-duck'] !== 'true',
       ffmpegPath: flags.ffmpeg || 'ffmpeg',
       ffprobePath: flags.ffprobe || 'ffprobe',

@@ -13,10 +13,11 @@ import { sourceMentionedByUser, youtubeVideoId } from './videoJobBridge.js';
  */
 
 export const VIDEO_FILE_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
+export const AUDIO_FILE_EXTS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac']);
 
 const pathKey = (p: string) => path.resolve(p).replace(/\\/g, '/').toLowerCase();
 
-/** Video paths a tool handed to the model in a session (found, downloaded). */
+/** Media paths a tool handed to the model in a session (found, downloaded). */
 export class LocalVideoProvenance {
   private readonly bySession = new Map<string, Set<string>>();
 
@@ -80,8 +81,9 @@ export function defaultVideoRoots(mediaDir: string, home = os.homedir()): string
 export function findVideoFiles(
   roots: string[],
   query: string,
-  opts: { limit?: number; maxDepth?: number; maxScan?: number } = {}
+  opts: { limit?: number; maxDepth?: number; maxScan?: number; exts?: Set<string> } = {}
 ): FoundVideo[] {
+  const exts = opts.exts ?? VIDEO_FILE_EXTS;
   const limit = opts.limit ?? 20;
   const maxDepth = opts.maxDepth ?? 2;
   let budget = opts.maxScan ?? 20_000;
@@ -99,7 +101,7 @@ export function findVideoFiles(
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (depth < maxDepth && !e.name.startsWith('.') && e.name !== 'node_modules') walk(full, depth + 1);
-      } else if (e.isFile() && VIDEO_FILE_EXTS.has(path.extname(e.name).toLowerCase())) {
+      } else if (e.isFile() && exts.has(path.extname(e.name).toLowerCase())) {
         const key = pathKey(full);
         if (seen.has(key)) continue;
         seen.add(key);
@@ -131,6 +133,47 @@ export function findVideoFiles(
     .map((x) => x.f);
 }
 
+/** Music/sound folders, plus Axon's own generated audio (General Chat generate_bgm / generate_sfx). */
+export function defaultAudioRoots(mediaDir: string, home = os.homedir()): string[] {
+  return [
+    path.join(home, 'Music'),
+    path.join(home, 'Downloads'),
+    path.join(home, 'Desktop'),
+    path.join(home, 'OneDrive', 'Music'),
+    path.join(home, 'OneDrive', 'Desktop'),
+    path.join(mediaDir, 'chat-audio'),
+    path.join(mediaDir, 'uploads'),
+  ].filter((d) => {
+    try {
+      return fs.statSync(d).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+const normalizeForMatch = (s: string) =>
+  s.trim().replace(/^["'<`]+|["'>`]+$/g, '').replace(/\\/g, '/').toLowerCase();
+
+/**
+ * May a tool read this local file for the user? Yes when the user wrote the path (or attached the
+ * file, which writes its path into the message), when a find/download tool returned it in this
+ * session, or when it is inside Axon's own media folder.
+ */
+export function isUserProvidedFile(
+  ctx: ToolContext,
+  filePath: string,
+  provenance: LocalVideoProvenance | undefined,
+  mediaDir: string
+): boolean {
+  const resolved = path.resolve(filePath);
+  const inMedia = path.relative(path.resolve(mediaDir), resolved);
+  if (inMedia && !inMedia.startsWith('..') && !path.isAbsolute(inMedia)) return true;
+  if (provenance?.isAllowed(ctx.signalId, resolved)) return true;
+  const needle = normalizeForMatch(filePath);
+  return needle.length >= 4 && userTexts(ctx).some((t) => normalizeForMatch(t).includes(needle));
+}
+
 const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -139,6 +182,7 @@ export function buildLocalVideoTools(deps: {
   provenance: LocalVideoProvenance;
   /** Overrides the scanned folders (tests). */
   roots?: string[];
+  audioRoots?: string[];
 }): ToolHandler[] {
   const { video, provenance } = deps;
 
@@ -249,7 +293,40 @@ export function buildLocalVideoTools(deps: {
     },
   };
 
-  return [findLocalVideos, downloadYoutubeVideo];
+  const findLocalAudio: ToolHandler = {
+    spec: {
+      name: 'find_local_audio',
+      description:
+        'Find music / sound-effect files on this computer by name (Music, Downloads, Desktop, Axon uploads, and audio made with generate_bgm / generate_sfx), 2 folder levels deep. Read-only: lists path, size and date. Pass a path to mix_clip_audio as bgmFile or in sfxFiles.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Words from the file name; empty = newest audio files' },
+          limit: { type: 'integer', description: 'Max results (default 10, max 20)' },
+        },
+      },
+    },
+    textExample: '{"toolCall":{"name":"find_local_audio","query":"lofi"}}',
+    async run(args, ctx) {
+      const query = typeof args.query === 'string' ? args.query : '';
+      const limit = Math.min(20, Math.max(1, Number(args.limit) || 10));
+      const roots = deps.audioRoots ?? defaultAudioRoots(video.getMediaDir());
+      const found = findVideoFiles(roots, query, { limit, exts: AUDIO_FILE_EXTS, maxDepth: 3 });
+      if (found.length === 0) {
+        return {
+          observation: `No audio file${query ? ` matching "${query}"` : ''} in: ${roots.join('; ') || '(no folders found)'}. Ask the user for the full path, or to attach the file in the chat.`,
+        };
+      }
+      for (const f of found) provenance.allow(ctx.signalId, f.path);
+      return {
+        observation: `Audio files${query ? ` matching "${query}"` : ''}:\n${found
+          .map((f) => `- ${f.path} (${mb(f.sizeBytes)}, ${f.modified.toISOString().slice(0, 16).replace('T', ' ')})`)
+          .join('\n')}\nUse a path as mix_clip_audio bgmFile (music) or sfxFiles[].file (effects).`,
+      };
+    },
+  };
+
+  return [findLocalVideos, downloadYoutubeVideo, findLocalAudio];
 }
 
 function userTexts(ctx: ToolContext): string[] {

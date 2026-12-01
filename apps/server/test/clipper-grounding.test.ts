@@ -272,7 +272,7 @@ test('mix_clip_audio mixes SFX on a rendered clip and leaves paid BGM off unless
     await s.orch.sendFollowUpChat(s.signalId, 'tambahin sfx');
     assert.match(toolResultOf(s.bodies[1]), /#2 "Hook B" .* is not rendered yet .*Call render_clips/);
     const second = s.bodies[2].messages.filter((m: any) => m.role === 'tool').at(-1).content;
-    assert.match(second, /audio mixed \(SFX on, BGM off\)/);
+    assert.match(second, /audio mixed \(AI BGM off, preset SFX on\)/);
     assert.equal(s.mixCalls, 1);
     assert.equal(s.bgmCalls, 0);
     assert.equal(s.db.getSignal(s.signalId)!.videoJob!.clips[0].audioMixed, true);

@@ -198,7 +198,8 @@ export type ClipAudioPlan = z.infer<typeof ClipAudioPlanSchema>;
 export const MixClipAudioInputSchema = z.object({
   bgmPrompt: z.string().trim().max(500).optional(),
   bgmModel: z.enum(['lyria-3-clip-preview', 'lyria-3.5']).optional(),
-  bgmVolumeDb: z.number().min(-40).max(0).default(-18),
+  /** Music level relative to the clip's own audio, in dB (-8 = 8 dB under it). */
+  bgmVolumeDb: z.number().min(-40).max(0).default(-8),
   duckVoice: z.boolean().default(true),
   includeBgm: z.boolean().default(true),
   includeSfx: z.boolean().default(true),

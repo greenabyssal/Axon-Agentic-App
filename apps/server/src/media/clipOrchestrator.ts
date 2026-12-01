@@ -93,6 +93,16 @@ export function salvageJsonArrayObjects(text: string): unknown[] {
   return out;
 }
 
+/** Mix options: the UI's MixClipAudioInput plus the user's own audio files (chat tool only). */
+export type MixClipAudioOptions = Partial<MixClipAudioInput> & {
+  /** Local music file used as BGM instead of Lyria (looped/cut to the clip, faded, ducked). */
+  bgmFile?: string;
+  /** Start the BGM file at this second, e.g. to skip a song intro. */
+  bgmStartSec?: number;
+  /** Local sound files placed at seconds relative to the clip start. */
+  sfxFiles?: Array<{ file: string; atSec: number; volumeDb?: number }>;
+};
+
 export interface ClipParseOptions {
   minClipSec?: number;
   maxClipSec?: number;
@@ -1197,7 +1207,7 @@ ${formatTranscriptForLlm(segments)}`;
   async mixClipAudio(
     signalId: string,
     clipId: string,
-    opts: Partial<MixClipAudioInput> = {}
+    opts: MixClipAudioOptions = {}
   ): Promise<SignalRecord> {
     const existing = this.db.getSignal(signalId);
     if (!existing || existing.agentType !== 'video_clip' || !existing.videoJob) {
@@ -1217,7 +1227,7 @@ ${formatTranscriptForLlm(segments)}`;
   private async mixClipAudioLocked(
     initial: SignalRecord,
     clipId: string,
-    opts: Partial<MixClipAudioInput>
+    opts: MixClipAudioOptions
   ): Promise<SignalRecord> {
     const signalId = initial.id;
     let signal = initial;
@@ -1240,17 +1250,29 @@ ${formatTranscriptForLlm(segments)}`;
       fs.copyFileSync(clipMp4Path, rawBackupPath);
     }
 
-    const includeBgm = opts.includeBgm ?? true;
+    const clipLen = clip.endSec - clip.startSec;
+    const bgmFile = opts.bgmFile ? path.resolve(opts.bgmFile) : null;
+    if (bgmFile && !fs.existsSync(bgmFile)) throw new Error(`BGM file not found: ${bgmFile}`);
+    const sfxFiles = (opts.sfxFiles ?? []).map((s) => ({ ...s, file: path.resolve(s.file) }));
+    for (const s of sfxFiles) {
+      if (!fs.existsSync(s.file)) throw new Error(`SFX file not found: ${s.file}`);
+      if (!(s.atSec >= 0 && s.atSec < clipLen)) {
+        throw new Error(`SFX time ${s.atSec}s is outside the clip (0-${clipLen.toFixed(1)}s, relative to the clip start).`);
+      }
+    }
+
+    // A local BGM file replaces Lyria; no Gemini call is made.
+    const includeBgm = bgmFile ? false : (opts.includeBgm ?? true);
     const includeSfx = opts.includeSfx ?? true;
     const bgmPrompt = opts.bgmPrompt?.trim() || clip.audioPlan?.bgm?.prompt || '';
     const bgmModel = opts.bgmModel ?? clip.audioPlan?.bgm?.model ?? 'lyria-3-clip-preview';
-    const bgmVolumeDb = opts.bgmVolumeDb ?? -18;
+    const bgmVolumeDb = opts.bgmVolumeDb ?? -8;
     const duckVoice = opts.duckVoice ?? true;
 
     const plannedSfx =
       includeSfx && clip.audioPlan?.sfx && clip.audioPlan.sfx.length > 0
         ? clip.audioPlan.sfx
-        : includeSfx && (!includeBgm || !bgmPrompt)
+        : includeSfx && !bgmFile && sfxFiles.length === 0 && (!includeBgm || !bgmPrompt)
           ? [{ preset: 'whoosh' as const, atSec: 0, durationSec: 0.45 }]
           : [];
 
@@ -1261,8 +1283,9 @@ ${formatTranscriptForLlm(segments)}`;
       status: 'running',
       inputObj: {
         clip: clip.title,
-        includeBgm: Boolean(includeBgm && bgmPrompt),
-        sfxCount: plannedSfx.length,
+        includeBgm: Boolean(bgmFile || (includeBgm && bgmPrompt)),
+        bgmFile: bgmFile ? path.basename(bgmFile) : undefined,
+        sfxCount: plannedSfx.length + sfxFiles.length,
       },
     });
 
@@ -1271,8 +1294,8 @@ ${formatTranscriptForLlm(segments)}`;
     };
 
     try {
-      let bgmPath: string | undefined;
-      if (includeBgm && bgmPrompt) {
+      let bgmPath: string | undefined = bgmFile ?? undefined;
+      if (!bgmPath && includeBgm && bgmPrompt) {
         const geminiKey = resolveGeminiAudioKey(this.db, this.vault);
         if (!geminiKey) {
           throw new Error(
@@ -1292,7 +1315,11 @@ ${formatTranscriptForLlm(segments)}`;
         );
       }
 
-      const sfxEvents: Array<{ atSec: number; path: string }> = [];
+      const sfxEvents: Array<{ atSec: number; path: string; volumeDb?: number }> = sfxFiles.map((s) => ({
+        atSec: s.atSec,
+        path: s.file,
+        volumeDb: s.volumeDb,
+      }));
       for (let i = 0; i < plannedSfx.length; i++) {
         const cue = plannedSfx[i];
         const sfxPath = path.join(clipsOutDir, `${clip.id}-sfx-${i}-${cue.preset}.wav`);
@@ -1317,6 +1344,7 @@ ${formatTranscriptForLlm(segments)}`;
         outPath: mixedTempPath,
         bgmPath,
         bgmVolumeDb,
+        bgmStartSec: bgmFile ? opts.bgmStartSec : undefined,
         duckVoice,
         sfxEvents,
         ffmpegPath: mediaCfg.ffmpegPath,

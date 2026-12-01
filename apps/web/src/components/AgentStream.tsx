@@ -32,7 +32,9 @@ import type {
   SkillRecord,
   ToolRunRecord,
 } from '@agentapp/shared';
+import { splitThinking } from '@agentapp/shared';
 import { AttachImageButton, ImageTray, MessageImages, useImageAttachments } from './ImageAttachments';
+import { ClipJsonBlock, isClipJson, ThinkingBlock } from './FoldedBlocks';
 
 interface AgentStreamProps {
   signal: SignalRecord | null;
@@ -1031,6 +1033,7 @@ export function AgentStream({
           {chatMessages.map((msg) => {
             const isUser = msg.role === 'user';
             const streamingThis = msg.id === streamingMessageId;
+            const parsed = splitThinking(msg.content);
             return (
               <article
                 key={msg.id}
@@ -1055,6 +1058,9 @@ export function AgentStream({
                     </>
                   ) : (
                     <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
+                      {(parsed.thinking || parsed.open) && (
+                        <ThinkingBlock text={parsed.thinking} live={parsed.open && streamingThis} />
+                      )}
                       <Markdown
                         remarkPlugins={[remarkGfm]}
                         components={{
@@ -1091,7 +1097,14 @@ export function AgentStream({
                             const text = String(children).replace(/\n$/, '');
                             const isBlock = Boolean(className) || text.includes('\n');
                             if (isBlock) {
-                              return <CopyCodeBlock code={text} />;
+                              const lang = /language-(\w+)/.exec(className ?? '')?.[1];
+                              return isClipJson(lang, text) ? (
+                                <ClipJsonBlock code={text}>
+                                  <CopyCodeBlock code={text} />
+                                </ClipJsonBlock>
+                              ) : (
+                                <CopyCodeBlock code={text} />
+                              );
                             }
                             return (
                               <code className="rounded bg-zinc-800 px-1 py-0.5 text-xs text-emerald-300">
@@ -1101,7 +1114,7 @@ export function AgentStream({
                           },
                         }}
                       >
-                        {msg.content || (streamingThis ? 'Thinking…' : '')}
+                        {parsed.answer || (streamingThis && !parsed.open && !parsed.thinking ? 'Thinking…' : '')}
                       </Markdown>
                       {streamingThis && <span className="streaming-cursor" />}
                     </div>

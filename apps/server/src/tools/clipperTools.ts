@@ -1,19 +1,51 @@
-import type { ClipStyle, VideoClipCandidate } from '@agentapp/shared';
+import type { ClipStyle, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
+import path from 'node:path';
 import { searchTranscript, snapToTranscript } from '../media/subtitles.js';
+import { AUDIO_FILE_EXTS, isUserProvidedFile, type LocalVideoProvenance } from './localVideoTools.js';
 import type { ToolContext, ToolHandler, ToolOutcome } from './registry.js';
 
 /**
  * Clipper-mode chat tools. They only write local files inside the job's media folder, so they
- * run without an approval card. Every call is pinned to the session's own job (ctx.signalId):
+ * run without an approval card. Every call is pinned to a job this session owns: its own Clipper job,
  * the model cannot pick another job, and clip ids are checked against that job.
  */
 
-function loadJob(ctx: ToolContext) {
-  const signal = ctx.db.getSignal(ctx.signalId);
-  if (!signal || signal.agentType !== 'video_clip' || !signal.videoJob) return null;
-  return signal.videoJob;
+/** Clipper jobs this session may act on: its own job, plus jobs started from it (newest first). */
+export function jobsReachableFrom(ctx: ToolContext): SignalRecord[] {
+  const own = ctx.db.getSignal(ctx.signalId);
+  const linked = ctx.db
+    .listSignals(200)
+    .filter((s) => s.agentType === 'video_clip' && s.videoJob?.sourceChatId === ctx.signalId);
+  return [...(own?.agentType === 'video_clip' && own.videoJob ? [own] : []), ...linked];
 }
+
+/**
+ * The job a call acts on: args.jobId when it is reachable from this session, else this session's
+ * own job, else the newest job started from this session. Never any other job.
+ */
+function resolveJob(
+  ctx: ToolContext,
+  args: Record<string, unknown>
+): { job: VideoJobSnapshot; jobId: string } | { error: string } {
+  const reachable = jobsReachableFrom(ctx);
+  const wanted = typeof args.jobId === 'string' ? args.jobId.trim() : '';
+  const pick = wanted ? reachable.find((s) => s.id === wanted) : reachable[0];
+  if (!pick?.videoJob) {
+    return {
+      error: wanted
+        ? `Unknown jobId "${wanted}". Jobs you can use here: ${reachable.map((s) => `${s.id} ("${s.title ?? ''}")`).join(', ') || 'none'}.`
+        : 'No Clipper job here yet. Start one with start_video_clip_job.',
+    };
+  }
+  return { job: pick.videoJob, jobId: pick.id };
+}
+
+const JOB_ID_PROP = {
+  type: 'string',
+  description:
+    'Clipper job (session id) to act on: this session\'s own job by default, or a job started from this session (listed in the state block).',
+} as const;
 
 /** Accepts a clip id, or its 1-based number as shown in CLIPPER STATE ("2", "#2", "clip 2"). */
 export function resolveClipRef(clips: VideoClipCandidate[], ref: string): VideoClipCandidate | null {
@@ -59,7 +91,11 @@ function ffmpegMissing(ctx: ToolContext): ToolOutcome | null {
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
+export function buildClipperTools(
+  video: VideoClipOrchestrator,
+  /** Files found by find_local_audio / find_local_videos in this session may be mixed. */
+  provenance?: LocalVideoProvenance
+): ToolHandler[] {
   const renderClipsTool: ToolHandler = {
     spec: {
       name: 'render_clips',
@@ -68,6 +104,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       inputSchema: {
         type: 'object',
         properties: {
+          jobId: JOB_ID_PROP,
           clipIds: {
             type: 'array',
             items: { type: 'string' },
@@ -78,8 +115,9 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     },
     textExample: '{"toolCall":{"name":"render_clips","clipIds":["1"]}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job to render.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       if (job.clips.length === 0) {
         return { observation: 'The job has no clips yet, so there is nothing to render.', isError: true };
       }
@@ -116,12 +154,12 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
           lines.push(`${clipLabel(job.clips, target)}: skipped (user pressed Stop).`);
           continue;
         }
-        if (video.isClipBusy(ctx.signalId, target.id)) {
+        if (video.isClipBusy(jobId, target.id)) {
           lines.push(`${clipLabel(job.clips, target)}: already rendering/mixing right now, skipped.`);
           continue;
         }
         try {
-          const after = await video.renderClip(ctx.signalId, target.id);
+          const after = await video.renderClip(jobId, target.id);
           const done = after.videoJob?.clips.find((c) => c.id === target.id);
           lines.push(
             `${clipLabel(job.clips, target)}: ready -> ${done?.outputFilename ?? `${target.id}.mp4`}`
@@ -133,7 +171,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       }
 
       return {
-        observation: `render_clips result (files in ${video.getClipsDir(ctx.signalId)}; the clip panel already shows the new status):\n${lines.join('\n')}`,
+        observation: `render_clips result (files in ${video.getClipsDir(jobId)}; the clip panel already shows the new status):\n${lines.join('\n')}`,
         isError: failures > 0 && failures === targets.length,
       };
     },
@@ -143,22 +181,40 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     spec: {
       name: 'mix_clip_audio',
       description:
-        'Mix SFX (free, local) and optionally AI BGM into one RENDERED clip of this Clipper job (same as the "Mix BGM + SFX" / "Add SFX (Free)" buttons). includeBgm calls Google Lyria with the user\'s own Gemini key and uses their quota: set it to true only when the user asked for music/BGM.',
+        'Mix audio into one RENDERED clip of this Clipper job (same as the "Mix BGM + SFX" / "Add SFX (Free)" buttons). Sources: the user\'s own files (bgmFile = a music file, looped/cut to the clip with fades and voice ducking; sfxFiles = sound files at seconds from the clip start; find them with find_local_audio or use a path the user sent/attached), built-in SFX presets (includeSfx), or AI BGM (includeBgm: Google Lyria on the user\'s Gemini quota, only when they asked for generated music). Each mix starts again from the clean render, so pass everything the clip should have.',
       inputSchema: {
         type: 'object',
         properties: {
+          jobId: JOB_ID_PROP,
           clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE, e.g. "2"' },
           includeSfx: { type: 'boolean', description: 'Add the planned SFX cues (default true)' },
           includeBgm: { type: 'boolean', description: 'Generate AI BGM with Lyria (default false)' },
           bgmPrompt: { type: 'string', description: 'Optional BGM prompt; defaults to the clip audio plan' },
+          bgmFile: { type: 'string', description: 'Path of a local music file to use as BGM (replaces Lyria)' },
+          bgmStartSec: { type: 'number', description: 'Start the music file at this second (skip an intro)' },
+          bgmVolumeDb: { type: 'number', description: 'Music level RELATIVE to the clip audio, default -8 (quieter: -14, louder: -4, max 0 = as loud as the voice)' },
+          sfxFiles: {
+            type: 'array',
+            description: 'Local sound effects: [{file, atSec, volumeDb?}], atSec relative to the clip start',
+            items: {
+              type: 'object',
+              properties: {
+                file: { type: 'string' },
+                atSec: { type: 'number' },
+                volumeDb: { type: 'number' },
+              },
+              required: ['file', 'atSec'],
+            },
+          },
         },
         required: ['clipId'],
       },
     },
     textExample: '{"toolCall":{"name":"mix_clip_audio","clipId":"1","includeSfx":true,"includeBgm":false}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
       if (!clip) {
         return {
@@ -175,13 +231,50 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       const missing = ffmpegMissing(ctx);
       if (missing) return missing;
 
-      const includeSfx = args.includeSfx !== false;
-      const includeBgm = args.includeBgm === true;
+      const bgmFile = typeof args.bgmFile === 'string' && args.bgmFile.trim() ? args.bgmFile.trim() : undefined;
+      const sfxFiles = Array.isArray(args.sfxFiles)
+        ? (args.sfxFiles as Array<Record<string, unknown>>).map((s) => ({
+            file: String(s.file ?? '').trim(),
+            atSec: Number(s.atSec),
+            volumeDb: s.volumeDb === undefined ? undefined : Number(s.volumeDb),
+          }))
+        : [];
+      // Own files: only ones the user named/attached, a find tool returned, or Axon made.
+      for (const f of [...(bgmFile ? [bgmFile] : []), ...sfxFiles.map((s) => s.file)]) {
+        if (!AUDIO_FILE_EXTS.has(path.extname(f).toLowerCase())) {
+          return { observation: `"${f}" is not an audio file (${[...AUDIO_FILE_EXTS].join(', ')}). Nothing was mixed.`, isError: true };
+        }
+        if (!isUserProvidedFile(ctx, f, provenance, video.getMediaDir())) {
+          return {
+            observation: `Not mixed: "${f}" was not sent by the user or found in this session. Call find_local_audio first, or ask the user for the file. Nothing was mixed.`,
+            isError: true,
+          };
+        }
+      }
+      // With the user's own files, presets are only added when asked for explicitly.
+      const ownFiles = Boolean(bgmFile) || sfxFiles.length > 0;
+      const includeSfx = ownFiles ? args.includeSfx === true : args.includeSfx !== false;
+      const includeBgm = !bgmFile && args.includeBgm === true;
       const bgmPrompt = typeof args.bgmPrompt === 'string' ? args.bgmPrompt : undefined;
+      const bgmVolumeDb =
+        args.bgmVolumeDb === undefined ? undefined : Math.max(-40, Math.min(0, Number(args.bgmVolumeDb)));
       try {
-        await video.mixClipAudio(ctx.signalId, clip.id, { includeSfx, includeBgm, bgmPrompt });
+        await video.mixClipAudio(jobId, clip.id, {
+          includeSfx,
+          includeBgm,
+          bgmPrompt,
+          bgmFile,
+          bgmStartSec: args.bgmStartSec === undefined ? undefined : Math.max(0, Number(args.bgmStartSec)),
+          bgmVolumeDb,
+          sfxFiles,
+        });
+        const parts = [
+          bgmFile ? `BGM from ${path.basename(bgmFile)}` : `AI BGM ${includeBgm ? 'on' : 'off'}`,
+          sfxFiles.length ? `${sfxFiles.length} own SFX` : '',
+          `preset SFX ${includeSfx ? 'on' : 'off'}`,
+        ].filter(Boolean);
         return {
-          observation: `${clipLabel(job.clips, clip)}: audio mixed (SFX ${includeSfx ? 'on' : 'off'}, BGM ${includeBgm ? 'on' : 'off'}). File updated in place: ${clip.outputFilename}.`,
+          observation: `${clipLabel(job.clips, clip)}: audio mixed (${parts.join(', ')}). File updated in place: ${clip.outputFilename}.`,
         };
       } catch (err) {
         return { observation: `${clipLabel(job.clips, clip)}: mix failed: ${errText(err)}`, isError: true };
@@ -205,6 +298,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       inputSchema: {
         type: 'object',
         properties: {
+          jobId: JOB_ID_PROP,
           query: { type: 'string', description: 'Words to look for' },
           limit: { type: 'integer', description: 'Max lines (default 10, max 25)' },
         },
@@ -213,8 +307,9 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     },
     textExample: '{"toolCall":{"name":"search_transcript","query":"snake trunk"}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       if (job.transcriptSegments.length === 0) {
         return { observation: 'This job has no transcript, so there is nothing to search.', isError: true };
       }
@@ -239,6 +334,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       inputSchema: {
         type: 'object',
         properties: {
+          jobId: JOB_ID_PROP,
           clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE, e.g. "2"' },
           startSec: { type: 'number', description: 'New start, seconds in the SOURCE video' },
           endSec: { type: 'number', description: 'New end, seconds in the SOURCE video' },
@@ -250,8 +346,9 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     },
     textExample: '{"toolCall":{"name":"edit_clip","clipId":"2","startSec":63.5,"endSec":88}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
       if (!clip) {
         return { observation: `Unknown clip "${String(args.clipId)}". Valid clips: ${validClipList(job.clips)}.`, isError: true };
@@ -263,7 +360,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
         ({ startSec, endSec } = snapToTranscript(startSec, endSec, job.transcriptSegments));
       }
       try {
-        const { signal, clip: next } = video.updateClip(ctx.signalId, clip.id, {
+        const { signal, clip: next } = video.updateClip(jobId, clip.id, {
           startSec,
           endSec,
           title: typeof args.title === 'string' ? args.title : undefined,
@@ -286,6 +383,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       inputSchema: {
         type: 'object',
         properties: {
+          jobId: JOB_ID_PROP,
           startSec: { type: 'number', description: 'Start, seconds in the SOURCE video' },
           endSec: { type: 'number', description: 'End, seconds in the SOURCE video' },
           title: { type: 'string', description: 'Short punchy title' },
@@ -297,8 +395,9 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     },
     textExample: '{"toolCall":{"name":"add_clip","startSec":120,"endSec":145,"title":"Ular di bagasi"}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       let startSec = numArg(args.startSec);
       let endSec = numArg(args.endSec);
       if (startSec === undefined || endSec === undefined) {
@@ -308,7 +407,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
         ({ startSec, endSec } = snapToTranscript(startSec, endSec, job.transcriptSegments));
       }
       try {
-        const { signal, clip } = video.addClip(ctx.signalId, {
+        const { signal, clip } = video.addClip(jobId, {
           startSec,
           endSec,
           title: typeof args.title === 'string' ? args.title : undefined,
@@ -327,20 +426,22 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       description: 'Remove one clip from THIS job\'s list (its rendered file stays on disk). Only when the user asked to drop it.',
       inputSchema: {
         type: 'object',
-        properties: { clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE' } },
+        properties: {
+          jobId: JOB_ID_PROP, clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE' } },
         required: ['clipId'],
       },
     },
     textExample: '{"toolCall":{"name":"remove_clip","clipId":"3"}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
       if (!clip) {
         return { observation: `Unknown clip "${String(args.clipId)}". Valid clips: ${validClipList(job.clips)}.`, isError: true };
       }
       try {
-        const signal = video.removeClip(ctx.signalId, clip.id);
+        const signal = video.removeClip(jobId, clip.id);
         return {
           observation: `Removed ${clipLabel(job.clips, clip)}. ${signal.videoJob?.clips.length ?? 0} clips left; numbers of later clips shift down by one.`,
         };
@@ -358,6 +459,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
       inputSchema: {
         type: 'object',
         properties: {
+          jobId: JOB_ID_PROP,
           clipIds: { type: 'array', items: { type: 'string' }, description: 'Clip ids or numbers; omit for all clips' },
           layout: { type: 'string', enum: ['center', 'split_facecam'] },
           facecam: {
@@ -382,8 +484,9 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
     textExample:
       '{"toolCall":{"name":"set_clip_style","layout":"split_facecam","facecam":{"x":0.7,"y":0,"w":0.3,"h":0.3},"captionStyle":"word_pop","hookTitle":"Foltyn opened the WRONG TRUNK","hookHighlight":["WRONG TRUNK"]}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       if (job.clips.length === 0) return { observation: 'The job has no clips yet.', isError: true };
       let ids: string[] | null = null;
       if (Array.isArray(args.clipIds) && args.clipIds.length > 0) {
@@ -411,7 +514,7 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
         return { observation: 'set_clip_style got no style fields; nothing changed.', isError: true };
       }
       try {
-        const { signal, changed } = video.setClipStyle(ctx.signalId, ids, patch);
+        const { signal, changed } = video.setClipStyle(jobId, ids, patch);
         const clips = signal.videoJob?.clips ?? job.clips;
         const needsFace = clips.some((c) => (ids === null || ids.includes(c.id)) && c.style?.layout === 'split_facecam' && !c.style.facecam);
         return {
@@ -432,18 +535,20 @@ export function buildClipperTools(video: VideoClipOrchestrator): ToolHandler[] {
         'Grab one frame of THIS job\'s source video with a yellow 10x10 grid and show it in the clip panel, so the user can say where the facecam/subject is (e.g. "facecam di kolom 8-10, baris 1-3"). Downloads the YouTube source first if needed.',
       inputSchema: {
         type: 'object',
-        properties: { atSec: { type: 'number', description: 'Second in the source video (default: start of clip 1)' } },
+        properties: {
+          jobId: JOB_ID_PROP, atSec: { type: 'number', description: 'Second in the source video (default: start of clip 1)' } },
       },
     },
     textExample: '{"toolCall":{"name":"preview_frame","atSec":95}}',
     async run(args, ctx) {
-      const job = loadJob(ctx);
-      if (!job) return { observation: 'This session has no Clipper job.', isError: true };
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const { job, jobId } = target;
       const missing = ffmpegMissing(ctx);
       if (missing) return missing;
       const at = numArg(args.atSec) ?? job.clips[0]?.startSec ?? 0;
       try {
-        const { signal, atSec } = await video.extractPreviewFrame(ctx.signalId, at);
+        const { signal, atSec } = await video.extractPreviewFrame(jobId, at);
         const j = signal.videoJob;
         return {
           observation: `Frame at ${atSec.toFixed(1)}s (source ${j?.width ?? '?'}x${j?.height ?? '?'}) is now shown in the clip panel with a 10x10 grid: columns 1-10 left to right, rows 1-10 top to bottom; each cell is 0.1 of the width/height. You cannot see this image yourself: ask the user which cells hold the facecam, then convert (columns a-b, rows c-d => x=(a-1)/10, y=(c-1)/10, w=(b-a+1)/10, h=(d-c+1)/10) and call set_clip_style.`,
