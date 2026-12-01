@@ -1,9 +1,11 @@
-import type { ClipStyle, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
+import type { CaptionOptions, ClipPacing, ClipStyle, ClipTransition, SignalRecord, VideoClipCandidate, VideoJobSnapshot } from '@agentapp/shared';
 import type { VideoClipOrchestrator } from '../media/clipOrchestrator.js';
 import path from 'node:path';
 import { searchTranscript, snapToTranscript } from '../media/subtitles.js';
+import { availableEmojis, isKnownEmoji } from '../media/emojiAssets.js';
 import { AUDIO_FILE_EXTS, isUserProvidedFile, type LocalVideoProvenance } from './localVideoTools.js';
 import type { ToolContext, ToolHandler, ToolOutcome } from './registry.js';
+import type { JsonSchema } from '../llm/toolTypes.js';
 
 /**
  * Clipper-mode chat tools. They only write local files inside the job's media folder, so they
@@ -90,6 +92,8 @@ function ffmpegMissing(ctx: ToolContext): ToolOutcome | null {
 }
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const TRANSITIONS: ClipTransition[] = ['cut', 'zoom_ghost', 'flash', 'whip'];
 
 export function buildClipperTools(
   video: VideoClipOrchestrator,
@@ -288,7 +292,38 @@ export function buildClipperTools(
     return Number.isFinite(n) ? n : undefined;
   };
   const describeClip = (clips: VideoClipCandidate[], c: VideoClipCandidate) =>
-    `${clipLabel(clips, c)} ${c.startSec}-${c.endSec}s (${Math.round(c.endSec - c.startSec)}s), status ${c.status}`;
+    c.cuts && c.cuts.length > 1
+      ? `${clipLabel(clips, c)} ${c.cuts.length} pieces (${c.cuts.map((p) => `${p.startSec}-${p.endSec}`).join(', ')}; ${Math.round(c.cuts.reduce((s, p) => s + p.endSec - p.startSec, 0))}s), status ${c.status}`
+      : `${clipLabel(clips, c)} ${c.startSec}-${c.endSec}s (${Math.round(c.endSec - c.startSec)}s), status ${c.status}`;
+
+  /** cuts arg -> pieces; undefined when absent, null for an empty list (= back to one range). */
+  const cutsArg = (v: unknown): Array<{ startSec: number; endSec: number; zoom: number | null; transition: ClipTransition | null }> | null | undefined => {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || v.length === 0) return null;
+    return v.map((raw, i) => {
+      const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+      const startSec = numArg(o.startSec);
+      const endSec = numArg(o.endSec);
+      if (startSec === undefined || endSec === undefined) throw new Error(`cuts[${i}] needs numeric startSec and endSec`);
+      const transition = typeof o.transition === 'string' && TRANSITIONS.includes(o.transition as ClipTransition) ? (o.transition as ClipTransition) : null;
+      return { startSec, endSec, zoom: numArg(o.zoom) ?? null, transition };
+    });
+  };
+  const CUTS_PROP = {
+    type: 'array',
+    description:
+      'Several SOURCE ranges played back to back as ONE clip (jump cuts / montage), in play order. Each: {startSec, endSec, zoom? (1-3 punch-in for that piece), transition? ("cut" | "zoom_ghost" | "flash" | "whip", into that piece)}. Take times from search_transcript. Empty array = back to one range.',
+    items: {
+      type: 'object',
+      properties: {
+        startSec: { type: 'number' },
+        endSec: { type: 'number' },
+        zoom: { type: 'number' },
+        transition: { type: 'string', enum: TRANSITIONS },
+      },
+      required: ['startSec', 'endSec'],
+    },
+  } satisfies JsonSchema;
 
   const searchTranscriptTool: ToolHandler = {
     spec: {
@@ -330,7 +365,7 @@ export function buildClipperTools(
     spec: {
       name: 'edit_clip',
       description:
-        'Change the start/end time or title of one clip of THIS job ("majuin awal clip 2 tiga detik", "potong clip 1 jadi 20 detik"). The edit is saved immediately; a rendered clip goes back to "suggested" and must be rendered again. Edges snap to full sentences unless snapToSentences is false.',
+        'Change the start/end time or title of one clip of THIS job ("majuin awal clip 2 tiga detik", "potong clip 1 jadi 20 detik"), or make it a multi-piece clip with `cuts` (several source moments stitched as one Short, each with its own zoom/transition). The edit is saved immediately; a rendered clip goes back to "suggested" and must be rendered again. start/end edges snap to full sentences unless snapToSentences is false (cuts are used exactly as given).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -338,6 +373,7 @@ export function buildClipperTools(
           clipId: { type: 'string', description: 'Clip id or number from CLIPPER STATE, e.g. "2"' },
           startSec: { type: 'number', description: 'New start, seconds in the SOURCE video' },
           endSec: { type: 'number', description: 'New end, seconds in the SOURCE video' },
+          cuts: CUTS_PROP,
           title: { type: 'string', description: 'New clip title' },
           snapToSentences: { type: 'boolean', description: 'Default true' },
         },
@@ -352,6 +388,26 @@ export function buildClipperTools(
       const clip = resolveClipRef(job.clips, String(args.clipId ?? ''));
       if (!clip) {
         return { observation: `Unknown clip "${String(args.clipId)}". Valid clips: ${validClipList(job.clips)}.`, isError: true };
+      }
+      let cuts: ReturnType<typeof cutsArg>;
+      try {
+        cuts = cutsArg(args.cuts);
+      } catch (err) {
+        return { observation: `edit_clip failed: ${errText(err)}`, isError: true };
+      }
+      if (cuts !== undefined) {
+        try {
+          const { signal, clip: next } = video.updateClip(jobId, clip.id, {
+            cuts,
+            title: typeof args.title === 'string' ? args.title : undefined,
+          });
+          const clips = signal.videoJob?.clips ?? job.clips;
+          return {
+            observation: `Saved: ${describeClip(clips, next)}. Call render_clips when the user wants the video.`,
+          };
+        } catch (err) {
+          return { observation: `edit_clip failed: ${errText(err)}`, isError: true };
+        }
       }
       let startSec = numArg(args.startSec) ?? clip.startSec;
       let endSec = numArg(args.endSec) ?? clip.endSec;
@@ -379,18 +435,18 @@ export function buildClipperTools(
     spec: {
       name: 'add_clip',
       description:
-        'Add a new clip to THIS job from a source time range (find it with search_transcript first). It takes the style of the first styled clip. Saved immediately as "suggested".',
+        'Add a new clip to THIS job from a source time range, or from several ranges with `cuts` (a montage of moments, like a reaction Short). Find times with search_transcript first. It takes the style of the first styled clip. Saved immediately as "suggested".',
       inputSchema: {
         type: 'object',
         properties: {
           jobId: JOB_ID_PROP,
-          startSec: { type: 'number', description: 'Start, seconds in the SOURCE video' },
-          endSec: { type: 'number', description: 'End, seconds in the SOURCE video' },
+          startSec: { type: 'number', description: 'Start, seconds in the SOURCE video (not needed with cuts)' },
+          endSec: { type: 'number', description: 'End, seconds in the SOURCE video (not needed with cuts)' },
+          cuts: CUTS_PROP,
           title: { type: 'string', description: 'Short punchy title' },
           hookReason: { type: 'string', description: 'Why this moment works (one line)' },
           snapToSentences: { type: 'boolean', description: 'Default true' },
         },
-        required: ['startSec', 'endSec'],
       },
     },
     textExample: '{"toolCall":{"name":"add_clip","startSec":120,"endSec":145,"title":"Ular di bagasi"}}',
@@ -398,18 +454,25 @@ export function buildClipperTools(
       const target = resolveJob(ctx, args);
       if ('error' in target) return { observation: target.error, isError: true };
       const { job, jobId } = target;
-      let startSec = numArg(args.startSec);
-      let endSec = numArg(args.endSec);
-      if (startSec === undefined || endSec === undefined) {
-        return { observation: 'add_clip needs numeric startSec and endSec.', isError: true };
+      let cuts: ReturnType<typeof cutsArg>;
+      try {
+        cuts = cutsArg(args.cuts);
+      } catch (err) {
+        return { observation: `add_clip failed: ${errText(err)}`, isError: true };
       }
-      if (args.snapToSentences !== false) {
+      let startSec = numArg(args.startSec) ?? cuts?.[0]?.startSec;
+      let endSec = numArg(args.endSec) ?? cuts?.[0]?.endSec;
+      if (startSec === undefined || endSec === undefined) {
+        return { observation: 'add_clip needs numeric startSec and endSec, or a cuts list.', isError: true };
+      }
+      if (!cuts && args.snapToSentences !== false) {
         ({ startSec, endSec } = snapToTranscript(startSec, endSec, job.transcriptSegments));
       }
       try {
         const { signal, clip } = video.addClip(jobId, {
           startSec,
           endSec,
+          cuts: cuts ?? null,
           title: typeof args.title === 'string' ? args.title : undefined,
           hookReason: typeof args.hookReason === 'string' ? args.hookReason : undefined,
         });
@@ -455,7 +518,7 @@ export function buildClipperTools(
     spec: {
       name: 'set_clip_style',
       description:
-        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("word_pop" = 1-3 big words at a time, "sentence", "off"), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: run preview_frame first to locate it.',
+        'Set the editing look of clips in THIS job: layout ("center" crop, or "split_facecam" = streamer facecam on top + title bar + gameplay below, like gaming Shorts), caption style ("colorful" = one word at a time in a heavy rounded font, colors changing word to word, pop-in, emoji popping on keywords: the gaming/reaction Shorts look; "word_pop" = 1-3 big white words; "sentence"; "off") and captionOptions (colors, position, word count, emoji), title text with highlighted words, crop focus and zoom. Omit clipIds to style every clip. Only the fields you pass change. Styled clips go back to "suggested"; call render_clips afterwards when the user wants the files. split_facecam needs facecam: call detect_facecam first (preview_frame + the user dragging a box in the clip panel if it finds nothing).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -473,16 +536,44 @@ export function buildClipperTools(
             },
             required: ['x', 'y', 'w', 'h'],
           },
-          captionStyle: { type: 'string', enum: ['word_pop', 'sentence', 'off'] },
+          captionStyle: { type: 'string', enum: ['colorful', 'word_pop', 'sentence', 'off'] },
+          captionOptions: {
+            type: 'object',
+            description: 'Caption fine-tuning. Only the fields you pass change; null resets to the style defaults.',
+            properties: {
+              maxWords: { type: 'number', description: 'Words shown at once, 1-3 (colorful default 1, word_pop 3)' },
+              colors: { type: 'array', items: { type: 'string' }, description: 'Word colors #RRGGBB used in turn; [] = white/yellow/cyan/green' },
+              position: { type: 'string', enum: ['auto', 'seam', 'middle', 'lower'], description: 'seam = right under the title bar on top of the gameplay (split_facecam); middle; lower third' },
+              emphasizeReactions: { type: 'boolean', description: 'Reaction words ("no", "what", "oh my god") bigger and red/yellow (default true)' },
+              emojis: { type: 'string', enum: ['off', 'auto', 'listed'], description: 'auto = emoji pop on keywords (crocodile 🐊, money 💰, lol 😂...) plus emojiWords; listed = only emojiWords; default auto for colorful, off otherwise' },
+              emojiWords: {
+                type: 'array',
+                description: 'Extra spoken word -> emoji pairs, e.g. [{"word":"trunk","emoji":"😱"}]. Only emoji from the bundled set work.',
+                items: { type: 'object', properties: { word: { type: 'string' }, emoji: { type: 'string' } }, required: ['word', 'emoji'] },
+              },
+            },
+          },
           hookTitle: { type: 'string', description: 'Title shown the whole clip, e.g. "Foltyn opened the WRONG TRUNK in GTA 6". Empty string removes it.' },
           hookHighlight: { type: 'array', items: { type: 'string' }, description: 'Words/phrases of hookTitle drawn in red, e.g. ["WRONG TRUNK"]' },
           focusX: { type: 'number', description: 'Horizontal crop center 0..1 (0 left, 0.5 middle, 1 right)' },
           zoom: { type: 'number', description: '1 = none, up to 3 = punch-in' },
+          pacing: {
+            type: 'object',
+            description:
+              'Automatic editing rhythm (take the values from a Short-form Editor recipe). Only the fields you pass change; null turns pacing off.',
+            properties: {
+              trimSilences: { type: 'boolean', description: 'Cut out pauses between words (jump cuts)' },
+              silenceGapSec: { type: 'number', description: 'Pause length that gets cut, 0.2-3 (default 0.4)' },
+              zoomRhythm: { type: 'array', items: { type: 'number' }, description: 'Zoom levels cycled per piece, e.g. [1.08, 1.22]; [] = off' },
+              punchInZoom: { type: 'number', description: 'Extra zoom on reaction pieces ("oh my gosh!"), e.g. 1.32; omit/0 = off' },
+              jumpTransition: { type: 'string', enum: TRANSITIONS, description: 'Transition where the clip jumps to another moment' },
+            },
+          },
         },
       },
     },
     textExample:
-      '{"toolCall":{"name":"set_clip_style","layout":"split_facecam","facecam":{"x":0.7,"y":0,"w":0.3,"h":0.3},"captionStyle":"word_pop","hookTitle":"Foltyn opened the WRONG TRUNK","hookHighlight":["WRONG TRUNK"]}}',
+      '{"toolCall":{"name":"set_clip_style","layout":"split_facecam","captionStyle":"colorful","captionOptions":{"emojis":"auto","emojiWords":[{"word":"trunk","emoji":"😱"}]},"hookTitle":"Foltyn opened the WRONG TRUNK","hookHighlight":["WRONG TRUNK"]}}',
     async run(args, ctx) {
       const target = resolveJob(ctx, args);
       if ('error' in target) return { observation: target.error, isError: true };
@@ -499,13 +590,48 @@ export function buildClipperTools(
           ids.push(c.id);
         }
       }
-      const patch: Partial<ClipStyle> = {};
+      const patch: Parameters<VideoClipOrchestrator['setClipStyle']>[2] = {};
+      if (args.pacing === null) patch.pacing = null;
+      else if (args.pacing && typeof args.pacing === 'object') {
+        const p = args.pacing as Record<string, unknown>;
+        const pacing: Partial<ClipPacing> = {};
+        if (typeof p.trimSilences === 'boolean') pacing.trimSilences = p.trimSilences;
+        if (p.silenceGapSec !== undefined) pacing.silenceGapSec = Number(p.silenceGapSec);
+        if (Array.isArray(p.zoomRhythm)) pacing.zoomRhythm = p.zoomRhythm.map(Number);
+        if (p.punchInZoom !== undefined) pacing.punchInZoom = p.punchInZoom === null || Number(p.punchInZoom) < 1 ? null : Number(p.punchInZoom);
+        if (typeof p.jumpTransition === 'string') pacing.jumpTransition = p.jumpTransition as ClipTransition;
+        patch.pacing = pacing;
+      }
       if (typeof args.layout === 'string') patch.layout = args.layout as ClipStyle['layout'];
       if (args.facecam && typeof args.facecam === 'object') {
         const f = args.facecam as Record<string, unknown>;
         patch.facecam = { x: Number(f.x), y: Number(f.y), w: Number(f.w), h: Number(f.h) };
       }
       if (typeof args.captionStyle === 'string') patch.captionStyle = args.captionStyle as ClipStyle['captionStyle'];
+      if (args.captionOptions === null) patch.captionOptions = null;
+      else if (args.captionOptions && typeof args.captionOptions === 'object') {
+        const o = args.captionOptions as Record<string, unknown>;
+        const opts: Partial<CaptionOptions> = {};
+        if (o.maxWords !== undefined) opts.maxWords = o.maxWords === null ? null : Math.round(Number(o.maxWords));
+        if (Array.isArray(o.colors)) opts.colors = o.colors.map((c) => String(c).trim());
+        if (typeof o.position === 'string') opts.position = o.position as CaptionOptions['position'];
+        if (typeof o.emphasizeReactions === 'boolean') opts.emphasizeReactions = o.emphasizeReactions;
+        if (o.emojis === null || typeof o.emojis === 'string') opts.emojis = o.emojis as CaptionOptions['emojis'];
+        if (Array.isArray(o.emojiWords)) {
+          const pairs = o.emojiWords
+            .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+            .map((p) => ({ word: String(p.word ?? '').trim(), emoji: String(p.emoji ?? '').trim() }));
+          const unknown = pairs.filter((p) => !isKnownEmoji(p.emoji)).map((p) => p.emoji || '(empty)');
+          if (unknown.length > 0) {
+            return {
+              observation: `These emoji are not in the bundled set: ${unknown.join(' ')}. Pick from: ${availableEmojis().join(' ')}. Nothing was changed.`,
+              isError: true,
+            };
+          }
+          opts.emojiWords = pairs;
+        }
+        patch.captionOptions = opts;
+      }
       if (typeof args.hookTitle === 'string') patch.hookTitle = args.hookTitle.trim() || null;
       if (Array.isArray(args.hookHighlight)) patch.hookHighlight = args.hookHighlight.map(String);
       if (args.focusX !== undefined) patch.focusX = Number(args.focusX);
@@ -519,7 +645,7 @@ export function buildClipperTools(
         const needsFace = clips.some((c) => (ids === null || ids.includes(c.id)) && c.style?.layout === 'split_facecam' && !c.style.facecam);
         return {
           observation: `Style saved for ${changed.length} clip(s)${changed.length ? `: ${changed.map((c) => clipLabel(clips, c)).join(', ')}` : ' (already had this style)'}.${
-            needsFace ? ' split_facecam still needs facecam {x,y,w,h}: run preview_frame and ask the user (or read the image) where the facecam is.' : ' Call render_clips to produce the new MP4s when the user wants them.'
+            needsFace ? ' split_facecam still needs facecam {x,y,w,h}: call detect_facecam (or ask the user to drag a box around it in the clip panel).' : ' Call render_clips to produce the new MP4s when the user wants them.'
           }`,
         };
       } catch (err) {
@@ -551,7 +677,7 @@ export function buildClipperTools(
         const { signal, atSec } = await video.extractPreviewFrame(jobId, at);
         const j = signal.videoJob;
         return {
-          observation: `Frame at ${atSec.toFixed(1)}s (source ${j?.width ?? '?'}x${j?.height ?? '?'}) is now shown in the clip panel with a 10x10 grid: columns 1-10 left to right, rows 1-10 top to bottom; each cell is 0.1 of the width/height. You cannot see this image yourself: ask the user which cells hold the facecam, then convert (columns a-b, rows c-d => x=(a-1)/10, y=(c-1)/10, w=(b-a+1)/10, h=(d-c+1)/10) and call set_clip_style.`,
+          observation: `Frame at ${atSec.toFixed(1)}s (source ${j?.width ?? '?'}x${j?.height ?? '?'}) is now shown in the clip panel. You cannot see this image yourself. Ask the user to drag a box around the facecam on that frame in the clip panel (it is saved for every clip right away), or to give the box as fractions. Grid fallback (10x10, columns left to right, rows top to bottom): columns a-b, rows c-d => x=(a-1)/10, y=(c-1)/10, w=(b-a+1)/10, h=(d-c+1)/10.`,
         };
       } catch (err) {
         return { observation: `preview_frame failed: ${errText(err)}`, isError: true };
@@ -559,7 +685,41 @@ export function buildClipperTools(
     },
   };
 
+  const detectFacecamTool: ToolHandler = {
+    spec: {
+      name: 'detect_facecam',
+      description:
+        'Find the streamer facecam box in THIS job\'s source video automatically and save it on every clip (with the split_facecam layout). Call it before asking the user where the facecam is. It also shows a frame with the box in the clip panel so the user can check it; they can drag a new box there if it is wrong.',
+      inputSchema: { type: 'object', properties: { jobId: JOB_ID_PROP } },
+    },
+    textExample: '{"toolCall":{"name":"detect_facecam"}}',
+    async run(args, ctx) {
+      const target = resolveJob(ctx, args);
+      if ('error' in target) return { observation: target.error, isError: true };
+      const missing = ffmpegMissing(ctx);
+      if (missing) return missing;
+      try {
+        const { guess, saved } = await video.detectFacecamForJob(target.jobId);
+        if (!guess) {
+          return {
+            observation:
+              'No facecam frame found (the cam may blend into the picture, or there is none). A frame is now shown in the clip panel: ask the user to drag a box around the facecam there, or use layout "center" if the video has no facecam.',
+          };
+        }
+        const r = guess.rect;
+        return {
+          observation: `Facecam found at x${r.x} y${r.y} w${r.w} h${r.h} (confidence ${Math.round(guess.confidence * 100)}%)${
+            saved ? ' and saved on every clip with layout split_facecam' : '; NOT saved because a clip is rendering, call it again after the render'
+          }. The clip panel shows a frame with this box: ask the user to check it and to drag a new box there if it is off. Then render_clips when they want the video.`,
+        };
+      } catch (err) {
+        return { observation: `detect_facecam failed: ${errText(err)}`, isError: true };
+      }
+    },
+  };
+
   return [
+    detectFacecamTool,
     renderClipsTool,
     mixClipAudioTool,
     searchTranscriptTool,

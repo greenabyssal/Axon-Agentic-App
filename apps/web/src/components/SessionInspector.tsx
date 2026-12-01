@@ -92,7 +92,7 @@ export function SessionInspector({
   ];
 
   return (
-    <aside className="flex h-full flex-col space-y-4 overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/75 p-3.5 text-xs backdrop-blur-md">
+    <aside className="flex h-full flex-col space-y-4 overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/90 p-3.5 text-xs">
       <div>
         <div className="mb-2 flex items-center justify-between">
           <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-200 uppercase">

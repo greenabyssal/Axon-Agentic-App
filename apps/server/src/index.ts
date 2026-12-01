@@ -32,6 +32,12 @@ const webDistDir = path.join(repoRoot, 'apps', 'web', 'dist');
 async function main(): Promise<void> {
   const db = new AppDatabase(path.join(dataDir, 'agentapp.db'));
   db.migrate();
+  const recovered = db.recoverInterruptedWork();
+  if (recovered.signals + recovered.toolRuns + recovered.clips > 0) {
+    console.log(
+      `[Axon] Marked work interrupted by the last shutdown: ${recovered.signals} session(s), ${recovered.toolRuns} step(s), ${recovered.clips} clip render(s).`
+    );
+  }
   const vault = new SecretVault(dataDir);
   const wsHub = new WsHub();
   const skillsManager = new SkillsManager({

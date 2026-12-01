@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import Markdown from 'react-markdown';
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AlertCircle,
@@ -140,7 +140,92 @@ function GeneratedAudio({ run }: { run: ToolRunRecord }) {
   );
 }
 
-function ToolCard({ run }: { run: ToolRunRecord }) {
+// Stable markdown setup: new objects on every render would make each message re-parse.
+const MD_PLUGINS = [remarkGfm];
+const MD_COMPONENTS: Components = {
+  pre({ children }) {
+    return <>{children}</>;
+  },
+  table({ children }) {
+    return (
+      <div className="my-2.5 overflow-x-auto rounded-lg border border-zinc-800">
+        <table className="w-full border-collapse text-left text-xs">{children}</table>
+      </div>
+    );
+  },
+  thead({ children }) {
+    return <thead className="bg-zinc-950/90 text-zinc-200">{children}</thead>;
+  },
+  th({ children }) {
+    return <th className="border-b border-zinc-800 px-3 py-2 font-semibold text-zinc-100">{children}</th>;
+  },
+  td({ children }) {
+    return <td className="border-b border-zinc-800/70 px-3 py-2 align-top text-zinc-300">{children}</td>;
+  },
+  code({ className, children }) {
+    const text = String(children).replace(/\n$/, '');
+    const isBlock = Boolean(className) || text.includes('\n');
+    if (isBlock) {
+      const lang = /language-(\w+)/.exec(className ?? '')?.[1];
+      return isClipJson(lang, text) ? (
+        <ClipJsonBlock code={text}>
+          <CopyCodeBlock code={text} />
+        </ClipJsonBlock>
+      ) : (
+        <CopyCodeBlock code={text} />
+      );
+    }
+    return <code className="rounded bg-zinc-800 px-1 py-0.5 text-xs text-emerald-300">{children}</code>;
+  },
+};
+
+/**
+ * One chat bubble. Memoized: typing in the input or a new token in the streaming message only
+ * re-renders the bubble that changed, not every markdown message in the session.
+ */
+const ChatMessageItem = memo(function ChatMessageItem({
+  msg,
+  streaming,
+}: {
+  msg: ChatMessageRecord;
+  streaming: boolean;
+}) {
+  const isUser = msg.role === 'user';
+  const parsed = useMemo(() => splitThinking(msg.content), [msg.content]);
+  return (
+    <article className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+      <div
+        className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
+          isUser
+            ? 'bg-emerald-500/15 text-emerald-100 ring-1 ring-emerald-500/30'
+            : 'w-full border border-zinc-800 bg-zinc-900/90 text-zinc-200'
+        }`}
+      >
+        {!isUser && msg.modelUsed && (
+          <div className="mb-1.5 text-[11px] font-medium text-zinc-500">Model: {msg.modelUsed}</div>
+        )}
+        {isUser ? (
+          <>
+            {msg.attachments?.length ? <MessageImages attachments={msg.attachments} /> : null}
+            {msg.content && <UserMessageText content={msg.content} />}
+          </>
+        ) : (
+          <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
+            {(parsed.thinking || parsed.open) && (
+              <ThinkingBlock text={parsed.thinking} live={parsed.open && streaming} />
+            )}
+            <Markdown remarkPlugins={MD_PLUGINS} components={MD_COMPONENTS}>
+              {parsed.answer || (streaming && !parsed.open && !parsed.thinking ? 'Thinking…' : '')}
+            </Markdown>
+            {streaming && <span className="streaming-cursor" />}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+});
+
+const ToolCard = memo(function ToolCard({ run }: { run: ToolRunRecord }) {
   const [open, setOpen] = useState(run.status === 'error');
   const inputs = summarizeJson(run.inputJson);
   const outputs = summarizeJson(run.outputJson);
@@ -215,7 +300,7 @@ function ToolCard({ run }: { run: ToolRunRecord }) {
       )}
     </div>
   );
-}
+});
 
 const JOB_BADGE: Record<SignalRecord['status'], { label: string; cls: string }> = {
   pending: { label: 'Queued', cls: 'bg-zinc-800 text-zinc-300' },
@@ -736,7 +821,7 @@ export function AgentStream({
     ];
 
     return (
-      <main className="flex h-full min-w-0 flex-col bg-zinc-950/35 backdrop-blur-[1px]">
+      <main className="flex h-full min-w-0 flex-col bg-zinc-950/35">
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
           <div className="max-w-lg space-y-4">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
@@ -767,7 +852,7 @@ export function AgentStream({
         <form
           onSubmit={handleFormSubmit}
           {...imgs.dropProps}
-          className="border-t border-zinc-800/80 bg-zinc-950/80 p-3 backdrop-blur-md"
+          className="border-t border-zinc-800/80 bg-zinc-950/90 p-3"
         >
           <ImageTray images={imgs.images} notice={imgs.notice} onRemove={imgs.remove} />
           {chatError && (
@@ -805,8 +890,8 @@ export function AgentStream({
   }
 
   return (
-    <main className="flex h-full min-w-0 flex-col bg-zinc-950/35 backdrop-blur-[1px]">
-      <div className="border-b border-zinc-800/80 bg-zinc-950/75 px-4 py-3 backdrop-blur-md">
+    <main className="flex h-full min-w-0 flex-col bg-zinc-950/35">
+      <div className="border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             {editingTitle ? (
@@ -1030,99 +1115,9 @@ export function AgentStream({
             </div>
           )}
 
-          {chatMessages.map((msg) => {
-            const isUser = msg.role === 'user';
-            const streamingThis = msg.id === streamingMessageId;
-            const parsed = splitThinking(msg.content);
-            return (
-              <article
-                key={msg.id}
-                className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
-              >
-                <div
-                  className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
-                    isUser
-                      ? 'bg-emerald-500/15 text-emerald-100 ring-1 ring-emerald-500/30'
-                      : 'w-full border border-zinc-800 bg-zinc-900/90 text-zinc-200'
-                  }`}
-                >
-                  {!isUser && msg.modelUsed && (
-                    <div className="mb-1.5 text-[11px] font-medium text-zinc-500">
-                      Model: {msg.modelUsed}
-                    </div>
-                  )}
-                  {isUser ? (
-                    <>
-                      {msg.attachments?.length ? <MessageImages attachments={msg.attachments} /> : null}
-                      {msg.content && <UserMessageText content={msg.content} />}
-                    </>
-                  ) : (
-                    <div className="prose prose-invert prose-sm max-w-none prose-headings:text-zinc-100 prose-p:my-1.5 prose-li:my-0.5 prose-strong:text-zinc-100">
-                      {(parsed.thinking || parsed.open) && (
-                        <ThinkingBlock text={parsed.thinking} live={parsed.open && streamingThis} />
-                      )}
-                      <Markdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          pre({ children }) {
-                            return <>{children}</>;
-                          },
-                          table({ children }) {
-                            return (
-                              <div className="my-2.5 overflow-x-auto rounded-lg border border-zinc-800">
-                                <table className="w-full border-collapse text-left text-xs">
-                                  {children}
-                                </table>
-                              </div>
-                            );
-                          },
-                          thead({ children }) {
-                            return <thead className="bg-zinc-950/90 text-zinc-200">{children}</thead>;
-                          },
-                          th({ children }) {
-                            return (
-                              <th className="border-b border-zinc-800 px-3 py-2 font-semibold text-zinc-100">
-                                {children}
-                              </th>
-                            );
-                          },
-                          td({ children }) {
-                            return (
-                              <td className="border-b border-zinc-800/70 px-3 py-2 align-top text-zinc-300">
-                                {children}
-                              </td>
-                            );
-                          },
-                          code({ className, children }) {
-                            const text = String(children).replace(/\n$/, '');
-                            const isBlock = Boolean(className) || text.includes('\n');
-                            if (isBlock) {
-                              const lang = /language-(\w+)/.exec(className ?? '')?.[1];
-                              return isClipJson(lang, text) ? (
-                                <ClipJsonBlock code={text}>
-                                  <CopyCodeBlock code={text} />
-                                </ClipJsonBlock>
-                              ) : (
-                                <CopyCodeBlock code={text} />
-                              );
-                            }
-                            return (
-                              <code className="rounded bg-zinc-800 px-1 py-0.5 text-xs text-emerald-300">
-                                {children}
-                              </code>
-                            );
-                          },
-                        }}
-                      >
-                        {parsed.answer || (streamingThis && !parsed.open && !parsed.thinking ? 'Thinking…' : '')}
-                      </Markdown>
-                      {streamingThis && <span className="streaming-cursor" />}
-                    </div>
-                  )}
-                </div>
-              </article>
-            );
-          })}
+          {chatMessages.map((msg) => (
+            <ChatMessageItem key={msg.id} msg={msg} streaming={msg.id === streamingMessageId} />
+          ))}
         </section>
 
         {linkedJobs.length > 0 && (

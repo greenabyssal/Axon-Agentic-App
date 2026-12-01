@@ -3,8 +3,10 @@ import { Download, Film, Loader2, Music2, Play, Sparkles, Volume2 } from 'lucide
 import type { ClipStyle, MixClipAudioInput, SignalRecord, VideoClipCandidate } from '@agentapp/shared';
 import { api } from '../lib/api';
 import { formatDurationSec } from '../lib/format';
+import { FacecamPicker } from './FacecamPicker';
 
 const CAPTION_TEXT: Record<string, string> = {
+  colorful: 'Colorful captions',
   word_pop: 'Word captions',
   sentence: 'Sentence captions',
   off: 'No captions',
@@ -13,7 +15,10 @@ const CAPTION_TEXT: Record<string, string> = {
 function styleChips(style: ClipStyle, burnSubtitles: boolean): string[] {
   const chips = [style.layout === 'split_facecam' ? 'Facecam split' : 'Center crop'];
   if (style.layout === 'split_facecam' && !style.facecam) chips.push('Facecam not set');
-  chips.push(CAPTION_TEXT[style.captionStyle ?? (burnSubtitles ? 'sentence' : 'off')]);
+  const captions = style.captionStyle ?? (burnSubtitles ? 'sentence' : 'off');
+  chips.push(CAPTION_TEXT[captions]);
+  const emojis = style.captionOptions?.emojis ?? (captions === 'colorful' ? 'auto' : 'off');
+  if (captions !== 'off' && emojis !== 'off') chips.push(emojis === 'auto' ? 'Emoji' : 'Emoji (listed)');
   if (style.zoom > 1.001) chips.push(`Zoom ${style.zoom}x`);
   return chips;
 }
@@ -51,7 +56,7 @@ export function VideoClipContext({
   const job = signal.videoJob;
   if (!job) {
     return (
-      <aside className="flex h-full items-center justify-center border-l border-zinc-800/80 bg-zinc-950/75 p-6 text-center text-xs text-zinc-500 backdrop-blur-md">
+      <aside className="flex h-full items-center justify-center border-l border-zinc-800/80 bg-zinc-950/90 p-6 text-center text-xs text-zinc-500">
         No video metadata available yet.
       </aside>
     );
@@ -69,7 +74,7 @@ export function VideoClipContext({
   };
 
   return (
-    <aside className="flex h-full flex-col overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/75 p-3.5 backdrop-blur-md">
+    <aside className="flex h-full flex-col overflow-y-auto border-l border-zinc-800/80 bg-zinc-950/90 p-3.5">
       <div className="mb-3 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 className="truncate text-sm font-semibold text-zinc-100">
@@ -143,18 +148,7 @@ export function VideoClipContext({
         </div>
       )}
 
-      {job.previewFrame && (
-        <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/40 p-2 text-xs">
-          <div className="mb-1 text-[11px] font-medium text-zinc-300">
-            Preview frame @ {formatDurationSec(job.previewFrame.atSec)} (grid 10x10: columns left to right, rows top to bottom)
-          </div>
-          <img
-            src={api.getPreviewFrameUrl(signal.id, job.previewFrame.atSec)}
-            alt="Source frame with a 10 by 10 grid"
-            className="w-full rounded border border-zinc-800"
-          />
-        </div>
-      )}
+      {(job.clips.length > 0 || job.previewFrame) && <FacecamPicker signal={signal} />}
 
       <div className="space-y-2.5">
         <h3 className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-zinc-400 uppercase">

@@ -1,4 +1,6 @@
-import type { CaptionStyle, TranscriptSegment, TranscriptWord } from '@agentapp/shared';
+import type { CaptionOptions, CaptionStyle, TranscriptSegment, TranscriptWord } from '@agentapp/shared';
+import { isReaction } from './editPlan.js';
+import { CAPTION_FONT_FAMILY, emojiFile, emojiForWord, normalizeWord } from './emojiAssets.js';
 
 function parseTimecode(raw: string): number | null {
   const clean = raw.trim().replace(',', '.');
@@ -392,7 +394,9 @@ export function highlightAssText(text: string, highlight: string[]): string {
 export function chunkWordsForPop(
   words: TranscriptWord[],
   maxWords = 3,
-  maxSpanSec = 1.1
+  maxSpanSec = 1.1,
+  /** Times where a chunk must end (the joins of a multi-piece clip). */
+  breaks: number[] = []
 ): TranscriptWord[][] {
   const chunks: TranscriptWord[][] = [];
   let cur: TranscriptWord[] = [];
@@ -402,7 +406,8 @@ export function chunkWordsForPop(
   };
   for (const w of words) {
     const prev = cur.at(-1);
-    if (prev && (w.startSec - prev.endSec > 0.35 || w.endSec - cur[0].startSec > maxSpanSec)) flush();
+    const crossesBreak = prev ? breaks.some((b) => b > prev.startSec + 1e-6 && b <= w.startSec + 1e-6) : false;
+    if (prev && (crossesBreak || w.startSec - prev.endSec > 0.35 || w.endSec - cur[0].startSec > maxSpanSec)) flush();
     cur.push(w);
     // Punctuation ends a chunk, unless that would flash a word for less than ~0.3s.
     const span = w.endSec - cur[0].startSec;
@@ -412,17 +417,69 @@ export function chunkWordsForPop(
   return chunks;
 }
 
+/**
+ * Moves the transcript onto the timeline of a multi-piece clip: words inside each source range,
+ * shifted so the pieces play back to back from 0. Also returns where each piece starts.
+ */
+export function remapSegmentsToCuts(
+  segments: TranscriptSegment[],
+  cuts: Array<{ startSec: number; endSec: number }>
+): { segments: TranscriptSegment[]; breaks: number[]; durationSec: number } {
+  const out: TranscriptSegment[] = [];
+  const breaks: number[] = [];
+  let at = 0;
+  for (const cut of cuts) {
+    if (at > 0) breaks.push(Number(at.toFixed(3)));
+    const words = segments
+      .filter((s) => s.endSec > cut.startSec && s.startSec < cut.endSec)
+      .flatMap((s) => wordsOfSegment(s))
+      // A word belongs to a piece when it starts inside it with time left to be heard.
+      .filter((w) => w.startSec >= cut.startSec - 0.05 && w.startSec < cut.endSec - 0.12)
+      .map((w) => ({
+        startSec: Number((Math.max(w.startSec, cut.startSec) - cut.startSec + at).toFixed(3)),
+        endSec: Number((Math.min(w.endSec, cut.endSec) - cut.startSec + at).toFixed(3)),
+        text: w.text,
+      }))
+      .filter((w) => w.endSec > w.startSec);
+    if (words.length > 0) {
+      out.push({
+        startSec: words[0].startSec,
+        endSec: words[words.length - 1].endSec,
+        text: words.map((w) => w.text).join(' '),
+        words,
+      });
+    }
+    at += cut.endSec - cut.startSec;
+  }
+  return { segments: out, breaks, durationSec: Number(at.toFixed(3)) };
+}
+
 export interface AssCaptionLayout {
   /** Canvas size the ASS coordinates refer to (the output video size). */
   width: number;
   height: number;
-  /** Vertical center of the caption text, in px. */
+  /** Vertical center of the caption text, in px (lower third). */
   captionY: number;
+  /** Center of the main picture (position "middle"); defaults to the canvas middle. */
+  middleY?: number;
+  /** Edge between facecam/title and gameplay (position "seam"); only split layouts have one. */
+  seamY?: number;
   /** Title placement; null = no title. */
   title: { centerY: number; boxed: boolean } | null;
 }
 
-export function buildAssSubtitles(input: {
+/** An emoji picture to overlay on the clip (ffmpeg), centered at x/y, size px wide. */
+export interface CaptionEmojiCue {
+  startSec: number;
+  endSec: number;
+  emoji: string;
+  file: string;
+  x: number;
+  y: number;
+  size: number;
+}
+
+export interface CaptionRenderInput {
   segments: TranscriptSegment[];
   clipStartSec: number;
   clipEndSec: number;
@@ -430,24 +487,78 @@ export function buildAssSubtitles(input: {
   layout: AssCaptionLayout;
   hookTitle?: string | null;
   hookHighlight?: string[];
-}): string {
-  const { width: W, height: H, captionY } = input.layout;
+  /** Clip-relative times where captions must not run across (joins of a multi-piece clip). */
+  breaksAt?: number[];
+  options?: CaptionOptions | null;
+}
+
+/** White, yellow, cyan, green: the gaming-Shorts palette. */
+export const DEFAULT_CAPTION_COLORS = ['#FFFFFF', '#FFE81F', '#3BE8F0', '#7CFC3A'];
+const REACTION_COLORS = ['#FF3B30', '#FFE81F'];
+/** Short shouts that deserve the emphasis on their own. */
+const EMPHASIS_WORDS = new Set(['no', 'noo', 'nooo', 'what', 'yes', 'stop', 'run', 'why', 'help', 'ugh', 'jangan', 'tolong', 'aduh']);
+
+/** #RRGGBB -> ASS color value &H00BBGGRR& (for \1c tags). */
+export function assColor(hex: string): string {
+  const h = hex.replace('#', '').toUpperCase();
+  return `&H00${h.slice(4, 6)}${h.slice(2, 4)}${h.slice(0, 2)}&`;
+}
+
+function isEmphasis(chunk: TranscriptWord[]): boolean {
+  return isReaction(chunk) || chunk.some((w) => EMPHASIS_WORDS.has(normalizeWord(w.text)));
+}
+
+/** Picks a color per caption: walks the palette in a shuffled order and never repeats one twice in a row. */
+function colorAt(palette: string[], i: number, prev: string | null): string {
+  if (palette.length === 1) return palette[0];
+  let c = palette[(i * 3 + Math.floor(i / palette.length)) % palette.length];
+  if (c === prev) c = palette[(palette.indexOf(c) + 1) % palette.length];
+  return c;
+}
+
+/** Caption text in the colorful style: as spoken (no shouting caps), minus trailing commas and periods. */
+function colorfulText(words: TranscriptWord[]): string {
+  return escapeAssText(words.map((w) => w.text).join(' ')).replace(/[.,;:]+$/, '');
+}
+
+/**
+ * Captions + title as an ASS file, plus the emoji to overlay (ffmpeg draws those: libass has no
+ * color emoji).
+ */
+export function buildCaptionRender(input: CaptionRenderInput): { ass: string; emojis: CaptionEmojiCue[] } {
+  const { width: W, height: H } = input.layout;
+  const opts = input.options ?? null;
+  const style = input.captionStyle;
   // Sizes are tuned for 1080x1920; landscape canvases scale by their overall size, not height only.
   const k = (W + H) / (1080 + 1920);
   const px = (n: number) => Math.round(n * k);
   const font = (n: number) => Math.max(8, px(n));
   const clipLen = Math.max(0.1, input.clipEndSec - input.clipStartSec);
   const cx = Math.round(W / 2);
+  const breaks = input.breaksAt ?? [];
+
+  const position = opts?.position ?? 'auto';
+  const resolved =
+    position === 'auto' ? (style === 'colorful' && input.layout.seamY !== undefined ? 'seam' : 'lower') : position;
+  const captionY =
+    resolved === 'seam'
+      ? (input.layout.seamY ?? input.layout.middleY ?? H / 2)
+      : resolved === 'middle'
+        ? (input.layout.middleY ?? H / 2)
+        : input.layout.captionY;
+  const emphasize = opts?.emphasizeReactions ?? true;
+  const palette = opts?.colors?.length ? opts.colors : DEFAULT_CAPTION_COLORS;
 
   const styles = [
     `Style: Pop,Arial,${font(104)},${ASS_WHITE},${ASS_WHITE},${ASS_BLACK},&H80000000,-1,0,0,0,100,100,0,0,1,${px(8)},${px(3)},5,${px(60)},${px(60)},0,1`,
+    `Style: Color,${CAPTION_FONT_FAMILY},${font(112)},${ASS_WHITE},${ASS_WHITE},${ASS_BLACK},&H64000000,0,0,0,0,100,100,0,0,1,${px(11)},${px(4)},5,${px(50)},${px(50)},0,1`,
     `Style: Sentence,Arial,${font(66)},${ASS_WHITE},${ASS_WHITE},${ASS_BLACK},&H80000000,-1,0,0,0,100,100,0,0,1,${px(5)},${px(2)},5,${px(80)},${px(80)},0,1`,
     `Style: Title,Arial,${font(64)},${ASS_BLACK},${ASS_BLACK},${ASS_WHITE},&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,${px(50)},${px(50)},0,1`,
     `Style: TitleBox,Arial,${font(60)},${ASS_BLACK},${ASS_BLACK},${ASS_WHITE},&H00000000,-1,0,0,0,100,100,0,0,3,${px(16)},0,5,${px(60)},${px(60)},0,1`,
   ];
   const events: string[] = [];
-  const dialogue = (start: number, end: number, style: string, text: string) =>
-    events.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},${style},,0,0,0,,${text}`);
+  const dialogue = (start: number, end: number, name: string, text: string) =>
+    events.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},${name},,0,0,0,,${text}`);
 
   const title = input.hookTitle?.trim();
   if (title && input.layout.title) {
@@ -460,7 +571,11 @@ export function buildAssSubtitles(input: {
     );
   }
 
-  if (input.captionStyle !== 'off') {
+  /** Caption groups actually shown, for the emoji pass. */
+  const shown: Array<{ start: number; end: number; words: TranscriptWord[] }> = [];
+  let captionFontPx = font(104);
+
+  if (style !== 'off') {
     const words = input.segments
       .filter((s) => s.endSec > input.clipStartSec && s.startSec < input.clipEndSec)
       .flatMap((s) => wordsOfSegment(s))
@@ -470,32 +585,95 @@ export function buildAssSubtitles(input: {
         endSec: Math.min(clipLen, w.endSec - input.clipStartSec),
         text: w.text,
       }));
-    const pos = `{\\pos(${cx},${Math.round(captionY)})}`;
-    if (input.captionStyle === 'word_pop') {
-      const chunks = chunkWordsForPop(words);
+    const pos = `\\pos(${cx},${Math.round(captionY)})`;
+    const hold = (groups: TranscriptWord[][], i: number) => {
+      // Hold each caption until the next one so the screen never flickers empty mid-sentence.
+      const next = groups[i + 1]?.[0].startSec;
+      const last = groups[i].at(-1)!.endSec;
+      return next !== undefined && next - last < 0.6 ? next : last;
+    };
+
+    if (style === 'word_pop' || style === 'colorful') {
+      const colorful = style === 'colorful';
+      const maxWords = opts?.maxWords ?? (colorful ? 1 : 3);
+      const chunks = chunkWordsForPop(words, maxWords, colorful ? 0.9 : 1.1, breaks);
+      let prevColor: string | null = null;
       chunks.forEach((chunk, i) => {
         const start = chunk[0].startSec;
-        // Hold each pop until the next one so the screen never flickers empty mid-sentence.
-        const next = chunks[i + 1]?.[0].startSec;
-        const end = next !== undefined && next - chunk.at(-1)!.endSec < 0.6 ? next : chunk.at(-1)!.endSec;
+        const end = hold(chunks, i);
         if (end <= start) return;
-        const text = escapeAssText(chunk.map((w) => w.text).join(' ')).toUpperCase();
-        dialogue(start, end, 'Pop', `${pos}{\\fscx118\\fscy118\\t(0,90,\\fscx100\\fscy100)}${text}`);
+        shown.push({ start, end, words: chunk });
+        const loud = emphasize && isEmphasis(chunk);
+        if (colorful) {
+          captionFontPx = font(112);
+          const color = loud ? REACTION_COLORS[i % REACTION_COLORS.length] : colorAt(palette, i, prevColor);
+          prevColor = color;
+          const peak = loud ? 132 : 114;
+          const rest = loud ? 122 : 100;
+          const tilt = i % 2 === 0 ? -6 : 6;
+          dialogue(
+            start,
+            end,
+            'Color',
+            `{${pos}\\fad(40,0)\\1c${assColor(color)}\\fscx62\\fscy62\\frz${tilt}\\t(0,70,\\fscx${peak}\\fscy${peak}\\frz0)\\t(70,150,\\fscx${rest}\\fscy${rest})}${colorfulText(chunk)}`
+          );
+        } else {
+          const color = opts?.colors?.length ? colorAt(opts.colors, i, prevColor) : null;
+          prevColor = color;
+          const tint = loud ? `\\1c${assColor('#FFE81F')}` : color ? `\\1c${assColor(color)}` : '';
+          const peak = loud ? 128 : 118;
+          const rest = loud ? 112 : 100;
+          const text = escapeAssText(chunk.map((w) => w.text).join(' ')).toUpperCase();
+          dialogue(start, end, 'Pop', `{${pos}${tint}\\fscx${peak}\\fscy${peak}\\t(0,90,\\fscx${rest}\\fscy${rest})}${text}`);
+        }
       });
     } else {
       // Classic captions: up to 7 words / 3.5s per line, same pause and punctuation breaks.
-      const lines = chunkWordsForPop(words, 7, 3.5);
+      captionFontPx = font(66) * 2;
+      const lines = chunkWordsForPop(words, 7, 3.5, breaks);
       lines.forEach((line, i) => {
         const start = line[0].startSec;
-        const next = lines[i + 1]?.[0].startSec;
-        const end = next !== undefined && next - line.at(-1)!.endSec < 0.6 ? next : line.at(-1)!.endSec;
+        const end = hold(lines, i);
         if (end <= start) return;
-        dialogue(start, end, 'Sentence', `${pos}${escapeAssText(line.map((w) => w.text).join(' '))}`);
+        shown.push({ start, end, words: line });
+        dialogue(start, end, 'Sentence', `{${pos}}${escapeAssText(line.map((w) => w.text).join(' '))}`);
       });
     }
   }
 
-  return [
+  const emojiMode = opts?.emojis ?? (style === 'colorful' ? 'auto' : 'off');
+  const emojis: CaptionEmojiCue[] = [];
+  if (emojiMode !== 'off' && shown.length > 0) {
+    const size = px(170);
+    // Above the caption, except on the seam (above it is the title bar): then below it.
+    const offset = captionFontPx * 0.62 + size * 0.58;
+    const y = Math.round(resolved === 'seam' ? captionY + offset : captionY - offset);
+    const minGap = emojiMode === 'auto' ? 2.2 : 0.8;
+    const lastUse = new Map<string, number>();
+    let lastStart = -Infinity;
+    for (const g of shown) {
+      if (g.start - lastStart < minGap) continue;
+      let hit: string | null = null;
+      for (const w of g.words) {
+        hit = emojiForWord(w.text, emojiMode, opts?.emojiWords ?? []);
+        if (hit) break;
+      }
+      if (!hit) continue;
+      // The same emoji again within 6s looks like a glitch in auto mode.
+      if (emojiMode === 'auto' && g.start - (lastUse.get(hit) ?? -Infinity) < 6) continue;
+      const file = emojiFile(hit);
+      if (!file) continue;
+      const nextBreak = breaks.find((b) => b > g.start + 0.05) ?? clipLen;
+      const endSec = Math.min(clipLen, nextBreak, g.start + Math.max(0.9, Math.min(1.4, g.end - g.start)));
+      if (endSec - g.start < 0.3) continue;
+      emojis.push({ startSec: Number(g.start.toFixed(3)), endSec: Number(endSec.toFixed(3)), emoji: hit, file, x: cx, y, size });
+      lastStart = g.start;
+      lastUse.set(hit, g.start);
+      if (emojis.length >= 24) break;
+    }
+  }
+
+  const ass = [
     '[Script Info]',
     'ScriptType: v4.00+',
     `PlayResX: ${W}`,
@@ -512,4 +690,10 @@ export function buildAssSubtitles(input: {
     ...events,
     '',
   ].join('\n');
+  return { ass, emojis };
+}
+
+/** Just the ASS file (captions + title); see buildCaptionRender for the emoji overlays too. */
+export function buildAssSubtitles(input: CaptionRenderInput): string {
+  return buildCaptionRender(input).ass;
 }

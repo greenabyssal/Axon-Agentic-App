@@ -219,9 +219,80 @@ export type ClipRect = z.infer<typeof ClipRectSchema>;
 export const ClipLayoutSchema = z.enum(['center', 'split_facecam']);
 export type ClipLayout = z.infer<typeof ClipLayoutSchema>;
 
-/** word_pop = 1-3 big words at a time; sentence = classic two-line subtitles; off = no captions. */
-export const CaptionStyleSchema = z.enum(['word_pop', 'sentence', 'off']);
+/**
+ * word_pop = 1-3 big white words at a time; colorful = one word at a time in a heavy rounded font,
+ * colors changing word to word, pop-in animation (gaming/reaction Shorts); sentence = classic
+ * two-line subtitles; off = no captions.
+ */
+export const CaptionStyleSchema = z.enum(['word_pop', 'colorful', 'sentence', 'off']);
 export type CaptionStyle = z.infer<typeof CaptionStyleSchema>;
+
+/** Where captions sit: seam = on the edge between facecam/title and gameplay; middle; lower third. */
+export const CaptionPositionSchema = z.enum(['auto', 'seam', 'middle', 'lower']);
+export type CaptionPosition = z.infer<typeof CaptionPositionSchema>;
+
+/** off = no emoji; auto = from the built-in keyword list (plus emojiWords); listed = only emojiWords. */
+export const CaptionEmojiModeSchema = z.enum(['off', 'auto', 'listed']);
+export type CaptionEmojiMode = z.infer<typeof CaptionEmojiModeSchema>;
+
+export const CaptionEmojiWordSchema = z.object({
+  /** Spoken word (or start of one) that triggers the emoji, e.g. "crocodile". */
+  word: z.string().trim().min(1).max(40),
+  /** One emoji from the bundled set, e.g. "🐊". */
+  emoji: z.string().trim().min(1).max(16),
+});
+export type CaptionEmojiWord = z.infer<typeof CaptionEmojiWordSchema>;
+
+/** Fine-tuning for burned-in captions; every field has a sensible default per caption style. */
+export const CaptionOptionsSchema = z.object({
+  /** Words shown at once; null = style default (colorful 1, word_pop 3). */
+  maxWords: z.number().int().min(1).max(3).nullable().default(null),
+  /** Word colors as #RRGGBB, used in turn (colorful); empty = white/yellow/cyan/green. */
+  colors: z
+    .array(z.string().regex(/^#[0-9a-fA-F]{6}$/))
+    .max(6)
+    .default([]),
+  position: CaptionPositionSchema.default('auto'),
+  /** Reaction words ("no", "what", "oh my god") bigger and in red/yellow. */
+  emphasizeReactions: z.boolean().default(true),
+  /** Emoji popping above/below the caption; null = auto for colorful, off for the other styles. */
+  emojis: CaptionEmojiModeSchema.nullable().default(null),
+  /** Extra word -> emoji pairs (they win over the built-in list). */
+  emojiWords: z.array(CaptionEmojiWordSchema).max(20).default([]),
+});
+export type CaptionOptions = z.infer<typeof CaptionOptionsSchema>;
+
+/**
+ * How one piece of a clip starts: cut = hard cut; zoom_ghost = zoom pulse + afterimage + blur;
+ * flash = white flash; whip = fast sideways slide with motion blur.
+ */
+export const ClipTransitionSchema = z.enum(['cut', 'zoom_ghost', 'flash', 'whip']);
+export type ClipTransition = z.infer<typeof ClipTransitionSchema>;
+
+/** One source range of a multi-piece clip (jump cuts); pieces play in list order. */
+export const ClipCutSchema = z.object({
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  /** Punch-in for this piece (facecam panel in split_facecam, the whole crop in center); null = automatic. */
+  zoom: z.number().min(1).max(3).nullable().default(null),
+  /** Transition INTO this piece; null = automatic (see pacing.jumpTransition). */
+  transition: ClipTransitionSchema.nullable().default(null),
+});
+export type ClipCut = z.infer<typeof ClipCutSchema>;
+
+/** Automatic editing rhythm applied when rendering (a "recipe" from the Short-form Editor skill). */
+export const ClipPacingSchema = z.object({
+  /** Cut out pauses between words longer than silenceGapSec (jump cuts). */
+  trimSilences: z.boolean().default(false),
+  silenceGapSec: z.number().min(0.2).max(3).default(0.4),
+  /** Zoom levels cycled piece by piece, e.g. [1.08, 1.22]; empty = keep one zoom. */
+  zoomRhythm: z.array(z.number().min(1).max(3)).max(6).default([]),
+  /** Extra punch-in on pieces with a reaction ("oh my gosh!", "no way"); null = off. */
+  punchInZoom: z.number().min(1).max(3).nullable().default(null),
+  /** Transition where the clip jumps to another part of the source (pauses removed by trimSilences are always hard cuts). */
+  jumpTransition: ClipTransitionSchema.default('cut'),
+});
+export type ClipPacing = z.infer<typeof ClipPacingSchema>;
 
 export const ClipStyleSchema = z.object({
   layout: ClipLayoutSchema.default('center'),
@@ -233,10 +304,14 @@ export const ClipStyleSchema = z.object({
   zoom: z.number().min(1).max(3).default(1),
   /** null = follow the job's "burn subtitles" switch with the sentence style. */
   captionStyle: CaptionStyleSchema.nullable().default(null),
+  /** Caption colors, position, word count and emoji; null = defaults of the caption style. */
+  captionOptions: CaptionOptionsSchema.nullable().default(null),
   /** Title text shown for the whole clip (title bar in split_facecam, top banner in center). */
   hookTitle: z.string().trim().max(120).nullable().default(null),
   /** Words of hookTitle drawn in the accent color. */
   hookHighlight: z.array(z.string().trim().min(1).max(40)).max(8).default([]),
+  /** Automatic jump cuts / zoom rhythm / transitions; null = none. */
+  pacing: ClipPacingSchema.nullable().default(null),
 });
 export type ClipStyle = z.infer<typeof ClipStyleSchema>;
 
@@ -254,6 +329,11 @@ export const VideoClipCandidateSchema = z.object({
   audioMixed: z.boolean().default(false),
   /** Editing style for the render; null/absent = plain crop + the job's subtitle switch. */
   style: ClipStyleSchema.nullable().optional(),
+  /**
+   * Several source ranges stitched in order (jump cuts, montage). null/absent = the single
+   * range startSec-endSec. When set, startSec/endSec are the earliest start and latest end.
+   */
+  cuts: z.array(ClipCutSchema).max(40).nullable().optional(),
 });
 export type VideoClipCandidate = z.infer<typeof VideoClipCandidateSchema>;
 

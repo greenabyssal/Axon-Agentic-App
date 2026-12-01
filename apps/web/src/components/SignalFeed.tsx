@@ -57,7 +57,7 @@ export function SignalFeed({
   }, [signals, query, chip]);
 
   return (
-    <aside className="flex h-full flex-col border-r border-zinc-800/80 bg-zinc-950/75 backdrop-blur-md">
+    <aside className="flex h-full flex-col border-r border-zinc-800/80 bg-zinc-950/90">
       <div className="border-b border-zinc-800/80 p-3">
         <div className="mb-2 flex items-center justify-between gap-2">
           <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">

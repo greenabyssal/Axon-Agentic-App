@@ -260,8 +260,23 @@ export const api = {
     }),
   getClipFileUrl: (signalId: string, clipId: string, download = false) =>
     `/api/video-jobs/${signalId}/clips/${clipId}/file${download ? '?download=1' : ''}`,
-  getPreviewFrameUrl: (signalId: string, atSec: number) =>
-    `/api/video-jobs/${signalId}/preview-frame?t=${atSec}`,
+  getPreviewFrameUrl: (signalId: string, atSec: number, version = '') =>
+    `/api/video-jobs/${signalId}/preview-frame?t=${atSec}${version ? `&v=${encodeURIComponent(version)}` : ''}`,
+  grabPreviewFrame: (signalId: string, atSec?: number) =>
+    request<SignalRecord>(`/api/video-jobs/${signalId}/preview-frame`, {
+      method: 'POST',
+      body: JSON.stringify(atSec === undefined ? {} : { atSec }),
+    }),
+  setFacecam: (signalId: string, rect: { x: number; y: number; w: number; h: number }) =>
+    request<SignalRecord>(`/api/video-jobs/${signalId}/facecam`, {
+      method: 'POST',
+      body: JSON.stringify(rect),
+    }),
+  detectFacecam: (signalId: string) =>
+    request<{ signal: SignalRecord; found: boolean; saved: boolean; confidence: number | null }>(
+      `/api/video-jobs/${signalId}/facecam/detect`,
+      { method: 'POST', body: '{}' }
+    ),
 
   // Registered External Tools & Capabilities
   // MCP servers
